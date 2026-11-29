@@ -1,6 +1,7 @@
 #pragma once
 
 #include "project6/rhi.hpp"
+#include "project6/shader_container.hpp"
 #include "project6/xbox_texture_layout.hpp"
 
 #include <array>
@@ -165,12 +166,19 @@ struct TrackedResourceMetadata {
   HostResourceId id{};
   GuestCpuAddress guest_cpu{};
   std::optional<GuestGpuAddress> guest_gpu;
+  std::optional<HostResourceId> depth_uav_twin;
   std::uint64_t byte_size = 0;
   EngineResourceState state = EngineResourceState::Common;
   bool is_texture = false;
   std::uint32_t first_resident_mip = 0;
   std::uint32_t mip_levels = 1;
   project6::rhi::TextureFormat host_format = project6::rhi::TextureFormat::Rgba8Unorm;
+};
+
+struct CachedShaderMetadata {
+  std::uint64_t shader_key = 0;
+  std::vector<std::byte> unpacked_container;
+  project6::inspection::ShaderContainerInventory inventory;
 };
 
 /// Build-locked, opt-in ABI adapter bridging RAGE Scarlett objects onto `project6::rhi::Device`.
@@ -199,7 +207,14 @@ class ScarlettRhiBridge {
       std::uint32_t first_resident_mip = 0,
       bool render_target = false);
 
+  /// Creates a D32Float depth-stencil target and allocates an explicit R32Uint UAV twin if requested (`[+0x45]&2`).
+  [[nodiscard]] HostResourceId create_depth_stencil_from_raw(
+      std::span<const std::byte> raw_tex_desc_14b,
+      GuestCpuAddress guest_cpu,
+      std::optional<GuestCpuAddress> twin_uav_cpu = std::nullopt);
+
   void upload_buffer(HostResourceId id, std::size_t offset, std::span<const std::byte> bytes);
+  void upload_texture_raw(HostResourceId id, std::span<const std::byte> packed_bytes, std::uint32_t mip = 0);
 
   /// Detiles one Xbox subresource from guest streaming/tiled memory and uploads to the host RHI texture.
   void upload_tiled_texture_subresource(HostResourceId id,
@@ -207,7 +222,19 @@ class ScarlettRhiBridge {
                                         std::uint32_t mip,
                                         std::span<const std::byte> guest_tiled_bytes);
 
+  void clear_depth(HostResourceId depth_id, float depth = 1.0f);
+  void sync_depth_uav_twin(HostResourceId depth_id);
+  void reinterpret_view_copy(HostResourceId written_id,
+                             HostResourceId read_id,
+                             std::uint32_t source_mip = 0,
+                             std::uint32_t destination_mip = 0);
+
   void transition_resource(HostResourceId id, EngineResourceState new_state);
+
+  /// Unpacks a runtime 0xDCE7 shader envelope (`0x086f8e0` / `0x51189f0`) and caches DXBC inventory by key.
+  const CachedShaderMetadata& unpack_and_register_shader(std::uint64_t shader_key,
+                                                         std::span<const std::byte> dce7_blob);
+  [[nodiscard]] const CachedShaderMetadata* find_cached_shader(std::uint64_t shader_key) const noexcept;
 
   /// Blits from a resident mip of source (auto-clamping `source_mip`) into destination render target.
   void blit_resident(HostResourceId source, HostResourceId destination, const project6::rhi::BlitOptions& opts = {});
@@ -241,6 +268,7 @@ class ScarlettRhiBridge {
   std::unordered_map<std::uint64_t, Entry> resources_;
   std::unordered_map<std::uint64_t, HostResourceId> cpu_index_;
   std::unordered_map<std::uint64_t, HostResourceId> gpu_index_;
+  std::unordered_map<std::uint64_t, CachedShaderMetadata> shader_cache_;
   std::vector<PendingRetirement> pending_retirements_;
   std::vector<TransferRecord> transfers_;
 };

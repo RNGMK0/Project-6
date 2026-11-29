@@ -74,6 +74,9 @@ void test_build_lock_and_address_translation() {
   const auto r9e5_rt = map_console_dxgi_format(67U, true, false);
   require(r9e5_rt.host_format == TextureFormat::Rgba16Float && r9e5_rt.used_render_target_fallback,
           "R9G9B9E5 RT fallback mapping mismatch");
+  const auto r9e5_srv = map_console_dxgi_format(67U, false, false);
+  require(r9e5_srv.host_format == TextureFormat::R9G9B9E5SharedExp && !r9e5_srv.used_render_target_fallback,
+          "R9G9B9E5 sampled mapping mismatch");
   const auto ds_uav = map_console_dxgi_format(20U, false, true);
   require(ds_uav.needs_srv_typeless_view && ds_uav.needs_uav_twin_resource,
           "Depth+UAV twin contract mismatch");
@@ -172,6 +175,103 @@ void test_bridge_end_to_end(Device& dev) {
   require(bridge.retire_completed_fences(42ULL) == 1U && bridge.pending_retirement_count() == 0U,
           "Failed retiring resource at fence completion");
   require(!bridge.transfer_log().empty(), "Transfer log missing explicit records");
+
+  // 4. Scarlett Depth+UAV twin (`+0x45` flags: bit0=depth, bit1=UAV) + clear -> GPU reinterpret sync.
+  std::vector<std::byte> raw_ds_uav(14, std::byte{0});
+  put_u16(raw_ds_uav, 0, 4U);
+  put_u16(raw_ds_uav, 2, 4U);
+  put_u16(raw_ds_uav, 4, 1U);
+  raw_ds_uav[6] = std::byte{2};
+  raw_ds_uav[7] = std::byte{40};   // D32_FLOAT
+  raw_ds_uav[10] = std::byte{1};
+  raw_ds_uav[13] = std::byte{0x03}; // DSV | UAV
+  const auto ds_id = bridge.create_depth_stencil_from_raw(
+      raw_ds_uav, GuestCpuAddress{0x2000040000ULL}, GuestCpuAddress{0x2000048000ULL});
+  const auto ds_info = bridge.resource_info(ds_id);
+  require(ds_info.has_value() && ds_info->depth_uav_twin.has_value(),
+          "Depth+UAV twin was not allocated");
+  bridge.clear_depth(ds_id, 0.25f);
+  bridge.sync_depth_uav_twin(ds_id);
+  const auto twin_words = bridge.readback_texture_mip(*ds_info->depth_uav_twin, 0U);
+  require(twin_words.size() == 4 * 4 * 4, "Depth UAV twin size mismatch");
+  for (std::size_t i = 0; i < twin_words.size(); i += 4) {
+    // IEEE-754 float 0.25f == 0x3E800000 LE
+    require(twin_words[i + 0] == std::byte{0x00} && twin_words[i + 1] == std::byte{0x00} &&
+                twin_words[i + 2] == std::byte{0x80} && twin_words[i + 3] == std::byte{0x3E},
+            "Depth->UAV twin reinterpret copy did not preserve 0.25f");
+  }
+
+  // 5. Written-as=42 (R32_UINT) -> read-as=67 (R9G9B9E5_SHAREDEXP) bridge path + RT verification.
+  std::vector<std::byte> raw_w42(14, std::byte{0});
+  put_u16(raw_w42, 0, 4U);
+  put_u16(raw_w42, 2, 4U);
+  put_u16(raw_w42, 4, 1U);
+  raw_w42[6] = std::byte{2};
+  raw_w42[7] = std::byte{42};  // DXGI_FORMAT_R32_UINT
+  raw_w42[10] = std::byte{1};
+  const auto w42_id = bridge.create_texture2d_from_raw(
+      raw_w42, GuestCpuAddress{0x2000050000ULL}, project6::xbox::SwizzleMode::Linear, 0U, true);
+
+  std::vector<std::byte> raw_r67(14, std::byte{0});
+  put_u16(raw_r67, 0, 4U);
+  put_u16(raw_r67, 2, 4U);
+  put_u16(raw_r67, 4, 1U);
+  raw_r67[6] = std::byte{2};
+  raw_r67[7] = std::byte{67};  // DXGI_FORMAT_R9G9B9E5_SHAREDEXP
+  raw_r67[10] = std::byte{1};
+  const auto r67_id = bridge.create_texture2d_from_raw(
+      raw_r67, GuestCpuAddress{0x2000058000ULL}, project6::xbox::SwizzleMode::Linear, 0U, false);
+
+  std::vector<std::byte> e5_words(4 * 4 * 4);
+  const std::uint32_t packed_e5 = (16U << 27U) | (64U << 18U) | (128U << 9U) | 256U;
+  for (std::size_t i = 0; i < e5_words.size(); i += 4) {
+    put_u32(e5_words, i, packed_e5);
+  }
+  bridge.upload_texture_raw(w42_id, e5_words, 0U);
+  bridge.reinterpret_view_copy(w42_id, r67_id);
+  std::vector<std::byte> raw_rt4(14, std::byte{0});
+  put_u16(raw_rt4, 0, 4U);
+  put_u16(raw_rt4, 2, 4U);
+  put_u16(raw_rt4, 4, 1U);
+  raw_rt4[6] = std::byte{2};
+  raw_rt4[7] = std::byte{28};
+  raw_rt4[10] = std::byte{1};
+  const auto rt4_id = bridge.create_texture2d_from_raw(
+      raw_rt4, GuestCpuAddress{0x2000060000ULL}, project6::xbox::SwizzleMode::Linear, 0U, true);
+  bridge.blit_resident(r67_id, rt4_id);
+  const auto e5_out = bridge.readback_texture_mip(rt4_id, 0U);
+  require(e5_out[0] == std::byte{255} &&
+              std::to_integer<int>(e5_out[1]) >= 126 && std::to_integer<int>(e5_out[1]) <= 130 &&
+              std::to_integer<int>(e5_out[2]) >= 62 && std::to_integer<int>(e5_out[2]) <= 66,
+          "Bridge written_as=42 -> read_as=67 reinterpret blit mismatch");
+
+  // 6. Runtime 0xDCE7 shader unpack + DXBC/PRIV inventory caching inside ScarlettRhiBridge.
+  // Construct minimal valid 1-part DXBC container containing PRIV (0xDC, 0xE2) inside 0x0003_DCE7.
+  const std::array<std::byte, 32 + 4 + 16> dxbc_payload = [] {
+    std::array<std::byte, 52> d{};
+    d[0] = std::byte{'D'}; d[1] = std::byte{'X'}; d[2] = std::byte{'B'}; d[3] = std::byte{'C'};
+    d[20] = std::byte{1};   // major 1
+    d[24] = std::byte{52};  // extent
+    d[28] = std::byte{1};   // 1 part
+    d[32] = std::byte{36};  // part offset
+    d[36] = std::byte{'P'}; d[37] = std::byte{'R'}; d[38] = std::byte{'I'}; d[39] = std::byte{'V'};
+    d[40] = std::byte{8};   // body size
+    d[44] = std::byte{0xDC}; d[45] = std::byte{0xE2}; d[46] = std::byte{2}; d[47] = std::byte{1};
+    d[51] = std::byte{1};
+    return d;
+  }();
+  std::vector<std::byte> dce7_shader(12 + dxbc_payload.size(), std::byte{0});
+  put_u32(dce7_shader, 0, 0x0003DCE7U);
+  put_u32(dce7_shader, 4, static_cast<std::uint32_t>(dce7_shader.size()));
+  put_u32(dce7_shader, 8, static_cast<std::uint32_t>(dxbc_payload.size()));
+  std::copy(dxbc_payload.begin(), dxbc_payload.end(), dce7_shader.begin() + 12);
+  const auto& cached_sh = bridge.unpack_and_register_shader(0xCAFE0001ULL, dce7_shader);
+  require(cached_sh.inventory.parts.size() == 1U &&
+              cached_sh.inventory.parts[0].priv_root_signature.has_value() &&
+              cached_sh.inventory.parts[0].priv_root_signature->parameter_count == 2U,
+          "Bridge runtime 0xDCE7 shader unpack/inventory failed");
+  require(bridge.find_cached_shader(0xCAFE0001ULL) == &cached_sh,
+          "Bridge shader cache lookup failed");
 }
 
 }  // namespace

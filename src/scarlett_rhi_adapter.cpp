@@ -91,6 +91,15 @@ ConsoleFormatCompatibility map_console_dxgi_format(std::uint32_t console_dxgi,
     case 41U:  // R32_FLOAT
       out.host_format = TextureFormat::R32Float;
       break;
+    case 42U:  // R32_UINT (frequently aliased / written before read_as=67)
+      out.host_format = TextureFormat::R32Uint;
+      break;
+    case 39U:  // R32_TYPELESS
+    case 40U:  // D32_FLOAT
+      out.host_format = TextureFormat::D32Float;
+      out.needs_srv_typeless_view = true;
+      out.needs_uav_twin_resource = wants_uav;
+      break;
     case 10U:  // R16G16B16A16_FLOAT
       out.host_format = TextureFormat::Rgba16Float;
       break;
@@ -117,16 +126,19 @@ ConsoleFormatCompatibility map_console_dxgi_format(std::uint32_t console_dxgi,
       out.used_render_target_fallback = wants_render_target;
       out.needs_cpu_format_conversion = true;
       break;
-    case 67U:  // R9G9B9E5_SHAREDEXP -> PC drivers forbid RTV/UAV; promote to RGBA16F when written
+    case 67U:  // R9G9B9E5_SHAREDEXP -> Sampled natively; promote to RGBA16F when RT/UAV written
       if (wants_render_target || wants_uav) {
         out.host_format = TextureFormat::Rgba16Float;
         out.used_render_target_fallback = true;
         out.needs_cpu_format_conversion = true;
+      } else {
+        out.host_format = TextureFormat::R9G9B9E5SharedExp;
       }
       break;
     case 20U:  // D32_FLOAT_S8X24_UINT
     case 45U:  // D24_UNORM_S8_UINT
     case 55U:  // D16_UNORM
+      out.host_format = TextureFormat::D32Float;
       out.needs_srv_typeless_view = true;
       out.needs_uav_twin_resource = wants_uav;
       break;
@@ -302,6 +314,123 @@ void ScarlettRhiBridge::upload_buffer(HostResourceId id, std::size_t offset, std
   host_device_.upload(*buf, offset, bytes);
   entry.meta.state = EngineResourceState::Common;
   transfers_.push_back({TransferDirection::GuestToHost, id, 0U, bytes.size(), next_fence_++});
+}
+
+void ScarlettRhiBridge::upload_texture_raw(HostResourceId id, std::span<const std::byte> packed_bytes, std::uint32_t mip) {
+  auto& entry = require_entry(id);
+  auto* tex = std::get_if<project6::rhi::Device::Texture2D>(&entry.handle);
+  if (!tex) {
+    throw std::invalid_argument("Target resource is not a host Texture2D");
+  }
+  entry.meta.state = EngineResourceState::CopyDest;
+  host_device_.upload(*tex, packed_bytes, mip);
+  entry.meta.state = EngineResourceState::Common;
+  transfers_.push_back({TransferDirection::GuestToHost, id, mip, packed_bytes.size(), next_fence_++});
+}
+
+HostResourceId ScarlettRhiBridge::create_depth_stencil_from_raw(
+    std::span<const std::byte> raw_tex_desc_14b,
+    GuestCpuAddress guest_cpu,
+    std::optional<GuestCpuAddress> twin_uav_cpu) {
+  const auto decoded = decode_grc_texture_desc(raw_tex_desc_14b, project6::xbox::SwizzleMode::Sw64KBZX);
+  if (!decoded.has_value() || decoded->dimension != 2U) {
+    throw std::invalid_argument("Scarlett ABI bridge supports valid 2D depth-stencil grcTexture descriptors");
+  }
+  auto depth_tex = host_device_.create_texture2d(
+      decoded->width, decoded->height, project6::rhi::TextureFormat::D32Float,
+      project6::rhi::TextureUsage::DepthStencil, 1U);
+  const auto gpu_va = pool_.translate_cpu_to_gpu(guest_cpu);
+  const HostResourceId depth_id{next_id_++};
+  TrackedResourceMetadata depth_meta;
+  depth_meta.id = depth_id;
+  depth_meta.guest_cpu = guest_cpu;
+  depth_meta.guest_gpu = gpu_va;
+  depth_meta.is_texture = true;
+  depth_meta.mip_levels = 1U;
+  depth_meta.host_format = project6::rhi::TextureFormat::D32Float;
+
+  if (decoded->wants_uav() || twin_uav_cpu.has_value()) {
+    auto twin_tex = host_device_.create_texture2d(
+        decoded->width, decoded->height, project6::rhi::TextureFormat::R32Uint,
+        project6::rhi::TextureUsage::RenderTarget, 1U);
+    const HostResourceId twin_id{next_id_++};
+    TrackedResourceMetadata twin_meta;
+    twin_meta.id = twin_id;
+    twin_meta.guest_cpu = twin_uav_cpu.value_or(GuestCpuAddress{0});
+    if (twin_uav_cpu.has_value()) {
+      twin_meta.guest_gpu = pool_.translate_cpu_to_gpu(*twin_uav_cpu);
+      cpu_index_[twin_uav_cpu->value] = twin_id;
+      if (twin_meta.guest_gpu.has_value()) {
+        gpu_index_[twin_meta.guest_gpu->value] = twin_id;
+      }
+    }
+    twin_meta.is_texture = true;
+    twin_meta.mip_levels = 1U;
+    twin_meta.host_format = project6::rhi::TextureFormat::R32Uint;
+    resources_.emplace(twin_id.value, Entry{twin_meta, std::move(twin_tex)});
+    depth_meta.depth_uav_twin = twin_id;
+  }
+
+  cpu_index_[guest_cpu.value] = depth_id;
+  if (gpu_va.has_value()) {
+    gpu_index_[gpu_va->value] = depth_id;
+  }
+  resources_.emplace(depth_id.value, Entry{depth_meta, std::move(depth_tex)});
+  return depth_id;
+}
+
+void ScarlettRhiBridge::clear_depth(HostResourceId depth_id, float depth) {
+  auto& entry = require_entry(depth_id);
+  auto* tex = std::get_if<project6::rhi::Device::Texture2D>(&entry.handle);
+  if (!tex) {
+    throw std::invalid_argument("Resource is not a host Texture2D");
+  }
+  entry.meta.state = EngineResourceState::DepthWrite;
+  host_device_.clear_depth(*tex, depth);
+  entry.meta.state = EngineResourceState::Common;
+}
+
+void ScarlettRhiBridge::sync_depth_uav_twin(HostResourceId depth_id) {
+  const auto& depth_entry = require_entry(depth_id);
+  if (!depth_entry.meta.depth_uav_twin.has_value()) {
+    throw std::invalid_argument("Depth resource does not have a registered UAV twin");
+  }
+  reinterpret_view_copy(depth_id, *depth_entry.meta.depth_uav_twin, 0U, 0U);
+}
+
+void ScarlettRhiBridge::reinterpret_view_copy(HostResourceId written_id,
+                                              HostResourceId read_id,
+                                              std::uint32_t source_mip,
+                                              std::uint32_t destination_mip) {
+  auto& src_entry = require_entry(written_id);
+  auto& dst_entry = require_entry(read_id);
+  auto* src_tex = std::get_if<project6::rhi::Device::Texture2D>(&src_entry.handle);
+  auto* dst_tex = std::get_if<project6::rhi::Device::Texture2D>(&dst_entry.handle);
+  if (!src_tex || !dst_tex) {
+    throw std::invalid_argument("Reinterpret view copy requires Texture2D resources");
+  }
+  src_entry.meta.state = EngineResourceState::CopySource;
+  dst_entry.meta.state = EngineResourceState::CopyDest;
+  host_device_.copy_reinterpret(*src_tex, *dst_tex, source_mip, destination_mip);
+  src_entry.meta.state = EngineResourceState::Common;
+  dst_entry.meta.state = EngineResourceState::Common;
+  transfers_.push_back({TransferDirection::DeviceToDevice, read_id, destination_mip, 0U, next_fence_++});
+}
+
+const CachedShaderMetadata& ScarlettRhiBridge::unpack_and_register_shader(
+    std::uint64_t shader_key,
+    std::span<const std::byte> dce7_blob) {
+  auto unpacked = project6::inspection::unpack_dce7_shader_blob(dce7_blob);
+  auto inv = project6::inspection::inventory_shader_container(unpacked);
+  auto [it, inserted] = shader_cache_.insert_or_assign(
+      shader_key, CachedShaderMetadata{shader_key, std::move(unpacked), std::move(inv)});
+  (void)inserted;
+  return it->second;
+}
+
+const CachedShaderMetadata* ScarlettRhiBridge::find_cached_shader(std::uint64_t shader_key) const noexcept {
+  const auto it = shader_cache_.find(shader_key);
+  return it != shader_cache_.end() ? &it->second : nullptr;
 }
 
 void ScarlettRhiBridge::upload_tiled_texture_subresource(HostResourceId id,

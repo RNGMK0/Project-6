@@ -72,7 +72,8 @@ if(WIN32)
     add_library(project6_scarlett_abi STATIC src/scarlett_rhi_adapter.cpp)
     target_include_directories(project6_scarlett_abi PUBLIC include)
     target_compile_features(project6_scarlett_abi PUBLIC cxx_std_20)
-    target_link_libraries(project6_scarlett_abi PUBLIC project6_rhi project6_xbox_texture_layout)
+    target_link_libraries(project6_scarlett_abi PUBLIC project6_rhi project6_xbox_texture_layout
+                          project6_shader_container)
 
     if(BUILD_TESTING)
         add_executable(rhi_root_signature_test tests/d3d12_root_signature.cpp)
