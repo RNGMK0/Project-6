@@ -1,12 +1,13 @@
 #include "project6/native_pixel_lowering.hpp"
 #include "project6/native_vertex_lowering.hpp"
 #include "project6/priv_root_signature.hpp"
+#include "project6/rhi.hpp"
 #include "project6/shader_container.hpp"
 
 #include <windows.h>
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
-#include <dxgi1_4.h>
+#include <dxgi1_6.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -36,6 +37,8 @@ using project6::inspection::native_uint32_pixel_file_offset;
 using project6::inspection::native_uint32_vertex_container_bytes;
 using project6::inspection::native_uint32_vertex_file_offset;
 using project6::inspection::validate_native_vertex_shader_backing;
+using project6::rhi::Adapter;
+using project6::rhi::Device;
 using project6::rhi::serialize_d3d12_priv_direct_root_signature;
 
 constexpr UINT width = 3;
@@ -154,36 +157,97 @@ std::vector<std::byte> verified_root_signature(const char* image_path, const Pix
     return translate_priv(original_pixel);
 }
 
-ComPtr<ID3D12Device> create_warp_device() {
-    ComPtr<ID3D12Debug> debug;
-    if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(debug.GetAddressOf())))) {
-        debug->EnableDebugLayer();
+ComPtr<IDXGIAdapter1> select_hardware_adapter(IDXGIFactory4& factory) {
+    ComPtr<IDXGIFactory6> preferred;
+    (void)factory.QueryInterface(IID_PPV_ARGS(preferred.GetAddressOf()));
+    ComPtr<IDXGIAdapter1> candidate;
+    for (UINT index = 0; ; ++index) {
+        const auto result = preferred
+            ? preferred->EnumAdapterByGpuPreference(index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                                                    IID_PPV_ARGS(candidate.ReleaseAndGetAddressOf()))
+            : factory.EnumAdapters1(index, candidate.ReleaseAndGetAddressOf());
+        if (result == DXGI_ERROR_NOT_FOUND) {
+            throw std::runtime_error("No D3D12-capable hardware adapter was found");
+        }
+        check(result, "Enumerate DXGI hardware adapters");
+        DXGI_ADAPTER_DESC1 desc{};
+        check(candidate->GetDesc1(&desc), "Describe DXGI adapter candidate");
+        if (!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+            SUCCEEDED(D3D12CreateDevice(candidate.Get(), D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), nullptr))) {
+            return candidate;
+        }
+    }
+}
+
+ComPtr<ID3D12Device> create_test_device(Adapter kind) {
+    if (kind == Adapter::Hardware) {
+        Device::enable_gpu_validation();
+    } else {
+        ComPtr<ID3D12Debug> debug;
+        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(debug.GetAddressOf())))) {
+            debug->EnableDebugLayer();
+        }
     }
     ComPtr<IDXGIFactory4> factory;
-    ComPtr<IDXGIAdapter> adapter;
-    ComPtr<ID3D12Device> device;
+    ComPtr<IDXGIAdapter1> adapter;
     check(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())), "Create DXGI factory");
-    check(factory->EnumWarpAdapter(IID_PPV_ARGS(adapter.GetAddressOf())), "Select WARP adapter");
+    if (kind == Adapter::Hardware) {
+        adapter = select_hardware_adapter(*factory.Get());
+        DXGI_ADAPTER_DESC1 desc{};
+        check(adapter->GetDesc1(&desc), "Describe the selected hardware adapter");
+        const auto luid = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(desc.AdapterLuid.HighPart)) << 32) |
+                          desc.AdapterLuid.LowPart;
+        std::wcout << L"Hardware DXGI adapter " << desc.Description << L" (PCI " << std::hex << desc.VendorId
+                   << L':' << desc.DeviceId << L", subsystem " << desc.SubSysId << L", LUID 0x" << luid
+                   << std::dec << L", dedicated VRAM " << desc.DedicatedVideoMemory / (1024 * 1024) << L" MiB)\n";
+    } else {
+        check(factory->EnumWarpAdapter(IID_PPV_ARGS(adapter.GetAddressOf())), "Select WARP adapter");
+    }
+    ComPtr<ID3D12Device> device;
     check(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf())),
-          "Create WARP device");
+          "Create D3D12 fixture device");
     return device;
 }
 
-void report_debug_messages(ID3D12Device& device) {
+void report_debug_messages(ID3D12Device& device, bool require_clean = false) {
     ComPtr<ID3D12InfoQueue> messages;
-    if (FAILED(device.QueryInterface(IID_PPV_ARGS(messages.GetAddressOf())))) {
+    const auto queue_result = device.QueryInterface(IID_PPV_ARGS(messages.GetAddressOf()));
+    if (require_clean) {
+        check(queue_result, "Get D3D12 GPU validation info queue");
+        if (messages->GetNumMessagesDiscardedByMessageCountLimit() != 0) {
+            throw std::runtime_error("D3D12 GPU validation info queue overflowed");
+        }
+    } else if (FAILED(queue_result)) {
         return;
     }
+    bool has_errors = false;
     for (UINT64 i = 0; i < messages->GetNumStoredMessagesAllowedByRetrievalFilter(); ++i) {
         SIZE_T size{};
-        if (FAILED(messages->GetMessage(i, nullptr, &size))) {
+        const auto size_result = messages->GetMessage(i, nullptr, &size);
+        if (require_clean) {
+            check(size_result, "Read D3D12 GPU validation message size");
+        }
+        if (FAILED(size_result)) {
             continue;
         }
         std::vector<std::byte> buffer(size);
         auto* message = reinterpret_cast<D3D12_MESSAGE*>(buffer.data());
-        if (SUCCEEDED(messages->GetMessage(i, message, &size))) {
+        const auto read_result = messages->GetMessage(i, message, &size);
+        if (require_clean) {
+            check(read_result, "Read D3D12 GPU validation message");
+        }
+        if (FAILED(read_result)) {
+            continue;
+        }
+        const bool error = message->Severity == D3D12_MESSAGE_SEVERITY_ERROR ||
+                           message->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION;
+        has_errors |= error;
+        if (!require_clean || error) {
             std::cerr << message->pDescription << '\n';
         }
+    }
+    if (require_clean && has_errors) {
+        throw std::runtime_error("D3D12 GPU validation reported errors in the paired fixture");
     }
 }
 
@@ -195,7 +259,7 @@ ComPtr<ID3D12Resource> allocate(ID3D12Device& device, const D3D12_RESOURCE_DESC&
     heap.VisibleNodeMask = 1;
     ComPtr<ID3D12Resource> resource;
     check(device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, initial_state, nullptr,
-                                          IID_PPV_ARGS(resource.GetAddressOf())), "Allocate WARP resource");
+                                          IID_PPV_ARGS(resource.GetAddressOf())), "Allocate D3D12 fixture resource");
     return resource;
 }
 
@@ -254,17 +318,17 @@ PairedInput upload_paired_vertices(ID3D12Device& device, bool valid_varying) {
 
 void submit_and_drain(ID3D12Device& device, ID3D12CommandQueue& queue, ID3D12CommandList& list) {
     ComPtr<ID3D12Fence> fence;
-    check(device.CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())), "Create WARP fence");
+    check(device.CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())), "Create D3D12 fixture fence");
     const std::unique_ptr<void, decltype(&CloseHandle)> event(CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
     if (!event) {
-        check(HRESULT_FROM_WIN32(GetLastError()), "Create WARP fence event");
+        check(HRESULT_FROM_WIN32(GetLastError()), "Create D3D12 fixture fence event");
     }
-    check(fence->SetEventOnCompletion(1, event.get()), "Register WARP fence event");
+    check(fence->SetEventOnCompletion(1, event.get()), "Register D3D12 fixture fence event");
     ID3D12CommandList* lists[]{&list};
     queue.ExecuteCommandLists(1, lists);
     const auto signal = queue.Signal(fence.Get(), 1);
     if (FAILED(signal) || WaitForSingleObject(event.get(), 20000) != WAIT_OBJECT_0 || fence->GetCompletedValue() != 1) {
-        std::cerr << "WARP draw never reached a valid fence completion, signal HRESULT 0x" << std::hex
+        std::cerr << "D3D12 fixture draw never reached a valid fence completion, signal HRESULT 0x" << std::hex
                   << static_cast<UINT>(signal) << ", device HRESULT 0x" << static_cast<UINT>(device.GetDeviceRemovedReason())
                   << '\n' << std::flush;
         // Keep submitted COM objects alive until the failed process is torn down.
@@ -273,7 +337,7 @@ void submit_and_drain(ID3D12Device& device, ID3D12CommandQueue& queue, ID3D12Com
 }
 
 void verify_pixels(ID3D12Resource& readback, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint,
-                   const PixelFixture& fixture, const PairedInput* paired) {
+                   const PixelFixture& fixture, const PairedInput* paired, std::string_view adapter_name) {
     const auto row_width = footprint.Footprint.Width;
     const auto row_count = footprint.Footprint.Height;
     const auto row_bytes = static_cast<SIZE_T>(row_width) * sizeof(std::uint32_t);
@@ -283,7 +347,7 @@ void verify_pixels(ID3D12Resource& readback, const D3D12_PLACED_SUBRESOURCE_FOOT
     const D3D12_RANGE bytes_read{offset, offset + row_pitch * (row_count - 1) + row_bytes};
     const D3D12_RANGE no_write{0, 0};
     void* mapped{};
-    check(readback.Map(0, &bytes_read, &mapped), "Map WARP output readback");
+    check(readback.Map(0, &bytes_read, &mapped), "Map D3D12 fixture readback");
     for (std::size_t row = 0; row < row_count; ++row) {
         std::memcpy(actual.data() + row * row_width,
                     static_cast<const std::byte*>(mapped) + offset + row * row_pitch, row_bytes);
@@ -299,11 +363,12 @@ void verify_pixels(ID3D12Resource& readback, const D3D12_PLACED_SUBRESOURCE_FOOT
         }
     }
     if (paired) {
-        std::cout << "WARP paired original shader lowering with VS PRIV and authored vertex buffer matched all "
+        std::cout << adapter_name << " paired original shader lowering with VS PRIV and authored vertex buffer matched all "
                   << actual.size() << " R32_UINT pixels (0x" << std::hex << paired->value_bits << std::dec << ")\n";
         return;
     }
-    std::cout << "WARP bitwise " << fixture.format_name << " readback with original PRIV and authored geometry:";
+    std::cout << adapter_name << " bitwise " << fixture.format_name
+              << " readback with original PRIV and authored geometry:";
     for (const auto bits : actual) {
         if (fixture.variant == NativePixelExport::UInt32R) {
             std::cout << " 0x" << std::hex << bits;
@@ -342,12 +407,12 @@ ComPtr<ID3D12PipelineState> create_pipeline(ID3D12Device& device, ID3D12RootSign
     if (FAILED(result)) {
         report_debug_messages(device);
     }
-    check(result, "Create WARP graphics pipeline from the lowered PC DXIL");
+    check(result, "Create D3D12 graphics pipeline from the lowered PC DXIL");
     return pipeline;
 }
 
 void draw_and_verify(ID3D12Device& device, ID3D12RootSignature* root, ID3D12PipelineState* pipeline,
-                     const PixelFixture& fixture, const PairedInput* paired) {
+                     const PixelFixture& fixture, const PairedInput* paired, std::string_view adapter_name) {
     const UINT render_width = paired ? paired_width : width;
     const UINT render_height = paired ? paired_height : 1u;
 
@@ -369,7 +434,7 @@ void draw_and_verify(ID3D12Device& device, ID3D12RootSignature* root, ID3D12Pipe
 
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
     ComPtr<ID3D12DescriptorHeap> heap;
-    check(device.CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(heap.GetAddressOf())), "Create WARP RTV heap");
+    check(device.CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(heap.GetAddressOf())), "Create D3D12 fixture RTV heap");
     const auto rtv = heap->GetCPUDescriptorHandleForHeapStart();
     device.CreateRenderTargetView(image.Get(), nullptr, rtv);
 
@@ -377,11 +442,11 @@ void draw_and_verify(ID3D12Device& device, ID3D12RootSignature* root, ID3D12Pipe
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> commands;
-    check(device.CreateCommandQueue(&queue_desc, IID_PPV_ARGS(queue.GetAddressOf())), "Create WARP graphics queue");
+    check(device.CreateCommandQueue(&queue_desc, IID_PPV_ARGS(queue.GetAddressOf())), "Create D3D12 fixture graphics queue");
     check(device.CreateCommandAllocator(command_type, IID_PPV_ARGS(allocator.GetAddressOf())),
-          "Create WARP graphics allocator");
+          "Create D3D12 fixture graphics allocator");
     check(device.CreateCommandList(0, command_type, allocator.Get(), pipeline,
-                                     IID_PPV_ARGS(commands.GetAddressOf())), "Create WARP graphics commands");
+                                     IID_PPV_ARGS(commands.GetAddressOf())), "Create D3D12 fixture graphics commands");
     commands->SetGraphicsRootSignature(root);
     if (paired) {
         commands->SetGraphicsRootShaderResourceView(0, paired->vertices->GetGPUVirtualAddress());
@@ -405,17 +470,18 @@ void draw_and_verify(ID3D12Device& device, ID3D12RootSignature* root, ID3D12Pipe
     D3D12_TEXTURE_COPY_LOCATION destination{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
     destination.PlacedFootprint = footprint;
     commands->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
-    check(commands->Close(), "Close WARP graphics commands");
+    check(commands->Close(), "Close D3D12 fixture graphics commands");
     submit_and_drain(device, *queue.Get(), *commands.Get());
-    verify_pixels(*readback.Get(), footprint, fixture, paired);
+    verify_pixels(*readback.Get(), footprint, fixture, paired, adapter_name);
 }
 
 void verify(const char* pixel_path, const char* vertex_path, const char* image_path, const PixelFixture& fixture,
-            bool paired) {
+            bool paired, Adapter adapter) {
     const auto signature = verified_root_signature(image_path, fixture, paired);
     const auto pixel = read_shader(pixel_path);
     const auto vertex = read_shader(vertex_path);
-    const auto device = create_warp_device();
+    const auto device = create_test_device(adapter);
+    const std::string_view adapter_name = adapter == Adapter::Hardware ? "Hardware" : "WARP";
 
     ComPtr<ID3D12RootSignature> root;
     check(device->CreateRootSignature(0, signature.data(), signature.size(), IID_PPV_ARGS(root.GetAddressOf())),
@@ -423,11 +489,15 @@ void verify(const char* pixel_path, const char* vertex_path, const char* image_p
     const auto pipeline = create_pipeline(*device.Get(), root.Get(), pixel, vertex, fixture.format);
     if (paired) {
         const auto input = upload_paired_vertices(*device.Get(), true);
-        draw_and_verify(*device.Get(), root.Get(), pipeline.Get(), fixture, &input);
+        draw_and_verify(*device.Get(), root.Get(), pipeline.Get(), fixture, &input, adapter_name);
         const auto invalid_varying = upload_paired_vertices(*device.Get(), false);
-        draw_and_verify(*device.Get(), root.Get(), pipeline.Get(), fixture, &invalid_varying);
+        draw_and_verify(*device.Get(), root.Get(), pipeline.Get(), fixture, &invalid_varying, adapter_name);
     } else {
-        draw_and_verify(*device.Get(), root.Get(), pipeline.Get(), fixture, nullptr);
+        draw_and_verify(*device.Get(), root.Get(), pipeline.Get(), fixture, nullptr, adapter_name);
+    }
+    if (adapter == Adapter::Hardware) {
+        report_debug_messages(*device.Get(), true);
+        std::cout << "D3D12 GPU-based validation reported no errors\n";
     }
 }
 
@@ -445,15 +515,17 @@ int main(int argc, char** argv) {
         return 0;
     }
     const bool uint32 = argc >= 5 && std::string_view(argv[4]) == "--uint32";
-    const bool paired = argc == 6 && uint32 && std::string_view(argv[5]) == "--paired";
-    if (argc != 4 && !(argc == 5 && uint32) && !paired) {
+    const bool paired = argc >= 6 && uint32 && std::string_view(argv[5]) == "--paired";
+    const bool hardware = argc == 7 && paired && std::string_view(argv[6]) == "--hardware";
+    if (argc != 4 && !(argc == 5 && uint32) && !(argc == 6 && paired) && !hardware) {
         std::cerr << "Usage: p6_d3d12_native_pixel_test <pixel.dxil> <vertex.dxil> <local_title_image>"
-                     " [--uint32 [--paired]]\n"
+                     " [--uint32 [--paired [--hardware]]]\n"
                   << "       p6_d3d12_native_pixel_test --emit-vs [--uint32]\n";
         return 2;
     }
     try {
-        verify(argv[1], argv[2], argv[3], uint32 ? uint32_fixture : float32_fixture, paired);
+        verify(argv[1], argv[2], argv[3], uint32 ? uint32_fixture : float32_fixture, paired,
+               hardware ? Adapter::Hardware : Adapter::Warp);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

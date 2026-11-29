@@ -52,7 +52,9 @@ hardware.
   binding. Desktop WARP ran both lowered original shader stages with the VS
   `PRIV`, recorded 10 by 12 target and authored root buffer. Both the valid
   and missing-varying cases matched all 120 pixels. All 20 strict CTest cases
-  passed. The original game-provided backing and draw start are still needed.
+  passed. Both draws also matched every pixel on RTX 3050 Laptop (`10de:25a2`)
+  under the shared lease, with zero D3D12 GPU-based validation errors. The
+  original game-provided backing and draw start are still needed.
 - The bridge now decodes the verified `grcBuffer` DWORD count and low-12-bit
   stride correctly. It keeps the original backing extent alongside the
   aligned resource width. All 20 strict CTest cases passed, including fixtures

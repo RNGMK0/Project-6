@@ -36,7 +36,9 @@ Review the latest shared backend branches before each integration round.
   Using the translated vertex-stage PRIV, WARP matched all pixels of the
   10 by 12 pass for both an authored root buffer and an invalid varying
   header. The raw SRV validator checks the full nonindexed vertex range before
-  binding. All 20 strict CTest cases passed again.
+  binding. All 20 strict CTest cases passed again. The RTX 3050 Laptop GPU
+  (`10de:25a2`) matched all 120 pixels in each draw under the shared lease.
+  D3D12 GPU-based validation reported no errors.
 - The bridge preserves stage-specific buffer extent and current address lookup
   across retirement. The paired passive buffer callback classifies success,
   backing-only and failure with the original `AL` and typed metadata. It passed
@@ -48,7 +50,7 @@ Review the latest shared backend branches before each integration round.
    host. Pair a successful buffer lifetime with a native bridge resource when
    its backing extent, object identity and destruction boundary are verified.
 2. Capture the recorded UInt32 pipeline's original vertex bytes and draw range.
-   Verify the two lowered stages on the RTX under the shared test lease.
+   Use the paired WARP and RTX readbacks as the regression baseline.
 3. Verify the renderer's initialization, command submission and presentation
    boundaries before connecting native resource and draw callbacks.
 4. Generalize shader lowering from additional observed PSOs and explicit
