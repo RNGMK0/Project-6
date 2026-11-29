@@ -1,0 +1,78 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace project6::rhi {
+
+enum class Adapter {
+    Hardware,
+    Warp,
+};
+
+class Device {
+    struct State;
+
+public:
+    class Buffer {
+    public:
+        Buffer(Buffer&&) noexcept;
+        Buffer& operator=(Buffer&&) noexcept;
+        ~Buffer();
+
+        [[nodiscard]] std::size_t size() const noexcept;
+
+    private:
+        friend class Device;
+        struct Resource;
+
+        explicit Buffer(std::unique_ptr<Resource> resource);
+        std::unique_ptr<Resource> resource_;
+    };
+
+    class Texture2D {
+    public:
+        Texture2D(Texture2D&&) noexcept;
+        Texture2D& operator=(Texture2D&&) noexcept;
+        ~Texture2D();
+
+    private:
+        friend class Device;
+        struct Resource;
+
+        explicit Texture2D(std::unique_ptr<Resource> resource);
+        std::unique_ptr<Resource> resource_;
+    };
+
+    explicit Device(Adapter adapter = Adapter::Hardware);
+    ~Device();
+    Device(const Device&) = delete;
+    Device& operator=(const Device&) = delete;
+
+    [[nodiscard]] std::wstring adapter_name() const;
+    // Fresh buffers have unspecified contents until initialized by upload().
+    [[nodiscard]] Buffer create_buffer(std::size_t bytes) const;
+
+    // Transfers are synchronous and reject empty or out-of-bounds ranges.
+    void upload(const Buffer& destination, std::size_t offset, std::span<const std::byte> bytes) const;
+    [[nodiscard]] std::vector<std::byte> readback(
+        const Buffer& source, std::size_t offset, std::size_t bytes) const;
+
+    // One RGBA8 UNORM subresource. Transfers use tightly packed CPU rows.
+    [[nodiscard]] Texture2D create_rgba8_texture(std::uint32_t width, std::uint32_t height) const;
+    void upload(const Texture2D& destination, std::span<const std::byte> pixels) const;
+    [[nodiscard]] std::vector<std::byte> readback(const Texture2D& source) const;
+
+private:
+    [[nodiscard]] const Buffer::Resource& check_range(
+        const Buffer& buffer, std::size_t offset, std::size_t bytes) const;
+    [[nodiscard]] const Texture2D::Resource& check_texture(const Texture2D& texture) const;
+
+    std::shared_ptr<State> state_;
+};
+
+} // namespace project6::rhi
