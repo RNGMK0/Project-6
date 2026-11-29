@@ -430,6 +430,41 @@ void verify_inflate_fssm_and_priv() {
                 fssm.stages[1].used_resource_count == 3U && fssm.stages[1].code_size_bytes == 8U,
             "FSSM CS stage summary mismatch");
 
+    Bytes native_part(0x34 + xbch.size(), std::byte{0});
+    put_word(native_part, 0, 0x66U);
+    put_word(native_part, 4, static_cast<std::uint32_t>(native_part.size() / 4));
+    put_fourcc(native_part, 8, "DXIL");
+    put_word(native_part, 12, 0x106U);
+    put_word(native_part, 16, 0x28U);
+    put_word(native_part, 20, 4U);
+    put_fourcc(native_part, 0x18, "XDAT");
+    put_word(native_part, 0x1c, 1);
+    put_word(native_part, 0x24, 0xdU);
+    put_word(native_part, 0x28, 0x34U);
+    put_word(native_part, 0x2c, static_cast<std::uint32_t>(xbch.size()));
+    std::copy(xbch.begin(), xbch.end(), native_part.begin() + 0x34);
+    const auto native_code = extract_xdat_fssm_stages(native_part);
+    require(native_code.size() == 2 && native_code[0].metadata.stage == FssmHwStage::Ps &&
+                native_code[0].code.size() == 8 && native_code[1].metadata.stage == FssmHwStage::Cs &&
+                native_code[1].code.size() == 8,
+            "XDAT did not expose both bounded native code ranges");
+    const auto native_inventory = inventory_shader_container(make_container({{"DXIL", native_part}}));
+    require(!native_inventory.parts[0].program->dxil->has_llvm_bitcode_magic,
+            "A native placeholder was reported as LLVM bitcode");
+    put_word(native_part, 0x28, 0x30U);
+    bool rejected_range = false;
+    try {
+        (void)extract_xdat_fssm_stages(native_part);
+    } catch (const std::runtime_error&) {
+        rejected_range = true;
+    }
+    require(rejected_range, "XDAT accepted an XBCH record overlapping bitcode");
+    put_word(native_part, 16, static_cast<std::uint32_t>(native_part.size() - 4 - 8));
+    std::copy(xbch.begin(), xbch.end(), native_part.begin() + 0x30);
+    const auto native_before_bitcode = extract_xdat_fssm_stages(native_part);
+    require(native_before_bitcode.size() == 2 && native_before_bitcode[0].code == native_code[0].code,
+            "XDAT did not expose native instructions before the legacy bitcode range");
+
     // 6. Reject corrupt Adler-32 trailer on XBCH.
     Bytes bad_xbch = xbch;
     bad_xbch.back() ^= std::byte{0x01};

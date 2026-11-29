@@ -70,6 +70,13 @@ if(BUILD_TESTING)
 endif()
 
 if(WIN32)
+    add_library(project6_native_pixel_lowering STATIC src/native_pixel_lowering.cpp)
+    target_include_directories(project6_native_pixel_lowering PUBLIC include)
+    target_compile_features(project6_native_pixel_lowering PUBLIC cxx_std_20)
+    target_compile_definitions(project6_native_pixel_lowering PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(project6_native_pixel_lowering PRIVATE bcrypt)
+    target_link_libraries(p6_shader_inventory PRIVATE project6_native_pixel_lowering)
+
     add_library(project6_rhi STATIC src/d3d12_device.cpp src/d3d12_descriptor_slots.cpp src/d3d12_priv_root_signature.cpp
                                     src/d3d12_root_signature.cpp src/texture_replay.cpp)
     target_include_directories(project6_rhi PUBLIC include)
@@ -95,6 +102,10 @@ if(WIN32)
     target_link_libraries(p6_rage_probe PRIVATE project6_rage_runtime)
 
     if(BUILD_TESTING)
+        add_executable(p6_native_pixel_lowering_test tests/native_pixel_lowering.cpp)
+        target_link_libraries(p6_native_pixel_lowering_test PRIVATE project6_native_pixel_lowering)
+        add_test(NAME rhi.native_pixel_lowering COMMAND p6_native_pixel_lowering_test)
+
         add_test(NAME rhi.rage_runtime_rejects_unrelated_image COMMAND p6_rage_probe --self-test)
 
         add_executable(p6_d3d12_priv_root_signature_test tests/d3d12_priv_root_signature.cpp)

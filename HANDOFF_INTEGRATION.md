@@ -17,12 +17,17 @@ is open. Review and fetch the shared branch before each integration round.
   Desktop DXC rejected their accompanying four-byte LLVM placeholders.
 - Use the shared hardware-test wrapper for all RTX activity. It passed
   two-process contention, nonzero exit forwarding and reacquisition tests.
+  The Scarlett ABI test passed on RTX 3050 Laptop with GPU validation enabled.
   [Coordination](docs/AGENT_COORDINATION.md)
+- The XDAT extractor now reaches bounded native code bytes. One exact
+  `32_R` pixel variant lowers through SDK DXC to desktop `ps_6_0`.
+  [Native shader bring-up](docs/NATIVE_SHADER_BRINGUP.md)
 
 ## Next integration proof
 
 Validate the first exact native pixel shader variant through desktop DXIL,
 then capture a typed engine-originated event from a verified offline host.
-The historical VIctory logs establish reference behavior. They do not show
-Project 6 handling the title's calls. Production resource routing, general
-shader lowering, and the first genuine title frame remain open.
+Historical VIctory logs establish reference behavior. Inspected local
+launchers register a synthetic active-license provider. A fresh title
+session needs an entitlement-preserving offline host. Production resource
+routing, general shader lowering and the first genuine title frame remain open.

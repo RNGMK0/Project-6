@@ -25,6 +25,12 @@ hardware.
   a four-byte LLVM payload without the bitcode magic. Desktop root translation
   succeeded independently. Execution of these programs requires native shader
   lowering or a separately verified intact DXIL source.
+- XDAT extraction follows a bounded XBCH range on either side of the bitcode
+  and exposes complete FSSM instruction words. The first exact Float32 `32_R`
+  pixel variant compiles through Windows SDK DXC and disassembles to a scalar
+  flat input and scalar output. All 19 strict CTest cases passed. The compatible
+  path covers this content digest and export variant only.
+  [Native shader bring-up](docs/NATIVE_SHADER_BRINGUP.md)
 - Live acceptance still needs an authorized offline host event, a validated
   call path into `ScarlettRhiBridge`, shader execution and a native frame.
 
