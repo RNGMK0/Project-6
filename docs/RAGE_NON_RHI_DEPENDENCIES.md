@@ -18,7 +18,6 @@ While replacing `d3d12_xs.dll`, `xg_xs.dll`, and the GPU uses of `xmem.dll` at t
 | `GameInput.dll` | 1 | `#1` (ordinal import `0x6793f10`, stub `0x145F3FED0`) | Xbox GDK `GameInputCreate` controller/keyboard input | **Native Windows `GameInput.dll`** or XInput/Win32 keyboard shim |
 | `api-ms-win-core-psm-appnotify-l1-1-{0,1}.dll` | 4 | `RegisterAppStateChangeNotification`, `RegisterAppConstrainedChangeNotification`, `Unregister...` (`0x6793b38..0x6793b58`) | Xbox Process State Management suspend/constrain callbacks | **Shim** (always active / foreground PC window semantics) |
 | `libHttpClient.GDK.dll` | 35 | `HCInitialize`, `HCHttpCallCreate`, `HCHttpCallPerformAsync`, ... (`0x6793ff0..0x6794118`) | GDK HTTP client (Social Club / telemetry) | **Offline Shim / WinHTTP Bridge** (return clean offline/timeout codes in authorized offline bring-up environment) |
-| `XCurl.dll` | imported | Xbox GDK libcurl wrapper (reported by `p6_pe_import_inventory`) | Network HTTP transport | **Offline Shim / Stub** in authorized offline bring-up |
 
 ---
 

@@ -5,6 +5,19 @@ on a Windows PC. Completion requires gameplay on the verified title build,
 correct rendering, stable sessions, and measured performance on the target
 hardware.
 
+## Native integration milestones (`rage-native-integration`)
+
+- The worktree starts from `259699f`, including XMem G1–G3. The build-locked
+  diagnostic DLL and CLI passed strict MSVC Release and all 16 CTest cases.
+  The read-only file and non-executing image-map checks passed on the local
+  exact title executable. Both verified 20 x64 entry ranges and eight renderer
+  storage locations. The mapped probe matched all 20 entry prefixes.
+- The actual draw call sites pass `RenderCtx` and a dirty-bit mask. Their
+  command-list helper takes the embedded pool address and publishes through
+  the outer context. See [RAGE runtime diagnostics](docs/RAGE_RUNTIME_DIAGNOSTICS.md).
+- Live acceptance still needs an authorized offline host event, a validated
+  call path into `ScarlettRhiBridge`, shader execution and a native frame.
+
 ## Verified baseline
 
 - Descriptor write notifications and the reference snapshot scan have portable tests.

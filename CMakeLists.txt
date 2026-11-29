@@ -80,7 +80,19 @@ if(WIN32)
     target_link_libraries(project6_scarlett_abi PUBLIC project6_rhi project6_xbox_texture_layout
                           project6_shader_container)
 
+    add_library(project6_rage_runtime SHARED src/rage_runtime.cpp)
+    target_include_directories(project6_rage_runtime PUBLIC include)
+    target_compile_features(project6_rage_runtime PUBLIC cxx_std_20)
+    target_compile_definitions(project6_rage_runtime PRIVATE
+        PROJECT6_RAGE_RUNTIME_EXPORTS WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(project6_rage_runtime PRIVATE bcrypt)
+
+    add_executable(p6_rage_probe tools/rage_probe.cpp)
+    target_link_libraries(p6_rage_probe PRIVATE project6_rage_runtime)
+
     if(BUILD_TESTING)
+        add_test(NAME rhi.rage_runtime_rejects_unrelated_image COMMAND p6_rage_probe --self-test)
+
         add_executable(rhi_root_signature_test tests/d3d12_root_signature.cpp)
         target_link_libraries(rhi_root_signature_test PRIVATE project6_rhi d3d12 dxgi)
         add_test(NAME rhi.warp.root_signature COMMAND rhi_root_signature_test)

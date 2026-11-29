@@ -127,6 +127,7 @@ Observed RAGE `.rdata` vtables (`0x61e0340..0x61e0780` and `0x61ecc80..0x61ed050
 
 ### 2.7 Command Recording, State Tracking & Submission
 - **Render Context (`0x47AC0`+ bytes)**: `0x5861b40` ctor; `0x0188430` opens/resets active command list (`0x2474be0 -> 0x2474cc0 -> CmdList6::ResetX +0x458`); `0x032520` (`draw_ctx_flush`, `6037` B) flushes topology, PSO, graphics root sig, IA vertex/index buffers, viewports/scissors, OM render targets, blend/stencil/depth-bounds, shading rate, sample mask; `0x032130` (`draw_root_bind`, `1005` B) binds graphics root tables/constants/SRVs/UAVs.
+  The command-list acquire helper takes the embedded address `ctx + 0x12780` and publishes the list at `ctx + 0x127c8`. Its result is consumed through that field at both verified call sites. [Exact-build diagnostics](RAGE_RUNTIME_DIAGNOSTICS.md)
 - **Draw & Dispatch Entry Points (`0x248ca90..0x248d500`, `0x31d50`, `0x31a00`)**:
   - Graphics draws (`0x248ce00..0x248d500`) flush `0x32520`/`0x32130` and invoke `DrawIndexedInstanced` (`+0x68`) or `ExecuteIndirect` (`+0x1E8`).
   - Compute (`0x248c2a0`, `0x248c6b0`, `0x248ca90`, `0x248cbe0`, `0x248cd20`) bind compute root sig/PSO (`+0xC8`, `+0x108`, `+0x118`, `+0x138`, `+0x158`, `+0x168`) and invoke `ExecuteIndirect` / `Dispatch`.

@@ -4,6 +4,20 @@ Follow [AGENTS.md](AGENTS.md) for source and evidence rules, [PROGRESS.md](PROGR
 for milestone status, and the RAGE engine reverse-engineering docs in `docs/` before
 extending the runtime adapter or D3D12 backend.
 
+## Native integration worktree
+
+`D:\Project 6\rhi-integration` tracks `rage-native-integration` from
+`origin/rhi-replacement` at `259699f`. `D:\Project 6\rhi` is Freebuff's
+worktree. The integration runtime's passive probe now verifies the title's
+file identity, 20 x64 entry ranges, and eight renderer storage locations.
+All 20 entry prefixes matched in a non-executing Windows image mapping.
+The probe and corrections to the `RenderCtx` contract are documented in
+[RAGE runtime diagnostics](docs/RAGE_RUNTIME_DIAGNOSTICS.md).
+
+Next capture a typed boundary event from a cooperative authorized offline
+host. Keep genuine title execution, passive mapping, and WARP regression
+results separately identified.
+
 ## Reproduce the verified baseline
 
 On Windows with MSVC, the Windows SDK (`10.0.26100.0`), and CMake:
