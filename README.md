@@ -60,6 +60,12 @@ Append `--gpu-timing` to collect D3D12 timestamps around each draw and its
 resource barriers. The WARP stress test also checks that every measured draw
 produces a timestamp pair.
 
+`replay_texture_commands` takes an ordered, typed stream of texture creates,
+pitched uploads, blits, captures, and releases. The Windows replay test
+checks chained blits, the order and bytes of captures, and recovery after
+a rejected command. To repeat it on the hardware adapter, run
+`rhi_texture_replay_test --hardware --validate` with Graphics Tools installed.
+
 ## Validate descriptor notifications
 
 The portable descriptor tracker merges overlapping writes into slot ranges.

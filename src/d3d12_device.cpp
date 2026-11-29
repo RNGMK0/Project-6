@@ -1,6 +1,7 @@
 #include "project6/rhi.hpp"
 #include "project6/constant_ring.hpp"
 #include "project6/d3d12_root_signature.hpp"
+#include "d3d12_descriptor_slots.hpp"
 
 #include <windows.h>
 #include <d3d12.h>
@@ -155,14 +156,13 @@ struct BlitTimestamps {
                               readback.Get(), slot * bytes_per_draw);
     }
 
-    void retire(UINT slot) {
+    UINT64 elapsed_ticks(UINT slot) const {
         std::array<UINT64, queries_per_draw> values;
         std::memcpy(values.data(), mapped + slot * bytes_per_draw, bytes_per_draw);
         if (values[1] < values[0]) {
             throw std::runtime_error("D3D12 blit timestamps are out of order");
         }
-        ticks += values[1] - values[0];
-        ++count;
+        return values[1] - values[0];
     }
 
     BlitGpuTiming take() noexcept {
@@ -180,15 +180,12 @@ struct BlitPipeline {
     struct Slot {
         ComPtr<ID3D12CommandAllocator> allocator;
         ComPtr<ID3D12GraphicsCommandList> commands;
-        ComPtr<ID3D12Resource> source;
-        ComPtr<ID3D12Resource> target;
-        UINT64 fence = 0;
     };
 
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pipeline;
     ComPtr<ID3D12DescriptorHeap> cpu_views;
-    ComPtr<ID3D12DescriptorHeap> visible_views;
+    detail::D3D12DescriptorSlots descriptors;
     ComPtr<ID3D12DescriptorHeap> rtvs;
     ComPtr<ID3D12Resource> upload;
     ConstantRing constants{upload_capacity};
@@ -196,16 +193,13 @@ struct BlitPipeline {
     UINT view_stride;
     UINT rtv_stride;
     std::array<Slot, slot_count> slots;
-    UINT next_slot = 0;
 
     BlitPipeline(ID3D12Device& device, ComPtr<ID3D12Resource> constant_upload)
-        : upload(std::move(constant_upload)),
+        : descriptors(device, slot_count, views_per_slot, 0), upload(std::move(constant_upload)),
           view_stride(device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)),
           rtv_stride(device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)) {
         create_pipeline(device);
         cpu_views = create_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, views_per_slot);
-        visible_views = create_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, slot_count * views_per_slot,
-                                    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
         rtvs = create_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, slot_count);
         for (auto& slot : slots) {
             check(device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -240,12 +234,8 @@ struct BlitPipeline {
             upload->GetGPUVirtualAddress() + allocation.offset, static_cast<UINT>(allocation.size)
         };
         device.CreateConstantBufferView(&cbv, {cpu_srv.ptr + view_stride});
-        const auto table_offset = index * views_per_slot * view_stride;
-        auto visible_cpu = visible_views->GetCPUDescriptorHandleForHeapStart();
-        visible_cpu.ptr += table_offset;
-        device.CopyDescriptorsSimple(views_per_slot, visible_cpu, cpu_srv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        auto visible_gpu = visible_views->GetGPUDescriptorHandleForHeapStart();
-        visible_gpu.ptr += table_offset;
+        device.CopyDescriptorsSimple(views_per_slot, descriptors.resource_cpu(index), cpu_srv,
+                                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         auto rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
         rtv.ptr += index * rtv_stride;
         device.CreateRenderTargetView(target, nullptr, rtv);
@@ -262,10 +252,10 @@ struct BlitPipeline {
             transition(target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET),
         };
         list->ResourceBarrier(static_cast<UINT>(before.size()), before.data());
-        ID3D12DescriptorHeap* heaps[] = {visible_views.Get()};
+        ID3D12DescriptorHeap* heaps[] = {descriptors.resource_heap()};
         list->SetDescriptorHeaps(1, heaps);
         list->SetGraphicsRootSignature(root.Get());
-        list->SetGraphicsRootDescriptorTable(0, visible_gpu);
+        list->SetGraphicsRootDescriptorTable(0, descriptors.resource_gpu(index));
         const D3D12_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
         const D3D12_RECT bounds{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
         list->RSSetViewports(1, &viewport);
@@ -286,9 +276,8 @@ struct BlitPipeline {
 
 private:
     static ComPtr<ID3D12DescriptorHeap> create_heap(
-        ID3D12Device& device, D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count,
-        D3D12_DESCRIPTOR_HEAP_FLAGS flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE) {
-        const D3D12_DESCRIPTOR_HEAP_DESC desc{type, count, flags, 0};
+        ID3D12Device& device, D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count) {
+        const D3D12_DESCRIPTOR_HEAP_DESC desc{type, count, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
         ComPtr<ID3D12DescriptorHeap> heap;
         check(device.CreateDescriptorHeap(&desc, IID_PPV_ARGS(heap.GetAddressOf())), "Create blit descriptor heap");
         return heap;
@@ -452,17 +441,20 @@ struct Device::State {
         }
         if (blits) {
             blits->constants.retire(completed);
-            for (UINT i = 0; i < BlitPipeline::slot_count; ++i) {
-                auto& slot = blits->slots[i];
-                if (slot.fence != 0 && slot.fence <= completed) {
-                    if (blit_timestamps) {
-                        blit_timestamps->retire(i);
+            if (blit_timestamps) {
+                UINT64 ticks = 0;
+                UINT64 draws = 0;
+                for (UINT i = 0; i < BlitPipeline::slot_count; ++i) {
+                    const auto slot_fence = blits->descriptors.slot_fence(i);
+                    if (slot_fence != 0 && slot_fence <= completed) {
+                        ticks += blit_timestamps->elapsed_ticks(i);
+                        ++draws;
                     }
-                    slot.source.Reset();
-                    slot.target.Reset();
-                    slot.fence = 0;
                 }
+                blit_timestamps->ticks += ticks;
+                blit_timestamps->count += draws;
             }
+            blits->descriptors.retire(completed);
         }
     }
 
@@ -503,9 +495,8 @@ struct Device::State {
                 allocate_buffer(BlitPipeline::upload_capacity, D3D12_HEAP_TYPE_UPLOAD,
                                 D3D12_RESOURCE_STATE_GENERIC_READ));
         }
-        const auto index = blits->next_slot;
-        auto& slot = blits->slots[index];
-        wait_for(slot.fence);
+        wait_for(blits->descriptors.next_fence());
+        const auto index = blits->descriptors.next_slot();
         const auto allocation = blits->constants.reserve(sizeof(options.color_multiplier), complete);
         if (!allocation) {
             throw std::logic_error("Blit constant ring still full after a descriptor slot retired");
@@ -513,16 +504,14 @@ struct Device::State {
         try {
             blits->record(*device.Get(), index, source.Get(), target.Get(), width, height, options, *allocation,
                           blit_timestamps.get());
+            const std::array resources{source.Get(), target.Get()};
+            blits->descriptors.commit(complete, resources);
         } catch (...) {
             blits->constants.cancel();
             throw;
         }
-        slot.source = source;
-        slot.target = target;
-        slot.fence = complete;
         blits->constants.commit();
-        enqueue(slot.commands.Get(), complete);
-        blits->next_slot = (index + 1) % BlitPipeline::slot_count;
+        enqueue(blits->slots[index].commands.Get(), complete);
     }
 
     void wait_idle() {

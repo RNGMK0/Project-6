@@ -26,9 +26,9 @@ Append `--validate` to the WARP or hardware command to repeat the GPU-based
 validation run. Both adapters reported zero D3D12 errors.
 The blit now uses the host-neutral descriptor table translator. Its Windows
 test deserializes the layout and creates a native root signature on WARP.
-A separate WARP dispatch binds an SRV, UAV and sampler and checks 96 output
-bytes. Both the dispatch and transfer tests passed 15 consecutive runs.
-Linear texture uploads now accept bounded padded source rows. All eight CTest
+A WARP dispatch verifies SRV, UAV and sampler bindings across two reused slots.
+The shared descriptor code retires resources for both draws and compute.
+Linear texture uploads now accept bounded padded source rows. All nine CTest
 cases pass. `rhi_blit_stress --hardware 120 16` verified 1,920 synthetic 1080p
 blits per run on the RTX across three runs. See `PROGRESS.md` for timings and
 DXGI memory samples.
@@ -37,6 +37,8 @@ The WARP and RTX runs collected one timestamp pair per measured blit.
 The queued upload path retains staging through its fence. The transfer test
 overwrites the CPU source after enqueue and checks the subsequent draws on both
 adapters. GPU validation and 20 repeated RTX runs passed.
+The typed texture replay test passes on WARP and RTX. It checks ordered
+captures, resource release before the fence, and recovery after a rejected command.
 The PE import inventory found five graphics imports in the local x64 image.
 Names and slot locations agree with `dumpbin`. The input hash was unchanged.
 Run `p6_pe_import_inventory <image.exe> --graphics` to repeat the inventory.
@@ -50,5 +52,5 @@ contracts independently. Keep console SDK
 material, game files, and extracts outside the repository.
 
 The active local checkout is `D:\Project 6\rhi` on `codex/rhi-continuation`,
-based on `rhi-constant-upload` at `7ded38c`. Continue with reusable descriptor
-bindings and verified guest graphics contracts.
+based on `rhi-constant-upload` at `7ded38c`. Continue with trace-derived copy
+fixtures and verified guest graphics contracts.

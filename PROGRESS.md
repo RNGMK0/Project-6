@@ -8,13 +8,11 @@ hardware.
 ## Verified baseline
 
 - Descriptor write notifications and the reference snapshot scan have portable tests.
-- The Windows WARP suite verifies buffer transfers, padded RGBA8 texture transfers,
-  and three textured draws with fence-protected descriptor reuse.
 - The read-only PE inventory passed synthetic PE32 and PE32+ tests, including
   malformed inputs. It found five named graphics imports in the local x64
   image. `dumpbin` confirmed the names and table locations. A before-and-after
   SHA-256 comparison confirmed identical input bytes.
-- MSVC Release and all eight CTest cases pass locally. The mapped CBV ring
+- MSVC Release and all nine CTest cases pass locally. The mapped CBV ring
   preserves distinct constants across four WARP draws that reuse two slots.
   The same pixel checks pass natively on the RTX 3050 Laptop GPU (PCI
   `10DE:25A2`, subsystem `13B61462`, NVIDIA driver `610.78`). The DXGI label
@@ -24,9 +22,10 @@ hardware.
   test checks range order, register spaces, offsets, visibility, and all four
   descriptor kinds. The blit binds the translated SRV/CBV table and matches
   all expected pixels on WARP and the hardware adapter.
-- WARP compute binds an SRV, a structured-buffer UAV, and a separate sampler
-  table from the host-neutral layout. The workload matched all 96 output bytes
-  across 15 consecutive integrated runs.
+- Draws and compute use a shared descriptor slot implementation. WARP
+  compute verifies 384 bytes across four workloads using two slots, distinct
+  inputs and sampler modes, and SRV/UAV references that survive through the
+  fence. The dispatch test passed 20 consecutive standalone runs.
 - A bounded RGBA8 subresource view preserves source offsets and pitches. WARP
   and RTX readback matched rows from a source whose width, offset and pitch
   exercise different padding from the D3D12 copy footprint. The portable test
@@ -43,12 +42,14 @@ hardware.
   through the copy fence. D3D12 validation passed on WARP and RTX, and the
   complete round trip passed 20 more times on RTX. The draw test replaces the
   CPU source bytes after enqueue and verifies both in-flight upload results.
+- Typed texture replay accepts ordered create, upload, draw, capture and release
+  commands with explicit IDs. WARP and RTX GPU validation passed replay of three
+  chained blits, byte-exact captures and recovery from invalid commands.
 
 ## Backlog
 
 | Priority | Work | Acceptance evidence |
 | --- | --- | --- |
-| 2 | Add reusable fence-retired UAV and sampler bindings to the host adapter. | Execute overlapping dispatches, retire the bindings safely, and compare readback when the same descriptor slots are reused. |
 | 3 | Decode the verified title's tiled texture and graphics command contracts. | Record the exact resource layout, subresource data and command lifetimes, then compare a decoded texture with a linear reference. |
 | 3 | Build the guest-facing graphics adapter and shader translation path. | Run an original fixture through guest input, host command recording, and pixel readback. |
 | 4 | Exercise target-title rendering, streaming and presentation. | Compare frame captures, including streets, shadows, and textures under streaming pressure. |

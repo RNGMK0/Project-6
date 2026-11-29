@@ -42,7 +42,8 @@ if(BUILD_TESTING)
 endif()
 
 if(WIN32)
-    add_library(project6_rhi STATIC src/d3d12_device.cpp src/d3d12_root_signature.cpp)
+    add_library(project6_rhi STATIC src/d3d12_device.cpp src/d3d12_descriptor_slots.cpp
+                                    src/d3d12_root_signature.cpp src/texture_replay.cpp)
     target_include_directories(project6_rhi PUBLIC include)
     target_compile_features(project6_rhi PUBLIC cxx_std_20)
     target_compile_definitions(project6_rhi PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -55,6 +56,7 @@ if(WIN32)
         add_test(NAME rhi.warp.root_signature COMMAND rhi_root_signature_test)
 
         add_executable(rhi_descriptor_dispatch_test tests/d3d12_descriptor_dispatch.cpp)
+        target_include_directories(rhi_descriptor_dispatch_test PRIVATE src)
         target_link_libraries(rhi_descriptor_dispatch_test PRIVATE project6_rhi d3d12 dxgi d3dcompiler)
         add_test(NAME rhi.warp.descriptor_dispatch COMMAND rhi_descriptor_dispatch_test)
 
@@ -62,11 +64,16 @@ if(WIN32)
         target_link_libraries(rhi_transfer_test PRIVATE project6_rhi)
         add_test(NAME rhi.warp.transfer_roundtrip COMMAND rhi_transfer_test --warp)
 
+        add_executable(rhi_texture_replay_test tests/texture_replay.cpp)
+        target_link_libraries(rhi_texture_replay_test PRIVATE project6_rhi)
+        add_test(NAME rhi.warp.texture_replay COMMAND rhi_texture_replay_test --warp)
+
         add_executable(rhi_blit_stress tests/blit_stress.cpp)
         target_link_libraries(rhi_blit_stress PRIVATE project6_rhi)
         add_test(NAME rhi.warp.blit_stress COMMAND rhi_blit_stress --warp 3 4 --gpu-timing)
 
         set_tests_properties(rhi.warp.root_signature rhi.warp.descriptor_dispatch
-                             rhi.warp.transfer_roundtrip rhi.warp.blit_stress PROPERTIES TIMEOUT 60)
+                             rhi.warp.transfer_roundtrip rhi.warp.texture_replay rhi.warp.blit_stress
+                             PROPERTIES TIMEOUT 60)
     endif()
 endif()
