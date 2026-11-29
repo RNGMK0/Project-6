@@ -536,6 +536,21 @@ struct Device::State {
     std::atomic<std::uint64_t> mip_clamped_blit_count{0};
     std::atomic<std::uint64_t> streamed_mip_count{0};
     std::atomic<std::uint64_t> streamed_bytes{0};
+    // Live mip-streaming textures, for budget-driven mip eviction. Device is externally serialized,
+    // so the pointers are stable for the duration of a trim call.
+    std::vector<Device::Texture2D::Resource*> streaming_resources;
+
+    void register_streaming_texture(Device::Texture2D::Resource* resource) {
+        const std::lock_guard lock(vram_mutex);
+        streaming_resources.push_back(resource);
+    }
+
+    void unregister_streaming_texture(Device::Texture2D::Resource* resource) {
+        const std::lock_guard lock(vram_mutex);
+        streaming_resources.erase(
+            std::remove(streaming_resources.begin(), streaming_resources.end(), resource),
+            streaming_resources.end());
+    }
 
     mutable std::mutex vram_mutex;
     HeapSuballocator suballocator;
@@ -1606,6 +1621,7 @@ struct Device::Texture2D::Resource {
             }
         }
         if (owner && split) {
+            owner->unregister_streaming_texture(this);
             owner->streaming_texture_count.fetch_sub(1ULL);
             if (!head_resident) {
                 owner->streaming_evicted_count.fetch_sub(1ULL);
@@ -2151,6 +2167,7 @@ Device::Texture2D Device::create_texture2d_impl(
         // never a trim candidate.
         state_->residency.set_pinned(resource->tail_vram_id, true);
         ++state_->streaming_texture_count;
+        state_->register_streaming_texture(resource.get());
     }
     resource->usage = usage;
     resource->format = format;
@@ -2677,8 +2694,72 @@ void Device::set_vram_budget_override(std::uint64_t bytes) const {
     state_->budget_override.store(bytes);
 }
 
+std::size_t Device::evict_streaming_mips_for_budget(std::uint64_t target_budget_bytes) const {
+    std::uint64_t effective = target_budget_bytes;
+    if (effective == 0ULL) {
+        effective = state_->budget_override.load();
+    }
+    if (effective == 0ULL) {
+        effective = local_video_memory().budget_bytes;
+    }
+    if (effective == 0ULL) {
+        return 0U;
+    }
+
+    struct Candidate {
+        std::uint64_t last_used = 0ULL;
+        Texture2D::Resource* resource = nullptr;
+    };
+    std::vector<Candidate> candidates;
+    {
+        const std::lock_guard lock(state_->vram_mutex);
+        candidates.reserve(state_->streaming_resources.size());
+        for (auto* resource : state_->streaming_resources) {
+            if (resource == nullptr || !resource->head_resident) {
+                continue;
+            }
+            const auto entry = state_->residency.get(resource->vram_id);
+            if (entry.has_value() && entry->pinned) {
+                continue;
+            }
+            candidates.push_back(Candidate{entry.has_value() ? entry->last_used_frame : 0ULL, resource});
+        }
+    }
+    std::sort(candidates.begin(), candidates.end(),
+              [](const Candidate& a, const Candidate& b) { return a.last_used < b.last_used; });
+
+    // Capacity is not usage: evicting a high-resolution resource only lowers the high-water mark if
+    // the comparison counts live allocations, not reserved chunk space.
+    const auto used_bytes = [&]() -> std::uint64_t {
+        const std::lock_guard lock(state_->vram_mutex);
+        std::uint64_t used = state_->suballocator.total_allocated_bytes();
+        used += state_->staging_ring ? state_->staging_ring->capacity() : 0ULL;
+        for (const auto& [handle, resource] : state_->standalone_pageables) {
+            const auto entry = state_->residency.get(handle);
+            if (entry.has_value() && entry->resident) {
+                used += entry->byte_size;
+            }
+        }
+        return used;
+    };
+
+    const std::uint64_t high_water = effective - (effective * 15ULL) / 100ULL;  // 85% of the budget
+    std::size_t evicted = 0U;
+    for (const auto& candidate : candidates) {
+        if (used_bytes() <= high_water) {
+            break;
+        }
+        (void)evict_streaming_head(*candidate.resource);
+        ++evicted;
+    }
+    return evicted;
+}
+
 std::size_t Device::trim_vram_to_budget(std::uint64_t target_budget_bytes) const {
-    return state_->trim_vram_to_budget(target_budget_bytes);
+    // Mip-level eviction first: it keeps the texture sampleable at its tail, which is cheaper than
+    // paging out a whole heap, and only then fall back to the residency controller's heap trim.
+    const std::size_t mips = evict_streaming_mips_for_budget(target_budget_bytes);
+    return mips + state_->trim_vram_to_budget(target_budget_bytes);
 }
 
 std::size_t Device::reclaim_empty_heap_chunks() const {
@@ -2700,6 +2781,10 @@ std::uint64_t Device::evict_texture_mips(const Texture2D& texture) const {
     if (!tex.head_resident) {
         throw std::logic_error("The high-resolution mips of this texture are already evicted");
     }
+    return evict_streaming_head(tex);
+}
+
+std::uint64_t Device::evict_streaming_head(Texture2D::Resource& tex) const {
     // Draining both queues is the proof that nothing can still read the high-resolution resource;
     // the block then goes back through the normal fence-guarded release path.
     state_->wait_idle();

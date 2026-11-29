@@ -395,6 +395,11 @@ private:
         const Buffer& buffer, std::size_t offset, std::size_t bytes) const;
     [[nodiscard]] const Texture2D::Resource& check_texture(const Texture2D& texture) const;
     [[nodiscard]] Texture2D::Resource& check_texture_mutable(const Texture2D& texture) const;
+    // Releases one streaming texture's high-resolution resource; the caller has validated the state.
+    std::uint64_t evict_streaming_head(Texture2D::Resource& texture) const;
+    // Evicts unpinned streaming textures, coldest first, until tracked VRAM is under 85% of the
+    // effective budget. Returns the number of high-resolution resources released.
+    std::size_t evict_streaming_mips_for_budget(std::uint64_t target_budget_bytes) const;
     [[nodiscard]] Texture2D create_texture2d_impl(std::uint32_t width, std::uint32_t height,
                                                   TextureFormat format, TextureUsage usage,
                                                   std::uint32_t mip_levels,

@@ -19,7 +19,7 @@ through the shared GPU lease:
 - [x] **M4 — Actual memory-reclaiming mip eviction**
 - [x] **M5 — Asynchronous texture streaming**
 - [x] **M6 — RDNA2 texture decoding optimization**
-- [ ] **M7 — Advanced VRAM residency management**
+- [x] **M7 — Advanced VRAM residency management**
 - [ ] **M8 — Native descriptor management**
 - [ ] **M9 — Persistent pipeline caching**
 - [ ] **M10 — Command submission optimization**
@@ -163,6 +163,32 @@ that uses `element_offset()` per element for BC1/BC3/RGBA8 2D and a thick 3D lay
 retile round trips. `ctest -C Release` is 16/16 and `p6_scarlett_abi_test --hardware --validate`
 passed (it consumes the same detile path). The speedup is relative to this repository's previous
 algorithm on this CPU; it is not a claim about any reference workload.
+
+### M7 — Advanced VRAM residency management — DONE (verified)
+
+`trim_vram_to_budget` now evicts at mip granularity before falling back to the residency
+controller's whole-heap trim. Live streaming textures are tracked in the device; candidates are
+unpinned textures with a resident high-resolution resource, ordered by the residency table's
+last-used frame, and evicted until live usage (suballocator allocations + staging ring + resident
+standalone resources) is at or below 85% of the effective budget. Capacity is deliberately not the
+metric: releasing a high-resolution block lowers live usage immediately even while its chunk stays
+reserved, which is also why a whole-heap trim is the fallback rather than the first move.
+
+Test `test_budget_driven_mip_eviction`: three streaming textures with deterministic LRU order, the
+middle one pinned. A budget equal to current live usage evicts exactly one high-resolution resource
+(the oldest), reports the reclaimed bytes, leaves the pinned and recently used textures intact,
+keeps the heap identity exact, samples the evicted texture from its tail, keeps the pinned texture
+sampling its high-resolution mip, and then restores the demoted texture through promotion plus a
+streaming batch.
+
+Code: `include/project6/rhi.hpp`, `src/d3d12_device.cpp`, `tests/memory_manager.cpp`.
+Verified: clean `/W4 /WX /EHsc /GR` build; `ctest -C Release` 16/16 on WARP; under the shared GPU
+lease `rhi_memory_manager_test --hardware --validate` and `p6_scarlett_abi_test --hardware
+--validate` passed on the RTX 3050 Laptop.
+
+Still open: the policy has no visibility input (it uses LRU only), so a texture that is on screen
+but untouched since a previous frame is as cold as any other until the caller touches it; and the
+streamer that decides which mips to bring back is still the caller's.
 
 ## Conventions
 

@@ -369,3 +369,32 @@ a batch larger than the ring falls back exactly like any other upload and is cou
 What this does not do: it does not decide which mips a texture needs. That policy (view-driven, budget
 aware) belongs to M7, and the caller remains responsible for choosing the resident split at creation
 and for promoting before sampling an evicted mip.
+
+## 9. Budget-driven residency (Milestone 7)
+
+`Device::trim_vram_to_budget` is now two-stage:
+
+1. **Mip eviction** (`evict_streaming_mips_for_budget`). Live streaming textures are registered with
+the device at creation. Candidates are unpinned textures whose high-resolution resource is resident,
+sorted by the residency table's last-used frame; they are evicted in that order until live usage is
+at or below 85% of the effective budget (an explicit target, else `budget_override_bytes`, else the
+DXGI budget).
+2. **Heap/resource trim**. The residency controller's existing LRU plan (whole heaps and standalone
+resources) runs afterwards for whatever the mip pass could not recover.
+
+Live usage for the mip pass is suballocator allocated bytes + the staging ring + resident standalone
+resources. It deliberately excludes reserved chunk capacity: releasing a high-resolution resource
+returns its block to the suballocator immediately, while the chunk owning it stays until the
+Milestone 3 quiescence proof allows retirement. Using capacity as the metric would make a mip
+eviction look like it recovered nothing and evict every streaming texture in the list.
+
+Consequences the caller should know:
+
+- Pinning a streaming texture (`set_texture_pinned`) protects its high-resolution resource from both
+  passes.
+- The policy has no visibility input. It uses LRU only, so the renderer must `touch_resource` a
+  texture it is actually drawing when it wants it to stay hot.
+- Eviction drains both queues (correctness over latency). Budget trims are a frame-boundary cost.
+- Nothing restores the mips automatically: promotion and `stream_texture_mips` are the caller's
+  streaming policy, and sampling an evicted texture clamps to the tail in the meantime.
+- No performance claim: the trim path records no new timing measurements.

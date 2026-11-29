@@ -740,6 +740,96 @@ void test_async_texture_streaming(Adapter adapter) {
                    [&] { (void)dev.stream_texture_mips(texture, {&out_of_range, 1U}); });
 }
 
+void test_budget_driven_mip_eviction(Adapter adapter) {
+    DeviceOptions opts;
+    opts.staging_ring_bytes = 256ULL * 1024ULL;
+    opts.heap_chunk_bytes = 1ULL * 1024ULL * 1024ULL;
+    opts.enable_heap_suballocation = true;
+    Device dev(adapter, opts);
+
+    constexpr std::uint32_t width = 256U;
+    constexpr std::uint32_t height = 256U;
+    constexpr std::uint32_t total_mips = 9U;
+    constexpr std::uint32_t head_mips = 3U;
+    const auto make_mip = [](std::uint32_t value, std::uint32_t mip) {
+        const std::uint32_t mip_width = std::max(1U, 256U >> mip);
+        const std::uint32_t mip_height = std::max(1U, 256U >> mip);
+        std::vector<std::byte> pixels(static_cast<std::size_t>(mip_width) * mip_height * 4U);
+        for (std::size_t p = 0; p < pixels.size(); p += 4U) {
+            pixels[p + 0] = static_cast<std::byte>(value);
+            pixels[p + 1] = static_cast<std::byte>(value);
+            pixels[p + 2] = static_cast<std::byte>(value);
+            pixels[p + 3] = static_cast<std::byte>(255U);
+        }
+        return pixels;
+    };
+
+    // Three streaming textures, oldest-first so the LRU order is deterministic.
+    std::vector<Device::Texture2D> textures;
+    for (std::uint32_t i = 0; i < 3U; ++i) {
+        textures.push_back(dev.create_streaming_texture2d(width, height, TextureFormat::Rgba8Unorm,
+                                                         head_mips, total_mips));
+        // Upload the head mips and the first tail mip: after eviction the clamped blit samples it.
+        for (std::uint32_t mip = 0; mip <= head_mips; ++mip) {
+            dev.upload(textures.back(), make_mip(100U + i, mip), mip);
+        }
+        dev.advance_frame();
+    }
+    dev.set_texture_pinned(textures[1], true);
+    dev.touch_resource(textures[2]);
+
+    const auto before = dev.memory_stats();
+    const std::uint64_t cold_head_bytes = textures[0].high_mip_bytes();
+    require(before.mip_streaming_texture_count == 3U && cold_head_bytes > 0ULL,
+            "Budget eviction test needs three live streaming textures");
+
+    // A budget whose 85% high-water mark sits just under current live usage: the coldest
+    // high-resolution resource alone must come back, and the pinned one must not.
+    dev.set_vram_budget_override(before.heap_allocated_bytes + before.staging_ring_capacity_bytes);
+    const std::size_t evicted = dev.trim_vram_to_budget(0ULL);
+    require(evicted >= 1U, "A tight budget must release at least one high-resolution resource");
+
+    const auto after = dev.memory_stats();
+    require(after.mip_evicted_texture_count == 1U,
+            "Exactly the coldest streaming texture must be demoted to its tail");
+    require(!textures[0].high_mips_resident(), "The oldest streaming texture must be evicted first");
+    require(textures[1].high_mips_resident(), "A pinned streaming texture must survive the budget trim");
+    require(textures[2].high_mips_resident(), "A recently used streaming texture must survive the trim");
+    require(after.mip_reclaimed_bytes == cold_head_bytes,
+            "Budget eviction must count the bytes it released");
+    require(after.heap_allocated_bytes + cold_head_bytes == before.heap_allocated_bytes,
+            "Budget eviction must return the high-resolution block to the allocator");
+    require(after.heap_allocated_bytes + after.heap_free_bytes == after.heap_capacity_bytes,
+            "Heap accounting must stay exact across a budget-driven mip eviction");
+
+    // The evicted texture still samples from its tail, and the pinned one is untouched.
+    auto tail_target = dev.create_rgba8_texture(32U, 32U, TextureUsage::RenderTarget);
+    auto full_target = dev.create_rgba8_texture(width, height, TextureUsage::RenderTarget);
+    BlitOptions clamped;
+    clamped.source_mip = 0U;
+    dev.blit(textures[0], tail_target, clamped);  // clamps to mip 3, the first resident mip
+    const auto clamped_pixels = dev.readback(tail_target, 0U);
+    require(!clamped_pixels.empty() && clamped_pixels[0] == std::byte{100} &&
+                clamped_pixels[3] == std::byte{255},
+            "An evicted streaming texture must still sample its resident tail mip");
+    dev.blit(textures[1], full_target, clamped);
+    const auto pinned_pixels = dev.readback(full_target, 0U);
+    require(!pinned_pixels.empty() && pinned_pixels[0] == std::byte{101},
+            "A pinned streaming texture under budget pressure must keep its high-resolution mips");
+
+    // The demoted texture comes back through promotion plus streaming, the way a streamer restores it.
+    (void)dev.promote_texture_mips(textures[0]);
+    const auto streamed = make_mip(7U, 0U);
+    const TextureMipUpload upload{0U, streamed};
+    require(dev.stream_texture_mips(textures[0], {&upload, 1U}) > 0ULL,
+            "A promoted texture must accept a streaming batch");
+    dev.blit(textures[0], full_target, clamped);
+    const auto restored = dev.readback(full_target, 0U);
+    require(!restored.empty() && restored[0] == std::byte{7} && restored[3] == std::byte{255},
+            "A re-streamed texture must sample its new high-resolution mip");
+    dev.set_vram_budget_override(0ULL);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -786,6 +876,7 @@ int main(int argc, char** argv) {
         test_empty_chunk_reclamation_after_gpu_work(adapter);
         test_mip_eviction_reclaims_memory(adapter);
         test_async_texture_streaming(adapter);
+        test_budget_driven_mip_eviction(adapter);
         test_mapped_memory_contract(adapter);
         if (validate) {
             // Device inside test_async_copy_ring_and_eviction destructs after GPU work, also verify fresh device validation:

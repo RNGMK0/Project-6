@@ -49,8 +49,10 @@ Full contract table and ordering rules: `docs/MEMORY_ARCHITECTURE.md` §5.
    `mark_dirty`, `flush`, submit.
 5. Reads: `Device::readback` or `readback(MappedBuffer)` only after `wait_fence`/`wait_idle`.
 6. Residency and capacity: `set_texture_pinned`/`set_buffer_pinned`, `xmem_lock_pages`,
-   `trim_vram_to_budget`; read `memory_stats()` for budget, fragmentation, size-class and staging
-   counters. Heap capacity does not shrink the instant a resource dies: call
+   `trim_vram_to_budget` (which evicts unpinned streaming textures' high-resolution mips by LRU
+   before whole-heap trimming, and never evicts a pinned texture); read `memory_stats()` for budget,
+   fragmentation, size-class and staging counters. Touch what is on screen — the policy has no
+   visibility input of its own. Heap capacity does not shrink the instant a resource dies: call
    `reclaim_empty_heap_chunks()` after a drain when VRAM must actually go back to the driver, and do
    not hold a `Texture2D`/`Buffer` past the point where its chunk should become recoverable.
 7. Streaming textures: build large or partially-resident sampled textures with
