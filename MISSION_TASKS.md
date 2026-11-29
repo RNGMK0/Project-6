@@ -296,6 +296,7 @@ Codex's worktree.
 | `4acbea7` | M7 budget-driven mip eviction | ctest 16/16, hardware memory manager + Scarlett `--validate` |
 | `e6e6f72` | M14 performance snapshots; M15 blocked | ctest 16/16, hardware memory manager `--validate` |
 | `a04b71e` | M16 bounded soak | 4,780 WARP cycles / 5 s, 6,824 hardware cycles / 30 s with validation |
+| `5eaa9a2` | M8 native descriptor management | ctest 17/17, hardware memory manager `--validate`, 2,474 validated soak cycles / 10 s, correctness + blit stress |
 
 **Next actionable milestone: M9 (persistent pipeline caching).** M9–M11 already have shipped
 foundations recorded in `PROGRESS.md` but were not reworked in this mission; M12, M13 and M17 are not
