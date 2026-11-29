@@ -101,6 +101,9 @@ public:
         std::uint32_t width, std::uint32_t height, TextureUsage usage = TextureUsage::Sampled) const;
     void upload(const Texture2D& destination, std::span<const std::byte> pixels) const;
     void upload(const Texture2D& destination, const LinearRgba8View& pixels) const;
+    // Copies the CPU rows into retained staging memory, then submits without waiting for this copy.
+    // Later draws and readbacks on this device observe the upload in queue order.
+    void enqueue_upload(const Texture2D& destination, const LinearRgba8View& pixels) const;
     [[nodiscard]] std::vector<std::byte> readback(const Texture2D& source) const;
 
     // Enqueue a shader blit between distinct, equally sized textures. Destination requires
@@ -112,6 +115,7 @@ private:
     [[nodiscard]] const Buffer::Resource& check_range(
         const Buffer& buffer, std::size_t offset, std::size_t bytes) const;
     [[nodiscard]] const Texture2D::Resource& check_texture(const Texture2D& texture) const;
+    void upload_texture(const Texture2D::Resource& texture, const LinearRgba8View& pixels, bool synchronous) const;
 
     std::shared_ptr<State> state_;
 };

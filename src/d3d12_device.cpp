@@ -25,6 +25,8 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
+enum class CopyCompletion { Submitted, Completed };
+
 void check(HRESULT status, const char* operation) {
     if (FAILED(status)) {
         std::ostringstream message;
@@ -287,6 +289,7 @@ struct Device::State {
     // Keep both resources alive until completion, including on a failed wait.
     ComPtr<ID3D12Resource> pending_resource;
     ComPtr<ID3D12Resource> pending_staging;
+    UINT64 copy_fence = 0;
 
     explicit State(Adapter kind) : dxgi_adapter(select_adapter(kind)) {
         DXGI_ADAPTER_DESC1 desc{};
@@ -350,9 +353,6 @@ struct Device::State {
 
     UINT64 next_completion() const {
         check(queue_error, "D3D12 queue submission");
-        if (pending_resource) {
-            throw std::runtime_error("D3D12 transfer queue has a submission without confirmed completion");
-        }
         if (sequence == std::numeric_limits<UINT64>::max() - 1) {
             throw std::overflow_error("D3D12 queue fence value exhausted");
         }
@@ -380,6 +380,11 @@ struct Device::State {
         if (completed < value || completed == std::numeric_limits<UINT64>::max()) {
             throw std::runtime_error("D3D12 queue fence did not report a valid completion");
         }
+        if (copy_fence != 0 && copy_fence <= completed) {
+            pending_staging.Reset();
+            pending_resource.Reset();
+            copy_fence = 0;
+        }
         if (blits) {
             blits->constants.retire(completed);
             for (auto& slot : blits->slots) {
@@ -394,10 +399,14 @@ struct Device::State {
 
     template <typename Record>
     void submit_copy(const ComPtr<ID3D12Resource>& resource, const ComPtr<ID3D12Resource>& staging,
-                     D3D12_RESOURCE_STATES copy_state, Record record) {
+                     D3D12_RESOURCE_STATES copy_state, Record record,
+                     CopyCompletion completion = CopyCompletion::Completed) {
         const std::lock_guard lock(queue_mutex);
         const auto complete = next_completion();
 
+        if (copy_fence != 0) {
+            wait_for(copy_fence);
+        }
         check(allocator->Reset(), "Reset command allocator");
         check(commands->Reset(allocator.Get(), nullptr), "Reset command list");
         auto barrier = transition(resource.Get(), D3D12_RESOURCE_STATE_COMMON, copy_state);
@@ -409,10 +418,11 @@ struct Device::State {
 
         pending_resource = resource;
         pending_staging = staging;
+        copy_fence = complete;
         enqueue(commands.Get(), complete);
-        wait_for(complete);
-        pending_staging.Reset();
-        pending_resource.Reset();
+        if (completion == CopyCompletion::Completed) {
+            wait_for(complete);
+        }
     }
 
     void blit(const ComPtr<ID3D12Resource>& source, const ComPtr<ID3D12Resource>& target, UINT width, UINT height,
@@ -449,12 +459,11 @@ struct Device::State {
         const std::lock_guard lock(queue_mutex);
         check(queue_error, "D3D12 queue submission");
         wait_for(sequence);
-        pending_staging.Reset();
-        pending_resource.Reset();
     }
 
     void copy_texture(const ComPtr<ID3D12Resource>& texture, const ComPtr<ID3D12Resource>& staging,
-                      const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint, D3D12_RESOURCE_STATES copy_state) {
+                      const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint, D3D12_RESOURCE_STATES copy_state,
+                      CopyCompletion completion = CopyCompletion::Completed) {
         D3D12_TEXTURE_COPY_LOCATION image{};
         image.pResource = texture.Get();
         image.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -466,7 +475,7 @@ struct Device::State {
         const bool upload = copy_state == D3D12_RESOURCE_STATE_COPY_DEST;
         submit_copy(texture, staging, copy_state, [&](ID3D12GraphicsCommandList* list) {
             list->CopyTextureRegion(upload ? &image : &linear, 0, 0, 0, upload ? &linear : &image, nullptr);
-        });
+        }, completion);
     }
 };
 
@@ -657,12 +666,20 @@ void Device::upload(const Texture2D& destination, std::span<const std::byte> pix
     if (pixels.size() != texture.rows * texture.row_bytes) {
         throw std::invalid_argument("RGBA8 upload requires exactly width * height * 4 bytes");
     }
-    upload(destination, LinearRgba8View(pixels, texture.footprint.Footprint.Width, texture.rows, 0,
-                                       texture.row_bytes));
+    upload_texture(texture, LinearRgba8View(pixels, texture.footprint.Footprint.Width, texture.rows, 0,
+                                          texture.row_bytes), true);
 }
 
 void Device::upload(const Texture2D& destination, const LinearRgba8View& pixels) const {
-    const auto& texture = check_texture(destination);
+    upload_texture(check_texture(destination), pixels, true);
+}
+
+void Device::enqueue_upload(const Texture2D& destination, const LinearRgba8View& pixels) const {
+    upload_texture(check_texture(destination), pixels, false);
+}
+
+void Device::upload_texture(const Texture2D::Resource& texture, const LinearRgba8View& pixels,
+                            bool synchronous) const {
     if (pixels.width() != texture.footprint.Footprint.Width || pixels.height() != texture.rows) {
         throw std::invalid_argument("RGBA8 upload source dimensions must match the destination");
     }
@@ -678,7 +695,8 @@ void Device::upload(const Texture2D& destination, const LinearRgba8View& pixels)
     }
     const D3D12_RANGE written{0, texture.staging_bytes};
     staging->Unmap(0, &written);
-    state_->copy_texture(texture.texture, staging, texture.footprint, D3D12_RESOURCE_STATE_COPY_DEST);
+    state_->copy_texture(texture.texture, staging, texture.footprint, D3D12_RESOURCE_STATE_COPY_DEST,
+                         synchronous ? CopyCompletion::Completed : CopyCompletion::Submitted);
 }
 
 std::vector<std::byte> Device::readback(const Texture2D& source) const {

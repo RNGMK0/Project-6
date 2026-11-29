@@ -12,6 +12,10 @@ future queue and allocator changes a byte-for-byte reference. The texture path
 accepts tightly packed RGBA8 rows or a checked linear source with its own byte
 offset and row pitch. It copies the pixel rows into the device's staging
 footprint and returns tightly packed rows on readback.
+`Device::enqueue_upload` copies the source bytes into staging and submits the
+transfer without waiting for that submission. Later graphics and readback
+operations on the device observe the upload in queue order. The copy allocator
+waits for its previous submission before reuse.
 
 A same-size texture blit records a full-screen draw on the same queue. Each
 draw binds a texture SRV and a CBV for its color multiplier. The backend

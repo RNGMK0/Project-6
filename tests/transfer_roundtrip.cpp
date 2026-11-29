@@ -64,6 +64,7 @@ void verify_texture(const project6::rhi::Device& device, const project6::rhi::De
 
 void verify_blits(const project6::rhi::Device& device, const project6::rhi::Device& other) {
     using project6::rhi::BlitOptions;
+    using project6::rhi::LinearRgba8View;
     using project6::rhi::TextureUsage;
     constexpr std::uint32_t width = 65;
     constexpr std::uint32_t height = 7;
@@ -83,8 +84,6 @@ void verify_blits(const project6::rhi::Device& device, const project6::rhi::Devi
     {
         auto first_source = device.create_rgba8_texture(width, height);
         auto second_source = device.create_rgba8_texture(width, height);
-        device.upload(first_source, first);
-        device.upload(second_source, second);
         expect_error<std::invalid_argument>([&] { device.blit(first_source, first_source); },
                                            "Accepted an aliased blit");
         expect_error<std::invalid_argument>([&] { device.blit(first_source, second_source); },
@@ -94,7 +93,14 @@ void verify_blits(const project6::rhi::Device& device, const project6::rhi::Devi
         expect_error<std::invalid_argument>([&] {
             device.blit(first_source, device.create_rgba8_texture(width - 1, height, TextureUsage::RenderTarget));
         }, "Accepted mismatched blit extents");
+
+        auto cpu_upload = first;
+        device.enqueue_upload(first_source, LinearRgba8View(cpu_upload, width, height, 0, width * 4));
+        std::copy(second.begin(), second.end(), cpu_upload.begin());
         device.blit(first_source, first_target, first_options);
+
+        device.enqueue_upload(second_source, LinearRgba8View(cpu_upload, width, height, 0, width * 4));
+        std::ranges::fill(cpu_upload, std::byte{0});
         device.blit(second_source, second_target, second_options);
     }
     // Reuse both descriptor slots and sample two earlier outputs before reading any back.
@@ -168,7 +174,7 @@ void verify(project6::rhi::Adapter adapter, bool validate) {
         std::cout << "D3D12 GPU-based validation reported no errors\n";
     }
     const auto& info = device.adapter_info();
-    std::wcout << L"Verified transfers and four textured draws with descriptor and constant reuse on "
+    std::wcout << L"Verified queued uploads, transfers, and four textured draws with descriptor and constant reuse on "
                << info.name << L" (PCI " << std::hex << info.vendor_id << L':' << info.device_id
                << L", subsystem " << info.subsystem_id << L", LUID 0x" << info.luid << std::dec
                << L", dedicated VRAM " << info.dedicated_video_memory / (1024 * 1024) << L" MiB)\n";

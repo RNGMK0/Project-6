@@ -36,13 +36,16 @@ hardware.
   median queue-completion times were 1.78–2.03 ms and p95 was 2.86–3.33 ms.
   The two local-memory samples in each run returned 29,122,560 bytes of usage
   against a 3,531,289,396-byte budget.
+- Queued texture uploads keep both the staging and target resources alive
+  through the copy fence. D3D12 validation passed on WARP and RTX, and the
+  complete round trip passed 20 more times on RTX. The draw test replaces the
+  CPU source bytes after enqueue and verifies both in-flight upload results.
 
 ## Backlog
 
 | Priority | Work | Acceptance evidence |
 | --- | --- | --- |
 | 2 | Add reusable fence-retired UAV and sampler bindings to the host adapter. | Execute overlapping dispatches, retire the bindings safely, and compare readback when the same descriptor slots are reused. |
-| 2 | Queue source texture uploads for streaming. | Validate staging lifetime, successful copies without an immediate CPU fence wait, and ordering with subsequent graphics and readback. |
 | 3 | Decode the verified title's tiled texture and graphics command contracts. | Record the exact resource layout, subresource data and command lifetimes, then compare a decoded texture with a linear reference. |
 | 3 | Build the guest-facing graphics adapter and shader translation path. | Run an original fixture through guest input, host command recording, and pixel readback. |
 | 4 | Exercise target-title rendering, streaming and presentation. | Compare frame captures, including streets, shadows, and textures under streaming pressure. |
@@ -61,4 +64,6 @@ and retirement alongside typed descriptors, constants and resource IDs.
 Existing VIctory logs under `D:\gta 6` include window-reported FPS, process
 memory samples, and render traces. The comparison run needs a repeatable
 1080p gameplay route with build settings, fixed landmarks, and per-present
-frame times.
+frame times. The existing API trace reports texture updates after initial
+upload and a VRAM-pressure warning. Include internal render scale, mip settings,
+and streaming behavior in the matched route.
