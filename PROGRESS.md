@@ -132,16 +132,33 @@ hardware.
   `read_as=67` (`R9G9B9E5_SHAREDEXP`) GPU reinterpret copies, and `0xDCE7` runtime shader
   unpack + caching into `ScarlettRhiBridge`, verified on both WARP and hardware `--validate`.
 
+- **Milestone I (`project6_vram`, `src/vram_manager.cpp`)**: Native PC memory manager.
+  [vram_manager.hpp](include/project6/vram_manager.hpp) / [vram_manager.cpp](src/vram_manager.cpp)
+  add `BoundedStagingRing` (aligned contiguous slices, fence-tracked head/tail reclamation,
+  wrap-around), `HeapSuballocator` (per-`HeapKind` chunk free-lists with coalescing frees), and
+  `ResidencyController` (LRU eviction planning, mip-tail clamping, pinning).
+  [d3d12_device.cpp](src/d3d12_device.cpp) adds a dedicated `D3D12_COMMAND_LIST_TYPE_COPY` queue
+  with four allocator/list slots, a persistently mapped 16 MiB `D3D12_HEAP_TYPE_UPLOAD` staging
+  ring, GPU-side `Queue::Wait` fences in both directions, `CreatePlacedResource` suballocation over
+  `CreateHeap` chunks (committed fallback above one chunk), `MakeResident`/`Evict` residency,
+  `IDXGIAdapter3::QueryVideoMemoryInfo` budget trimming, and
+  `Device::enqueue_upload`/`advance_frame`/`trim_vram_to_budget`/`memory_stats`.
+  `rhi_memory_manager_test` streams 24 textures through a 256 KiB ring without a single committed
+  staging fallback, evicts cold heaps under a 2 MiB simulated budget, promotes on reuse with
+  byte-exact contents, and checks placed-block reclamation on destruction.
+
 ### Latest clean strict verification (`/W4 /WX /EHsc /GR`)
 
-- `ctest --test-dir build-strict -C Release --output-on-failure`: **14/14 passed** in 0.64 s.
+- Fresh configure + Release build from scratch in a clean directory with `/W4 /WX /EHsc /GR`: succeeded.
+- `ctest --test-dir build-clean -C Release --output-on-failure`: **15/15 passed** (adds `rhi.warp.memory_manager`) in 2.51 s.
 - Hardware `--validate` on DXGI `NVIDIA GeForce RTX 4090` (PCI `10de:25a2`, subsystem `13b61462`, LUID `0x12f4f`, 3962 MiB VRAM):
   - `rhi_transfer_test.exe --hardware --validate`: passed, 0 D3D12 validation errors.
   - `rhi_texture_replay_test.exe --hardware --validate`: passed.
   - `rhi_correctness_test.exe --hardware --validate`: passed.
+  - `rhi_memory_manager_test.exe --hardware --validate`: passed.
   - `p6_scarlett_abi_test.exe --hardware --validate`: passed.
-  - `rhi_presentation_test.exe --hardware --validate` *(prior commit check; unchanged since `e46e8f0`)*: exited 0 (`submitted=0, occluded=5` under non-interactive display state; `--require-visible` exited 1 for the same occluded reason).
-  - `rhi_blit_stress.exe --hardware 120 16 --gpu-timing`: passed 1,920 1080p blits in 283.637 ms (`6769.228` blits/s, queue `p50=2.423 ms`, `p95=2.659 ms`, `mean 114.048 us/blit`, `usage=29,126,656` / `budget=3,531,289,396` B, all 16,588,800 readback bytes verified).
+  - `rhi_presentation_test.exe --hardware --hidden --validate`: passed (`submitted=5, occluded=0`; earlier occluded runs were the non-interactive display state, not this path).
+  - `rhi_blit_stress.exe --hardware 120 16 --gpu-timing`: passed 1,920 1080p blits in 243.565 ms (`7882.900` blits/s, queue `p50=1.937 ms`, `p95=2.693 ms`, `mean 105.305 us/blit`, `usage=46,039,040` / `budget=3,531,289,396` B, all 16,588,800 readback bytes verified). Milestone H baseline on the same workload was 283.637 ms / `6769.228` blits/s / `114.048` us per blit. The higher usage is the fixed 16 MiB staging ring plus one lazily reserved heap chunk per `HeapKind`.
 
 ## Backlog
 
@@ -149,7 +166,7 @@ hardware.
 | --- | --- | --- |
 | 1 | Replace RAGE `sga`/`grc` init, resource, view, PSO, command, barrier, and present entry points in an opt-in DLL/hook harness locked to `0x6af783d4`. | Hooked subsystems (`0x2478440`, `0x006dc20`, `0x193de10`, `0x501f530`, `0x0fa09f0`, `0x2479760`, `0x247fd30`, `0x032520`, `0x4dbce00`, `0x2481e90`) redirect to `ScarlettRhiBridge` + `project6::rhi` without modifying game binaries on disk. |
 | 2 | Decode remaining compact `PRIV` (`0x55ac630`) root-parameter payload & inline descriptor slots (`[buf+0x38]`) + Wave64→Wave32 shader lowering for pre-compiled `FSSM`/`FSPX` passes. | Reconstruct full `D3D12_ROOT_SIGNATURE_DESC` from synthetic `PRIV` bytes and verify lowered PC DXIL PSO creation + cached `ID3D12PipelineLibrary` execution on RTX. |
-| 3 | Add dedicated async `D3D12_COMMAND_LIST_TYPE_COPY` staging ring with cross-queue fences & bounded 4 GB VRAM eviction budget. | Synthetic streaming stress test overlaps copy-queue detile uploads with graphics blits under `--hardware --validate`. |
+| 3 | Route the RAGE `xmem`/UMA shim paths (`XMemVirtualAlloc`/`MapPhysicalPages`/`GetWorkingSetStatistics`) into the Milestone I staging ring, placed heaps, and budget trim, then benchmark against the VIctory reference workload. | `ScarlettRhiBridge` allocations flow through `BoundedStagingRing`/`HeapSuballocator` with no `Xmem*` shadow mirror; transfer-overhead and VRAM headroom measured on RTX 3050 4 GB with GPU validation. |
 | 4 | Exercise live target-title startup, streaming, visible 1080p presentation, and performance profiling (including future DLSS SR / Frame Generation hookability). | Repeatable 1080p route on target PC showing correct textures, frame-time percentiles, VRAM <= 4 GB, and `rhi_presentation_test --hardware --require-visible --validate` submitting visible frames. |
 
 ## Reference evidence

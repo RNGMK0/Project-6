@@ -1,6 +1,7 @@
 #include "project6/rhi.hpp"
 #include "project6/constant_ring.hpp"
 #include "project6/d3d12_root_signature.hpp"
+#include "project6/vram_manager.hpp"
 #include "d3d12_descriptor_slots.hpp"
 
 #include <windows.h>
@@ -12,14 +13,17 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 namespace project6::rhi {
@@ -71,6 +75,18 @@ D3D12_RESOURCE_STATES to_d3d12_state(ResourceState state) {
     case ResourceState::DepthRead: return D3D12_RESOURCE_STATE_DEPTH_READ;
     }
     throw std::invalid_argument("Unsupported RHI ResourceState");
+}
+
+D3D12_HEAP_FLAGS heap_flags_for(HeapKind kind, D3D12_RESOURCE_HEAP_TIER tier) noexcept {
+    if (tier >= D3D12_RESOURCE_HEAP_TIER_2) {
+        return D3D12_HEAP_FLAG_NONE;
+    }
+    switch (kind) {
+    case HeapKind::Buffers: return D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+    case HeapKind::NonRtDsTextures: return D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+    case HeapKind::RtDsTextures: return D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES;
+    }
+    return D3D12_HEAP_FLAG_NONE;
 }
 
 FormatInfo describe_texture_format(TextureFormat format) {
@@ -448,9 +464,35 @@ private:
 } // namespace
 
 struct Device::State {
+    static constexpr std::size_t kCopySlots = 4;
+
+    struct CopySlot {
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> commands;
+        UINT64 fence_value = 0;
+        ComPtr<ID3D12Resource> fallback_staging;
+        ComPtr<ID3D12Resource> target;
+    };
+
+    struct BackingHeap {
+        ComPtr<ID3D12Heap> heap;
+        HeapKind kind = HeapKind::Buffers;
+        UINT64 capacity = 0;
+        bool resident = true;
+    };
+
+    struct DeferredBlockFree {
+        SuballocationBlock block;
+        UINT64 direct_fence = 0;
+        UINT64 copy_fence = 0;
+    };
+
+    DeviceOptions device_options;
     AdapterInfo adapter_info;
     ComPtr<IDXGIAdapter1> dxgi_adapter;
     ComPtr<ID3D12Device> device;
+    D3D12_RESOURCE_HEAP_TIER heap_tier = D3D12_RESOURCE_HEAP_TIER_1;
+
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> commands;
@@ -459,6 +501,37 @@ struct Device::State {
     mutable std::mutex queue_mutex;
     UINT64 sequence = 0;
     HRESULT queue_error = S_OK;
+
+    ComPtr<ID3D12CommandQueue> copy_queue;
+    ComPtr<ID3D12Fence> copy_queue_fence;
+    FenceEvent copy_event;
+    mutable std::mutex copy_mutex;
+    UINT64 copy_sequence = 0;
+    HRESULT copy_error = S_OK;
+    std::array<CopySlot, kCopySlots> copy_slots;
+    std::size_t copy_slot_cursor = 0;
+    ComPtr<ID3D12Resource> staging_ring_resource;
+    std::byte* staging_ring_mapped = nullptr;
+    std::unique_ptr<BoundedStagingRing> staging_ring;
+
+    std::atomic<std::uint64_t> staging_fallback_allocations{0};
+    std::atomic<std::uint64_t> copy_queue_submissions{0};
+    std::atomic<std::uint64_t> direct_queue_wait_on_copy_count{0};
+    std::atomic<std::uint64_t> copy_queue_wait_on_direct_count{0};
+    std::atomic<std::uint64_t> direct_committed_allocations{0};
+    std::atomic<std::uint64_t> eviction_count{0};
+    std::atomic<std::uint64_t> promotion_count{0};
+
+    mutable std::mutex vram_mutex;
+    HeapSuballocator suballocator;
+    std::vector<BackingHeap> backing_heaps;
+    std::vector<DeferredBlockFree> deferred_block_frees;
+    ResidencyController residency;
+    std::unordered_map<std::uint64_t, ComPtr<ID3D12Pageable>> standalone_pageables;
+    std::uint64_t next_vram_id = 1;
+    std::atomic<std::uint64_t> frame_index{1};
+    std::atomic<std::uint64_t> budget_override{0};
+
     std::vector<std::byte> pipeline_cache_storage;
     ComPtr<ID3D12PipelineLibrary> pipeline_library;
     bool has_initial_pipeline_library = false;
@@ -469,10 +542,14 @@ struct Device::State {
     // Keep both resources alive until completion, including on a failed wait.
     ComPtr<ID3D12Resource> pending_resource;
     ComPtr<ID3D12Resource> pending_copy_peer;
-    UINT64 copy_fence = 0;
+    UINT64 direct_transfer_fence = 0;
 
-    explicit State(Adapter kind, std::span<const std::byte> initial_pipeline_cache = {})
-        : dxgi_adapter(select_adapter(kind)) {
+    explicit State(Adapter kind, const DeviceOptions& init_options = {},
+                   std::span<const std::byte> initial_pipeline_cache = {})
+        : device_options(init_options),
+          dxgi_adapter(select_adapter(kind)),
+          suballocator(init_options.heap_chunk_bytes),
+          budget_override(init_options.budget_override_bytes) {
         DXGI_ADAPTER_DESC1 desc{};
         check(dxgi_adapter->GetDesc1(&desc), "GetDesc1");
         const auto luid = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(desc.AdapterLuid.HighPart)) << 32) |
@@ -486,6 +563,10 @@ struct Device::State {
         if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, &arch, sizeof(arch)))) {
             is_uma = arch.UMA != FALSE;
             is_cache_coherent_uma = arch.CacheCoherentUMA != FALSE;
+        }
+        D3D12_FEATURE_DATA_D3D12_OPTIONS options0{};
+        if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options0, sizeof(options0)))) {
+            heap_tier = options0.ResourceHeapTier;
         }
         D3D12_FEATURE_DATA_D3D12_OPTIONS1 options1{};
         std::uint32_t wave_min = 0;
@@ -510,6 +591,28 @@ struct Device::State {
         check(commands->Close(), "Close initial command list");
         check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())), "CreateFence");
 
+        D3D12_COMMAND_QUEUE_DESC copy_desc{};
+        copy_desc.Type = D3D12_COMMAND_LIST_TYPE_COPY;
+        check(device->CreateCommandQueue(&copy_desc, IID_PPV_ARGS(copy_queue.GetAddressOf())),
+              "CreateCopyCommandQueue");
+        check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(copy_queue_fence.GetAddressOf())),
+              "CreateCopyFence");
+        for (auto& slot : copy_slots) {
+            check(device->CreateCommandAllocator(copy_desc.Type, IID_PPV_ARGS(slot.allocator.GetAddressOf())),
+                  "CreateCopyCommandAllocator");
+            check(device->CreateCommandList(
+                      0, copy_desc.Type, slot.allocator.Get(), nullptr, IID_PPV_ARGS(slot.commands.GetAddressOf())),
+                  "CreateCopyCommandList");
+            check(slot.commands->Close(), "Close initial copy command list");
+        }
+        staging_ring = std::make_unique<BoundedStagingRing>(device_options.staging_ring_bytes);
+        staging_ring_resource = allocate_buffer(
+            device_options.staging_ring_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        const D3D12_RANGE no_reads{0, 0};
+        void* mapped = nullptr;
+        check(staging_ring_resource->Map(0, &no_reads, &mapped), "Map persistent upload staging ring");
+        staging_ring_mapped = static_cast<std::byte*>(mapped);
+
         ComPtr<ID3D12Device1> device1;
         if (SUCCEEDED(device.As(&device1))) {
             if (initial_pipeline_cache.size() >= 64) {
@@ -529,14 +632,24 @@ struct Device::State {
     }
 
     ~State() {
-        if (sequence == 0 || FAILED(device->GetDeviceRemovedReason())) {
-            return;
+        if (!FAILED(device->GetDeviceRemovedReason())) {
+            if (copy_sequence > 0 && copy_queue_fence && copy_queue_fence->GetCompletedValue() < copy_sequence) {
+                if (FAILED(copy_error)) {
+                    (void)copy_queue->Signal(copy_queue_fence.Get(), copy_sequence);
+                }
+                (void)copy_queue_fence->SetEventOnCompletion(copy_sequence, nullptr);
+            }
+            if (sequence > 0 && fence && fence->GetCompletedValue() < sequence) {
+                if (FAILED(queue_error)) {
+                    (void)queue->Signal(fence.Get(), sequence);
+                }
+                (void)fence->SetEventOnCompletion(sequence, nullptr);
+            }
         }
-        if (FAILED(queue_error) && FAILED(queue->Signal(fence.Get(), sequence))) {
-            return;
-        }
-        if (fence->GetCompletedValue() < sequence) {
-            fence->SetEventOnCompletion(sequence, nullptr);
+        if (staging_ring_resource && staging_ring_mapped) {
+            const D3D12_RANGE no_writes{0, 0};
+            staging_ring_resource->Unmap(0, &no_writes);
+            staging_ring_mapped = nullptr;
         }
     }
 
@@ -586,6 +699,388 @@ struct Device::State {
         check(queue_error, "Signal D3D12 queue fence");
     }
 
+    void reclaim_deferred_blocks_locked() {
+        const auto dc = fence->GetCompletedValue();
+        const auto cc = copy_queue_fence->GetCompletedValue();
+        deferred_block_frees.erase(
+            std::remove_if(deferred_block_frees.begin(), deferred_block_frees.end(),
+                           [&](const DeferredBlockFree& item) {
+                               if (item.direct_fence <= dc && item.copy_fence <= cc) {
+                                   suballocator.free(item.block);
+                                   return true;
+                               }
+                               return false;
+                           }),
+            deferred_block_frees.end());
+    }
+
+    // Destructor path: the submitting queue may still reference this resource, and an evicted
+    // resource has to be resident again before the last reference is released.
+    void retire_resource(std::uint64_t vram_id, UINT64 direct_fence, UINT64 copy_fence) noexcept {
+        if (!device || FAILED(device->GetDeviceRemovedReason())) {
+            return;
+        }
+        if (copy_fence != 0ULL && copy_queue_fence && copy_queue_fence->GetCompletedValue() < copy_fence &&
+            SUCCEEDED(copy_error) && copy_event.handle) {
+            (void)copy_queue_fence->SetEventOnCompletion(copy_fence, copy_event.handle);
+            (void)WaitForSingleObject(copy_event.handle, INFINITE);
+        }
+        if (direct_fence != 0ULL && fence && fence->GetCompletedValue() < direct_fence &&
+            SUCCEEDED(queue_error) && event.handle) {
+            (void)fence->SetEventOnCompletion(direct_fence, event.handle);
+            (void)WaitForSingleObject(event.handle, INFINITE);
+        }
+        if (vram_id == 0ULL) {
+            return;
+        }
+        const std::lock_guard vlock(vram_mutex);
+        const auto entry = residency.get(vram_id);
+        if (!entry.has_value() || entry->resident) {
+            return;
+        }
+        if (entry->heap_index != std::numeric_limits<std::uint32_t>::max()) {
+            if (entry->heap_index < backing_heaps.size() && backing_heaps[entry->heap_index].heap) {
+                ID3D12Pageable* pageables[] = {backing_heaps[entry->heap_index].heap.Get()};
+                if (SUCCEEDED(device->MakeResident(1, pageables))) {
+                    backing_heaps[entry->heap_index].resident = true;
+                    suballocator.set_chunk_resident(entry->heap_index, true);
+                    residency.mark_heap_resident(entry->heap_index, true);
+                }
+            }
+            return;
+        }
+        const auto it = standalone_pageables.find(vram_id);
+        if (it != standalone_pageables.end()) {
+            ID3D12Pageable* pageables[] = {it->second.Get()};
+            if (SUCCEEDED(device->MakeResident(1, pageables))) {
+                residency.mark_resident(vram_id, true);
+            }
+        }
+    }
+
+    // Placed resources created with ALLOW_RENDER_TARGET/ALLOW_DEPTH_STENCIL must be initialized
+    // (Discard, Clear, or Copy) before first use: committed resources are zero-initialized by the
+    // runtime, but a placed resource may recycle heap memory from a retired resource.
+    void initialize_placed_texture(const ComPtr<ID3D12Resource>& resource, bool depth_stencil) {
+        const std::lock_guard lock(queue_mutex);
+        const auto complete = next_completion();
+        if (direct_transfer_fence != 0) {
+            wait_for(direct_transfer_fence);
+        }
+        const auto writable =
+            depth_stencil ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
+        check(allocator->Reset(), "Reset placed-resource initialization allocator");
+        check(commands->Reset(allocator.Get(), nullptr), "Reset placed-resource initialization list");
+        auto to_writable = transition(resource.Get(), D3D12_RESOURCE_STATE_COMMON, writable);
+        commands->ResourceBarrier(1, &to_writable);
+        commands->DiscardResource(resource.Get(), nullptr);
+        auto to_common = transition(resource.Get(), writable, D3D12_RESOURCE_STATE_COMMON);
+        commands->ResourceBarrier(1, &to_common);
+        check(commands->Close(), "Close placed-resource initialization list");
+        execute(commands.Get());
+        signal(complete);
+        wait_for(complete);
+    }
+
+    ComPtr<ID3D12Resource> allocate_managed(
+        const D3D12_RESOURCE_DESC& desc, HeapKind kind, D3D12_RESOURCE_STATES initial_state,
+        const D3D12_CLEAR_VALUE* clear_value, std::uint32_t mip_levels,
+        SuballocationBlock& out_block, std::uint64_t& out_vram_id, std::uint64_t& out_byte_size) {
+        const auto alloc_info = device->GetResourceAllocationInfo(0, 1, &desc);
+        out_byte_size = alloc_info.SizeInBytes;
+        const std::uint64_t alignment = std::max<std::uint64_t>(alloc_info.Alignment, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+        const std::lock_guard vlock(vram_mutex);
+        out_vram_id = next_vram_id++;
+        reclaim_deferred_blocks_locked();
+
+        if (device_options.enable_heap_suballocation && alloc_info.SizeInBytes <= suballocator.default_chunk_bytes()) {
+            auto block = suballocator.try_allocate(kind, alloc_info.SizeInBytes, alignment);
+            if (!block.has_value()) {
+                const UINT64 chunk_size = suballocator.default_chunk_bytes();
+                D3D12_HEAP_DESC hd{};
+                hd.SizeInBytes = chunk_size;
+                hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+                hd.Properties.CreationNodeMask = 1;
+                hd.Properties.VisibleNodeMask = 1;
+                hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+                hd.Flags = heap_flags_for(kind, heap_tier);
+                ComPtr<ID3D12Heap> heap;
+                check(device->CreateHeap(&hd, IID_PPV_ARGS(heap.GetAddressOf())), "CreateHeap for VRAM suballocation");
+                (void)suballocator.add_chunk(kind, chunk_size);
+                backing_heaps.push_back(BackingHeap{std::move(heap), kind, chunk_size, true});
+                block = suballocator.try_allocate(kind, alloc_info.SizeInBytes, alignment);
+            }
+            if (block.has_value()) {
+                out_block = *block;
+                ComPtr<ID3D12Resource> resource;
+                check(device->CreatePlacedResource(
+                          backing_heaps[block->heap_index].heap.Get(), block->offset, &desc,
+                          initial_state, clear_value, IID_PPV_ARGS(resource.GetAddressOf())),
+                      "CreatePlacedResource");
+                residency.register_resource(ResidencyEntry{
+                    out_vram_id, block->heap_index, kind, alloc_info.SizeInBytes,
+                    frame_index.load(), mip_levels, 0U, (kind == HeapKind::RtDsTextures), true});
+                return resource;
+            }
+        }
+
+        out_block = {};
+        auto resource = allocate(desc, D3D12_HEAP_TYPE_DEFAULT, initial_state, clear_value);
+        ++direct_committed_allocations;
+        standalone_pageables[out_vram_id] = resource;
+        residency.register_resource(ResidencyEntry{
+            out_vram_id, std::numeric_limits<std::uint32_t>::max(), kind, alloc_info.SizeInBytes,
+            frame_index.load(), mip_levels, 0U, (kind == HeapKind::RtDsTextures), true});
+        return resource;
+    }
+
+    void release_vram_allocation(std::uint64_t vram_id, SuballocationBlock block,
+                                 UINT64 direct_dep_fence, UINT64 copy_dep_fence) {
+        if (vram_id == 0ULL) {
+            return;
+        }
+        const std::lock_guard vlock(vram_mutex);
+        residency.unregister_resource(vram_id);
+        standalone_pageables.erase(vram_id);
+        if (block.is_valid()) {
+            const auto dc = fence ? fence->GetCompletedValue() : 0ULL;
+            const auto cc = copy_queue_fence ? copy_queue_fence->GetCompletedValue() : 0ULL;
+            if (direct_dep_fence <= dc && copy_dep_fence <= cc) {
+                suballocator.free(block);
+            } else {
+                deferred_block_frees.push_back(DeferredBlockFree{block, direct_dep_fence, copy_dep_fence});
+            }
+        }
+    }
+
+    void ensure_resident(std::uint64_t vram_id, const SuballocationBlock& block) {
+        if (vram_id == 0ULL) {
+            return;
+        }
+        const std::lock_guard vlock(vram_mutex);
+        residency.touch(vram_id, frame_index.load());
+        if (block.is_valid()) {
+            if (!backing_heaps[block.heap_index].resident) {
+                ID3D12Pageable* pageables[] = {backing_heaps[block.heap_index].heap.Get()};
+                check(device->MakeResident(1, pageables), "MakeResident heap chunk");
+                backing_heaps[block.heap_index].resident = true;
+                suballocator.set_chunk_resident(block.heap_index, true);
+                residency.mark_heap_resident(block.heap_index, true);
+                ++promotion_count;
+            }
+        } else {
+            const auto entry = residency.get(vram_id);
+            if (entry.has_value() && !entry->resident) {
+                const auto it = standalone_pageables.find(vram_id);
+                if (it != standalone_pageables.end()) {
+                    ID3D12Pageable* pageables[] = {it->second.Get()};
+                    check(device->MakeResident(1, pageables), "MakeResident standalone resource");
+                    residency.mark_resident(vram_id, true);
+                    ++promotion_count;
+                }
+            }
+        }
+    }
+
+    std::uint64_t total_tracked_resident_bytes_locked() const noexcept {
+        std::uint64_t total = 0ULL;
+        for (const auto& h : backing_heaps) {
+            if (h.resident) {
+                total += h.capacity;
+            }
+        }
+        for (const auto& [vid, _] : standalone_pageables) {
+            const auto entry = residency.get(vid);
+            if (entry.has_value() && entry->resident) {
+                total += entry->byte_size;
+            }
+        }
+        return total;
+    }
+
+    std::size_t trim_vram_to_budget(std::uint64_t target_budget_bytes) {
+        wait_idle();
+        wait_copy_idle();
+
+        std::uint64_t effective_budget = target_budget_bytes;
+        if (effective_budget == 0ULL) {
+            effective_budget = budget_override.load();
+        }
+        DXGI_QUERY_VIDEO_MEMORY_INFO dxgi_info{};
+        ComPtr<IDXGIAdapter3> adapter3;
+        if (SUCCEEDED(dxgi_adapter.As(&adapter3))) {
+            (void)adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &dxgi_info);
+        }
+        if (effective_budget == 0ULL) {
+            effective_budget = dxgi_info.Budget > 0ULL ? dxgi_info.Budget : adapter_info.dedicated_video_memory;
+        }
+
+        const std::lock_guard vlock(vram_mutex);
+        reclaim_deferred_blocks_locked();
+        const std::uint64_t current_usage =
+            std::max(dxgi_info.CurrentUsage, total_tracked_resident_bytes_locked());
+        const auto plan = residency.plan_trim(current_usage, effective_budget, 0.85);
+        for (const auto h : plan.demote_mips_handles) {
+            residency.set_first_resident_mip(h, 1U);
+        }
+
+        std::vector<ID3D12Pageable*> pageables;
+        pageables.reserve(plan.evict_heap_indices.size() + plan.evict_resource_handles.size());
+        for (const auto heap_idx : plan.evict_heap_indices) {
+            if (heap_idx < backing_heaps.size() && backing_heaps[heap_idx].resident) {
+                pageables.push_back(backing_heaps[heap_idx].heap.Get());
+            }
+        }
+        for (const auto res_handle : plan.evict_resource_handles) {
+            const auto it = standalone_pageables.find(res_handle);
+            const auto entry = residency.get(res_handle);
+            if (it != standalone_pageables.end() && entry.has_value() && entry->resident) {
+                pageables.push_back(it->second.Get());
+            }
+        }
+        if (pageables.empty()) {
+            return 0U;
+        }
+        check(device->Evict(static_cast<UINT>(pageables.size()), pageables.data()), "Evict cold VRAM");
+        for (const auto heap_idx : plan.evict_heap_indices) {
+            if (heap_idx < backing_heaps.size() && backing_heaps[heap_idx].resident) {
+                backing_heaps[heap_idx].resident = false;
+                suballocator.set_chunk_resident(heap_idx, false);
+                residency.mark_heap_resident(heap_idx, false);
+            }
+        }
+        for (const auto res_handle : plan.evict_resource_handles) {
+            residency.mark_resident(res_handle, false);
+        }
+        eviction_count += pageables.size();
+        return pageables.size();
+    }
+
+    void wait_copy_for_locked(UINT64 value) {
+        if (value == 0ULL) {
+            return;
+        }
+        auto completed = copy_queue_fence->GetCompletedValue();
+        if (completed < value) {
+            check(copy_queue_fence->SetEventOnCompletion(value, copy_event.handle), "SetCopyEventOnCompletion");
+            if (WaitForSingleObject(copy_event.handle, INFINITE) != WAIT_OBJECT_0) {
+                throw std::runtime_error("Waiting for the D3D12 copy queue fence failed");
+            }
+            completed = copy_queue_fence->GetCompletedValue();
+        }
+        check(device->GetDeviceRemovedReason(), "D3D12 copy queue device status");
+        if (completed < value || completed == std::numeric_limits<UINT64>::max()) {
+            throw std::runtime_error("D3D12 copy queue fence did not report a valid completion");
+        }
+        staging_ring->retire(completed);
+        for (auto& slot : copy_slots) {
+            if (slot.fence_value != 0 && slot.fence_value <= completed) {
+                slot.fallback_staging.Reset();
+                slot.target.Reset();
+                slot.fence_value = 0;
+            }
+        }
+    }
+
+    void wait_copy_idle() {
+        const std::lock_guard lock(copy_mutex);
+        check(copy_error, "D3D12 copy queue submission");
+        wait_copy_for_locked(copy_sequence);
+    }
+
+    void wait_for_copy_dependencies_locked(std::span<const UINT64> copy_fences) {
+        UINT64 max_needed = 0ULL;
+        const UINT64 completed_cp = copy_queue_fence->GetCompletedValue();
+        for (const UINT64 cf : copy_fences) {
+            if (cf > completed_cp) {
+                max_needed = std::max(max_needed, cf);
+            }
+        }
+        if (max_needed > 0ULL) {
+            check(queue->Wait(copy_queue_fence.Get(), max_needed), "Direct queue Wait on Copy fence");
+            ++direct_queue_wait_on_copy_count;
+        }
+    }
+
+    template <typename WriteFn, typename RecordFn>
+    UINT64 submit_async_copy(const ComPtr<ID3D12Resource>& target, UINT64 direct_dep_fence,
+                             std::size_t staging_bytes, std::size_t alignment, bool synchronous,
+                             WriteFn write_fn, RecordFn record_fn) {
+        const std::lock_guard lock(copy_mutex);
+        check(copy_error, "D3D12 copy queue submission");
+        if (copy_sequence == std::numeric_limits<UINT64>::max() - 1) {
+            throw std::overflow_error("D3D12 copy fence value exhausted");
+        }
+        const UINT64 complete = copy_sequence + 1;
+        UINT64 completed = copy_queue_fence->GetCompletedValue();
+        staging_ring->retire(completed);
+
+        ComPtr<ID3D12Resource> fallback_staging;
+        ID3D12Resource* staging_res = nullptr;
+        std::size_t staging_offset = 0;
+
+        if (staging_bytes <= staging_ring->capacity()) {
+            std::optional<StagingAllocation> slice;
+            while (true) {
+                slice = staging_ring->try_reserve(staging_bytes, alignment, complete, completed);
+                if (slice.has_value()) {
+                    break;
+                }
+                const auto oldest = staging_ring->oldest_fence();
+                if (!oldest.has_value()) {
+                    break;
+                }
+                wait_copy_for_locked(*oldest);
+                completed = copy_queue_fence->GetCompletedValue();
+            }
+            if (slice.has_value()) {
+                write_fn(staging_ring_mapped + slice->offset);
+                staging_res = staging_ring_resource.Get();
+                staging_offset = slice->offset;
+            }
+        }
+
+        if (!staging_res) {
+            fallback_staging = allocate_buffer(staging_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            ++staging_fallback_allocations;
+            const D3D12_RANGE no_reads{0, 0};
+            void* mapped = nullptr;
+            check(fallback_staging->Map(0, &no_reads, &mapped), "Map fallback upload buffer");
+            write_fn(static_cast<std::byte*>(mapped));
+            const D3D12_RANGE written{0, staging_bytes};
+            fallback_staging->Unmap(0, &written);
+            staging_res = fallback_staging.Get();
+            staging_offset = 0;
+        }
+
+        auto& slot = copy_slots[copy_slot_cursor++ % kCopySlots];
+        if (slot.fence_value > copy_queue_fence->GetCompletedValue()) {
+            wait_copy_for_locked(slot.fence_value);
+        }
+        check(slot.allocator->Reset(), "Reset copy command allocator");
+        check(slot.commands->Reset(slot.allocator.Get(), nullptr), "Reset copy command list");
+        record_fn(slot.commands.Get(), staging_res, staging_offset);
+        check(slot.commands->Close(), "Close copy command list");
+
+        if (direct_dep_fence > fence->GetCompletedValue()) {
+            check(copy_queue->Wait(fence.Get(), direct_dep_fence), "Copy queue Wait on Direct fence");
+            ++copy_queue_wait_on_direct_count;
+        }
+        ID3D12CommandList* cmd_lists[] = {slot.commands.Get()};
+        copy_queue->ExecuteCommandLists(1, cmd_lists);
+        copy_sequence = complete;
+        copy_error = copy_queue->Signal(copy_queue_fence.Get(), complete);
+        check(copy_error, "Signal D3D12 copy fence");
+        ++copy_queue_submissions;
+        slot.fence_value = complete;
+        slot.target = target;
+        slot.fallback_staging = std::move(fallback_staging);
+        if (synchronous) {
+            wait_copy_for_locked(complete);
+        }
+        return complete;
+    }
+
     void wait_for(UINT64 value) {
         auto completed = fence->GetCompletedValue();
         if (completed < value) {
@@ -599,10 +1094,10 @@ struct Device::State {
         if (completed < value || completed == std::numeric_limits<UINT64>::max()) {
             throw std::runtime_error("D3D12 queue fence did not report a valid completion");
         }
-        if (copy_fence != 0 && copy_fence <= completed) {
+        if (direct_transfer_fence != 0 && direct_transfer_fence <= completed) {
             pending_copy_peer.Reset();
             pending_resource.Reset();
-            copy_fence = 0;
+            direct_transfer_fence = 0;
         }
         if (blits) {
             blits->constants.retire(completed);
@@ -624,14 +1119,16 @@ struct Device::State {
     }
 
     template <typename Record>
-    void submit_transfer(const ComPtr<ID3D12Resource>& resource, const ComPtr<ID3D12Resource>& peer,
-                         Record record, CopyCompletion completion = CopyCompletion::Completed) {
+    UINT64 submit_transfer(const ComPtr<ID3D12Resource>& resource, const ComPtr<ID3D12Resource>& peer,
+                           Record record, CopyCompletion completion = CopyCompletion::Completed,
+                           std::initializer_list<UINT64> copy_deps = {}) {
         const std::lock_guard lock(queue_mutex);
         const auto complete = next_completion();
 
-        if (copy_fence != 0) {
-            wait_for(copy_fence);
+        if (direct_transfer_fence != 0) {
+            wait_for(direct_transfer_fence);
         }
+        wait_for_copy_dependencies_locked(std::span<const UINT64>(copy_deps.begin(), copy_deps.size()));
         check(allocator->Reset(), "Reset command allocator");
         check(commands->Reset(allocator.Get(), nullptr), "Reset command list");
         record(commands.Get());
@@ -639,26 +1136,28 @@ struct Device::State {
 
         pending_resource = resource;
         pending_copy_peer = peer;
-        copy_fence = complete;
+        direct_transfer_fence = complete;
         execute(commands.Get());
         signal(complete);
         if (completion == CopyCompletion::Completed) {
             wait_for(complete);
         }
+        return complete;
     }
 
     template <typename Record>
-    void submit_copy(const ComPtr<ID3D12Resource>& resource, const ComPtr<ID3D12Resource>& staging,
-                     D3D12_RESOURCE_STATES copy_state, Record record,
-                     CopyCompletion completion = CopyCompletion::Completed,
-                     UINT subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) {
-        submit_transfer(resource, staging, [&](ID3D12GraphicsCommandList* list) {
+    UINT64 submit_copy(const ComPtr<ID3D12Resource>& resource, const ComPtr<ID3D12Resource>& staging,
+                       D3D12_RESOURCE_STATES copy_state, Record record,
+                       CopyCompletion completion = CopyCompletion::Completed,
+                       UINT subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                       std::initializer_list<UINT64> copy_deps = {}) {
+        return submit_transfer(resource, staging, [&](ID3D12GraphicsCommandList* list) {
             auto barrier = transition(resource.Get(), D3D12_RESOURCE_STATE_COMMON, copy_state, subresource);
             list->ResourceBarrier(1, &barrier);
             record(list);
             std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
             list->ResourceBarrier(1, &barrier);
-        }, completion);
+        }, completion, copy_deps);
     }
 
     void ensure_blits_locked() {
@@ -692,11 +1191,14 @@ struct Device::State {
                  DXGI_FORMAT source_format, const BlitOptions& options, IDXGISwapChain3* swap_chain = nullptr,
                  UINT sync_interval = 0,
                  D3D12_RESOURCE_STATES source_before = D3D12_RESOURCE_STATE_COMMON,
-                 D3D12_RESOURCE_STATES target_before = D3D12_RESOURCE_STATE_COMMON) {
+                 D3D12_RESOURCE_STATES target_before = D3D12_RESOURCE_STATE_COMMON,
+                 std::initializer_list<UINT64> copy_deps = {},
+                 UINT64* out_fence = nullptr) {
         const std::lock_guard lock(queue_mutex);
         const auto complete = next_completion();
         ensure_blits_locked();
         wait_for(blits->descriptors.next_fence());
+        wait_for_copy_dependencies_locked(std::span<const UINT64>(copy_deps.begin(), copy_deps.size()));
         const auto index = blits->descriptors.next_slot();
         const auto allocation = blits->constants.reserve(sizeof(options.color_multiplier), complete);
         if (!allocation) {
@@ -715,6 +1217,9 @@ struct Device::State {
         execute(blits->slots[index].commands.Get());
         const auto present_status = swap_chain ? swap_chain->Present(sync_interval, 0) : S_OK;
         signal(complete);
+        if (out_fence) {
+            *out_fence = complete;
+        }
         return present_status;
     }
 
@@ -734,15 +1239,17 @@ struct Device::State {
         wait_for(std::min(value, sequence));
     }
 
-    void submit_barriers(const std::vector<D3D12_RESOURCE_BARRIER>& barriers) {
+    void submit_barriers(const std::vector<D3D12_RESOURCE_BARRIER>& barriers,
+                         std::span<const UINT64> copy_deps = {}) {
         if (barriers.empty()) {
             return;
         }
         const std::lock_guard lock(queue_mutex);
         const auto complete = next_completion();
-        if (copy_fence != 0) {
-            wait_for(copy_fence);
+        if (direct_transfer_fence != 0) {
+            wait_for(direct_transfer_fence);
         }
+        wait_for_copy_dependencies_locked(copy_deps);
         check(allocator->Reset(), "Reset barrier command allocator");
         check(commands->Reset(allocator.Get(), nullptr), "Reset barrier command list");
         commands->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
@@ -753,6 +1260,7 @@ struct Device::State {
     }
 
     void wait_idle() {
+        wait_copy_idle();
         const std::lock_guard lock(queue_mutex);
         check(queue_error, "D3D12 queue submission");
         wait_for(sequence);
@@ -782,7 +1290,8 @@ struct Device::State {
 
     void copy_texture(const ComPtr<ID3D12Resource>& texture, const ComPtr<ID3D12Resource>& staging,
                       UINT mip, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint, D3D12_RESOURCE_STATES copy_state,
-                      CopyCompletion completion = CopyCompletion::Completed) {
+                      CopyCompletion completion = CopyCompletion::Completed,
+                      std::initializer_list<UINT64> copy_deps = {}, UINT64* out_fence = nullptr) {
         D3D12_TEXTURE_COPY_LOCATION image{};
         image.pResource = texture.Get();
         image.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -792,15 +1301,19 @@ struct Device::State {
         linear.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
         linear.PlacedFootprint = footprint;
         const bool upload = copy_state == D3D12_RESOURCE_STATE_COPY_DEST;
-        submit_copy(texture, staging, copy_state, [&](ID3D12GraphicsCommandList* list) {
+        const auto f = submit_copy(texture, staging, copy_state, [&](ID3D12GraphicsCommandList* list) {
             list->CopyTextureRegion(upload ? &image : &linear, 0, 0, 0, upload ? &linear : &image, nullptr);
-        }, completion, mip);
+        }, completion, mip, copy_deps);
+        if (out_fence) {
+            *out_fence = f;
+        }
     }
 
     void copy_texture_region(
         const ComPtr<ID3D12Resource>& source, UINT source_mip, TextureRegion2D region,
-        const ComPtr<ID3D12Resource>& destination, UINT destination_mip, UINT destination_x, UINT destination_y) {
-        submit_transfer(source, destination, [&](ID3D12GraphicsCommandList* list) {
+        const ComPtr<ID3D12Resource>& destination, UINT destination_mip, UINT destination_x, UINT destination_y,
+        std::initializer_list<UINT64> copy_deps = {}, UINT64* out_fence = nullptr) {
+        const auto f = submit_transfer(source, destination, [&](ID3D12GraphicsCommandList* list) {
             std::array barriers{
                 transition(source.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE, source_mip),
                 transition(destination.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -821,16 +1334,20 @@ struct Device::State {
                 std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
             }
             list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-        });
+        }, CopyCompletion::Completed, copy_deps);
+        if (out_fence) {
+            *out_fence = f;
+        }
     }
 
     void copy_reinterpret(const ComPtr<ID3D12Resource>& source, UINT source_mip,
                           const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& source_fp,
                           const ComPtr<ID3D12Resource>& destination, UINT destination_mip,
                           const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& dest_fp,
-                          std::size_t staging_bytes) {
+                          std::size_t staging_bytes,
+                          std::initializer_list<UINT64> copy_deps = {}, UINT64* out_fence = nullptr) {
         const auto staging = allocate_buffer(staging_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
-        submit_transfer(source, destination, [&](ID3D12GraphicsCommandList* list) {
+        const auto f = submit_transfer(source, destination, [&](ID3D12GraphicsCommandList* list) {
             const auto pre_src = transition(
                 source.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE, source_mip);
             list->ResourceBarrier(1, &pre_src);
@@ -868,10 +1385,14 @@ struct Device::State {
                            destination_mip),
             };
             list->ResourceBarrier(static_cast<UINT>(post.size()), post.data());
-        });
+        }, CopyCompletion::Completed, copy_deps);
+        if (out_fence) {
+            *out_fence = f;
+        }
     }
 
-    void clear_depth(const ComPtr<ID3D12Resource>& depth_target, float depth_value) {
+    void clear_depth(const ComPtr<ID3D12Resource>& depth_target, float depth_value,
+                     std::initializer_list<UINT64> copy_deps = {}, UINT64* out_fence = nullptr) {
         if (!clear_dsv_heap) {
             const D3D12_DESCRIPTOR_HEAP_DESC heap_desc{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
             check(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(clear_dsv_heap.GetAddressOf())),
@@ -882,7 +1403,7 @@ struct Device::State {
         dsv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
         const auto dsv_handle = clear_dsv_heap->GetCPUDescriptorHandleForHeapStart();
         device->CreateDepthStencilView(depth_target.Get(), &dsv, dsv_handle);
-        submit_transfer(depth_target, depth_target, [&](ID3D12GraphicsCommandList* list) {
+        const auto f = submit_transfer(depth_target, depth_target, [&](ID3D12GraphicsCommandList* list) {
             const auto to_write = transition(
                 depth_target.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_DEPTH_WRITE, 0);
             list->ResourceBarrier(1, &to_write);
@@ -890,7 +1411,10 @@ struct Device::State {
             const auto to_common = transition(
                 depth_target.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COMMON, 0);
             list->ResourceBarrier(1, &to_common);
-        });
+        }, CopyCompletion::Completed, copy_deps);
+        if (out_fence) {
+            *out_fence = f;
+        }
     }
 };
 
@@ -898,7 +1422,21 @@ struct Device::Buffer::Resource {
     std::shared_ptr<State> owner;
     ComPtr<ID3D12Resource> buffer;
     std::size_t size;
+    SuballocationBlock block{};
+    std::uint64_t vram_id = 0;
     mutable D3D12_RESOURCE_STATES current_state = D3D12_RESOURCE_STATE_COMMON;
+    mutable UINT64 pending_copy_fence = 0;
+    mutable UINT64 last_direct_fence = 0;
+
+    ~Resource() {
+        if (owner) {
+            owner->retire_resource(vram_id, last_direct_fence, pending_copy_fence);
+        }
+        buffer.Reset();
+        if (owner) {
+            owner->release_vram_allocation(vram_id, block, last_direct_fence, pending_copy_fence);
+        }
+    }
 };
 
 struct Device::Texture2D::Resource {
@@ -907,6 +1445,20 @@ struct Device::Texture2D::Resource {
     mutable std::vector<TextureSubresource> mips;
     TextureUsage usage{};
     TextureFormat format{};
+    SuballocationBlock block{};
+    std::uint64_t vram_id = 0;
+    mutable UINT64 pending_copy_fence = 0;
+    mutable UINT64 last_direct_fence = 0;
+
+    ~Resource() {
+        if (owner) {
+            owner->retire_resource(vram_id, last_direct_fence, pending_copy_fence);
+        }
+        texture.Reset();
+        if (owner) {
+            owner->release_vram_allocation(vram_id, block, last_direct_fence, pending_copy_fence);
+        }
+    }
 };
 
 struct Device::WindowSurface::Resource {
@@ -939,7 +1491,9 @@ Device::WindowSurface::~WindowSurface() = default;
 
 Device::Device(Adapter adapter) : state_(std::make_shared<State>(adapter)) {}
 Device::Device(Adapter adapter, std::span<const std::byte> initial_pipeline_cache)
-    : state_(std::make_shared<State>(adapter, initial_pipeline_cache)) {}
+    : state_(std::make_shared<State>(adapter, DeviceOptions{}, initial_pipeline_cache)) {}
+Device::Device(Adapter adapter, const DeviceOptions& options, std::span<const std::byte> initial_pipeline_cache)
+    : state_(std::make_shared<State>(adapter, options, initial_pipeline_cache)) {}
 Device::~Device() = default;
 
 std::vector<std::byte> Device::export_blit_pipeline_cache() const {
@@ -1041,9 +1595,23 @@ Device::Buffer Device::create_buffer(std::size_t bytes) const {
     if (bytes == 0) {
         throw std::invalid_argument("A GPU buffer must have a nonzero size");
     }
-    return Buffer(std::make_unique<Buffer::Resource>(Buffer::Resource{
-        state_, state_->allocate_buffer(bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON), bytes
-    }));
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = bytes;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    auto res = std::make_unique<Buffer::Resource>();
+    res->owner = state_;
+    res->size = bytes;
+    std::uint64_t allocated_bytes = 0;
+    res->buffer = state_->allocate_managed(
+        desc, HeapKind::Buffers, D3D12_RESOURCE_STATE_COMMON, nullptr, 1U,
+        res->block, res->vram_id, allocated_bytes);
+    return Buffer(std::move(res));
 }
 
 const Device::Buffer::Resource& Device::check_range(
@@ -1058,36 +1626,47 @@ const Device::Buffer::Resource& Device::check_range(
     return resource;
 }
 
-void Device::upload(const Buffer& destination, std::size_t offset, std::span<const std::byte> bytes) const {
+void Device::upload_buffer_range(
+    const Buffer& destination, std::size_t offset, std::span<const std::byte> bytes, bool synchronous) const {
     const auto& resource = check_range(destination, offset, bytes.size());
+    state_->ensure_resident(resource.vram_id, resource.block);
     if (resource.current_state != D3D12_RESOURCE_STATE_COMMON) {
         transition_buffer(destination, ResourceState::Common);
     }
-    const auto staging = state_->allocate_buffer(
-        bytes.size(), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-    const D3D12_RANGE no_reads{0, 0};
-    void* mapped = nullptr;
-    check(staging->Map(0, &no_reads, &mapped), "Map upload buffer");
-    std::memcpy(mapped, bytes.data(), bytes.size());
-    const D3D12_RANGE written{0, bytes.size()};
-    staging->Unmap(0, &written);
-    state_->submit_copy(resource.buffer, staging, D3D12_RESOURCE_STATE_COPY_DEST,
-        [&](ID3D12GraphicsCommandList* list) {
-            list->CopyBufferRegion(resource.buffer.Get(), offset, staging.Get(), 0, bytes.size());
+    const UINT64 copy_done = state_->submit_async_copy(
+        resource.buffer, resource.last_direct_fence, bytes.size(), 16U, synchronous,
+        [&](std::byte* mapped) {
+            std::memcpy(mapped, bytes.data(), bytes.size());
+        },
+        [&](ID3D12GraphicsCommandList* list, ID3D12Resource* staging, std::size_t staging_offset) {
+            list->CopyBufferRegion(resource.buffer.Get(), offset, staging, staging_offset, bytes.size());
         });
+    resource.pending_copy_fence = synchronous ? 0ULL : copy_done;
+}
+
+void Device::upload(const Buffer& destination, std::size_t offset, std::span<const std::byte> bytes) const {
+    upload_buffer_range(destination, offset, bytes, true);
+}
+
+void Device::enqueue_upload(const Buffer& destination, std::size_t offset, std::span<const std::byte> bytes) const {
+    upload_buffer_range(destination, offset, bytes, false);
 }
 
 std::vector<std::byte> Device::readback(const Buffer& source, std::size_t offset, std::size_t bytes) const {
     const auto& resource = check_range(source, offset, bytes);
+    state_->ensure_resident(resource.vram_id, resource.block);
     if (resource.current_state != D3D12_RESOURCE_STATE_COMMON) {
         transition_buffer(source, ResourceState::Common);
     }
     std::vector<std::byte> result(bytes);
     const auto staging = state_->allocate_buffer(bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
-    state_->submit_copy(resource.buffer, staging, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    const UINT64 dep_copy = resource.pending_copy_fence;
+    const auto df = state_->submit_copy(resource.buffer, staging, D3D12_RESOURCE_STATE_COPY_SOURCE,
         [&](ID3D12GraphicsCommandList* list) {
             list->CopyBufferRegion(staging.Get(), 0, resource.buffer.Get(), offset, bytes);
-        });
+        }, CopyCompletion::Completed, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, {dep_copy});
+    resource.pending_copy_fence = 0;
+    resource.last_direct_fence = df;
     const D3D12_RANGE read{0, bytes};
     void* mapped = nullptr;
     check(staging->Map(0, &read, &mapped), "Map readback buffer");
@@ -1170,7 +1749,14 @@ Device::Texture2D Device::create_texture2d(
         depth_clear.DepthStencil = {1.0f, 0};
         clear_ptr = &depth_clear;
     }
-    resource->texture = state_->allocate(desc, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, clear_ptr);
+    const HeapKind kind = (usage == TextureUsage::Sampled) ? HeapKind::NonRtDsTextures : HeapKind::RtDsTextures;
+    std::uint64_t allocated_bytes = 0;
+    resource->texture = state_->allocate_managed(
+        desc, kind, D3D12_RESOURCE_STATE_COMMON, clear_ptr, mip_levels,
+        resource->block, resource->vram_id, allocated_bytes);
+    if (resource->block.is_valid() && usage != TextureUsage::Sampled) {
+        state_->initialize_placed_texture(resource->texture, usage == TextureUsage::DepthStencil);
+    }
     resource->usage = usage;
     resource->format = format;
     return Texture2D(std::move(resource));
@@ -1190,6 +1776,15 @@ void Device::upload(const Texture2D& destination, std::span<const std::byte> pix
         throw std::invalid_argument("Tightly packed texture upload size must match the dimensions and format");
     }
     upload_texture_rows(texture, pixels.data(), layout.row_bytes, true, mip);
+}
+
+void Device::enqueue_upload(const Texture2D& destination, std::span<const std::byte> pixels, std::uint32_t mip) const {
+    const auto& texture = check_texture(destination);
+    const auto& layout = texture.mips.at(mip);
+    if (pixels.size() != layout.rows * layout.row_bytes) {
+        throw std::invalid_argument("Tightly packed texture upload size must match the dimensions and format");
+    }
+    upload_texture_rows(texture, pixels.data(), layout.row_bytes, false, mip);
 }
 
 void Device::upload(const Texture2D& destination, const LinearRgba8View& pixels) const {
@@ -1214,40 +1809,59 @@ void Device::upload_texture(const Texture2D::Resource& texture, const LinearRgba
 
 void Device::upload_texture_rows(const Texture2D::Resource& texture, const std::byte* pixels,
                                  std::size_t source_pitch, bool synchronous, std::uint32_t mip) const {
+    state_->ensure_resident(texture.vram_id, texture.block);
     auto& layout = texture.mips[mip];
     if (layout.current_state != D3D12_RESOURCE_STATE_COMMON) {
-        state_->submit_barriers({transition(
-            texture.texture.Get(), layout.current_state, D3D12_RESOURCE_STATE_COMMON, mip)});
+        state_->submit_barriers(
+            {transition(texture.texture.Get(), layout.current_state, D3D12_RESOURCE_STATE_COMMON, mip)},
+            std::span<const UINT64>(&texture.pending_copy_fence, 1U));
+        texture.pending_copy_fence = 0;
         layout.current_state = D3D12_RESOURCE_STATE_COMMON;
     }
-    const auto staging = state_->allocate_buffer(
-        layout.staging_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-    const D3D12_RANGE no_reads{0, 0};
-    void* mapped = nullptr;
-    check(staging->Map(0, &no_reads, &mapped), "Map texture upload buffer");
-    auto* rows = static_cast<std::byte*>(mapped) + static_cast<std::size_t>(layout.footprint.Offset);
-    const std::size_t pitch = layout.footprint.Footprint.RowPitch;
-    for (UINT row = 0; row < layout.rows; ++row) {
-        std::memcpy(rows + row * pitch, pixels + row * source_pitch, layout.row_bytes);
-    }
-    const D3D12_RANGE written{0, layout.staging_bytes};
-    staging->Unmap(0, &written);
-    state_->copy_texture(texture.texture, staging, mip, layout.footprint, D3D12_RESOURCE_STATE_COPY_DEST,
-                         synchronous ? CopyCompletion::Completed : CopyCompletion::Submitted);
+    const UINT64 copy_done = state_->submit_async_copy(
+        texture.texture, texture.last_direct_fence, layout.staging_bytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
+        synchronous,
+        [&](std::byte* mapped) {
+            auto* rows = mapped + static_cast<std::size_t>(layout.footprint.Offset);
+            const std::size_t pitch = layout.footprint.Footprint.RowPitch;
+            for (UINT row = 0; row < layout.rows; ++row) {
+                std::memcpy(rows + row * pitch, pixels + row * source_pitch, layout.row_bytes);
+            }
+        },
+        [&](ID3D12GraphicsCommandList* list, ID3D12Resource* staging, std::size_t staging_offset) {
+            D3D12_TEXTURE_COPY_LOCATION image{};
+            image.pResource = texture.texture.Get();
+            image.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            image.SubresourceIndex = mip;
+            D3D12_TEXTURE_COPY_LOCATION linear{};
+            linear.pResource = staging;
+            linear.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            linear.PlacedFootprint = layout.footprint;
+            linear.PlacedFootprint.Offset += staging_offset;
+            list->CopyTextureRegion(&image, 0, 0, 0, &linear, nullptr);
+        });
+    texture.pending_copy_fence = synchronous ? 0ULL : copy_done;
 }
 
 std::vector<std::byte> Device::readback(const Texture2D& source, std::uint32_t mip) const {
     const auto& texture = check_texture(source);
+    state_->ensure_resident(texture.vram_id, texture.block);
     auto& layout = texture.mips.at(mip);
     if (layout.current_state != D3D12_RESOURCE_STATE_COMMON) {
-        state_->submit_barriers({transition(
-            texture.texture.Get(), layout.current_state, D3D12_RESOURCE_STATE_COMMON, mip)});
+        state_->submit_barriers(
+            {transition(texture.texture.Get(), layout.current_state, D3D12_RESOURCE_STATE_COMMON, mip)},
+            std::span<const UINT64>(&texture.pending_copy_fence, 1U));
+        texture.pending_copy_fence = 0;
         layout.current_state = D3D12_RESOURCE_STATE_COMMON;
     }
     std::vector<std::byte> pixels(layout.rows * layout.row_bytes);
     const auto staging = state_->allocate_buffer(
         layout.staging_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
-    state_->copy_texture(texture.texture, staging, mip, layout.footprint, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    UINT64 df = 0;
+    state_->copy_texture(texture.texture, staging, mip, layout.footprint, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                         CopyCompletion::Completed, {texture.pending_copy_fence}, &df);
+    texture.pending_copy_fence = 0;
+    texture.last_direct_fence = df;
     const D3D12_RANGE read{0, layout.staging_bytes};
     void* mapped = nullptr;
     check(staging->Map(0, &read, &mapped), "Map texture readback buffer");
@@ -1267,6 +1881,8 @@ void Device::copy_texture_region(const Texture2D& source, TextureRegion2D region
                                  std::uint32_t destination_mip) const {
     const auto& input = check_texture(source);
     const auto& output = check_texture(destination);
+    state_->ensure_resident(input.vram_id, input.block);
+    state_->ensure_resident(output.vram_id, output.block);
     if ((&input == &output && source_mip == destination_mip) || input.format != output.format) {
         throw std::invalid_argument("Texture region copy requires distinct subresources of the same format");
     }
@@ -1281,7 +1897,10 @@ void Device::copy_texture_region(const Texture2D& source, TextureRegion2D region
         if (to.current_state != D3D12_RESOURCE_STATE_COMMON) {
             norm.push_back(transition(output.texture.Get(), to.current_state, D3D12_RESOURCE_STATE_COMMON, destination_mip));
         }
-        state_->submit_barriers(norm);
+        const std::array deps{input.pending_copy_fence, output.pending_copy_fence};
+        state_->submit_barriers(norm, deps);
+        input.pending_copy_fence = 0;
+        output.pending_copy_fence = 0;
         from.current_state = D3D12_RESOURCE_STATE_COMMON;
         to.current_state = D3D12_RESOURCE_STATE_COMMON;
     }
@@ -1295,14 +1914,22 @@ void Device::copy_texture_region(const Texture2D& source, TextureRegion2D region
         destination_x % block || destination_y % block) {
         throw std::invalid_argument("BC1 copy coordinates and extents must be block aligned");
     }
+    UINT64 df = 0;
     state_->copy_texture_region(input.texture, source_mip, region, output.texture, destination_mip,
-                                destination_x, destination_y);
+                                destination_x, destination_y,
+                                {input.pending_copy_fence, output.pending_copy_fence}, &df);
+    input.pending_copy_fence = 0;
+    output.pending_copy_fence = 0;
+    input.last_direct_fence = df;
+    output.last_direct_fence = df;
 }
 
 void Device::copy_reinterpret(const Texture2D& source, const Texture2D& destination,
                               std::uint32_t source_mip, std::uint32_t destination_mip) const {
     const auto& input = check_texture(source);
     const auto& output = check_texture(destination);
+    state_->ensure_resident(input.vram_id, input.block);
+    state_->ensure_resident(output.vram_id, output.block);
     if (&input == &output && source_mip == destination_mip) {
         throw std::invalid_argument("Reinterpret copy requires distinct subresources");
     }
@@ -1317,7 +1944,10 @@ void Device::copy_reinterpret(const Texture2D& source, const Texture2D& destinat
         if (to.current_state != D3D12_RESOURCE_STATE_COMMON) {
             norm.push_back(transition(output.texture.Get(), to.current_state, D3D12_RESOURCE_STATE_COMMON, destination_mip));
         }
-        state_->submit_barriers(norm);
+        const std::array deps{input.pending_copy_fence, output.pending_copy_fence};
+        state_->submit_barriers(norm, deps);
+        input.pending_copy_fence = 0;
+        output.pending_copy_fence = 0;
         from.current_state = D3D12_RESOURCE_STATE_COMMON;
         to.current_state = D3D12_RESOURCE_STATE_COMMON;
     }
@@ -1330,26 +1960,40 @@ void Device::copy_reinterpret(const Texture2D& source, const Texture2D& destinat
         throw std::invalid_argument("Reinterpret copy requires matching extent, blockless format, and byte size");
     }
     const std::size_t staging_bytes = std::max(from.staging_bytes, to.staging_bytes);
+    UINT64 df = 0;
     state_->copy_reinterpret(input.texture, source_mip, from.footprint,
-                             output.texture, destination_mip, to.footprint, staging_bytes);
+                             output.texture, destination_mip, to.footprint, staging_bytes,
+                             {input.pending_copy_fence, output.pending_copy_fence}, &df);
+    input.pending_copy_fence = 0;
+    output.pending_copy_fence = 0;
+    input.last_direct_fence = df;
+    output.last_direct_fence = df;
 }
 
 void Device::clear_depth(const Texture2D& depth_target, float depth) const {
     const auto& target = check_texture(depth_target);
+    state_->ensure_resident(target.vram_id, target.block);
     if (target.usage != TextureUsage::DepthStencil || target.format != TextureFormat::D32Float) {
         throw std::invalid_argument("clear_depth requires a D32Float DepthStencil texture");
     }
     if (target.mips.front().current_state != D3D12_RESOURCE_STATE_COMMON) {
-        state_->submit_barriers({transition(
-            target.texture.Get(), target.mips.front().current_state, D3D12_RESOURCE_STATE_COMMON, 0)});
+        state_->submit_barriers(
+            {transition(target.texture.Get(), target.mips.front().current_state, D3D12_RESOURCE_STATE_COMMON, 0)},
+            std::span<const UINT64>(&target.pending_copy_fence, 1U));
+        target.pending_copy_fence = 0;
         target.mips.front().current_state = D3D12_RESOURCE_STATE_COMMON;
     }
-    state_->clear_depth(target.texture, depth);
+    UINT64 df = 0;
+    state_->clear_depth(target.texture, depth, {target.pending_copy_fence}, &df);
+    target.pending_copy_fence = 0;
+    target.last_direct_fence = df;
 }
 
 void Device::blit(const Texture2D& source, const Texture2D& destination, const BlitOptions& options) const {
     const auto& input = check_texture(source);
     const auto& output = check_texture(destination);
+    state_->ensure_resident(input.vram_id, input.block);
+    state_->ensure_resident(output.vram_id, output.block);
     if (!is_blit_source_format(input.format) || output.format != TextureFormat::Rgba8Unorm) {
         throw std::invalid_argument("Blit requires a supported color or BCn source and an RGBA8 UNORM destination");
     }
@@ -1362,8 +2006,14 @@ void Device::blit(const Texture2D& source, const Texture2D& destination, const B
         from.width != to.width || from.height != to.height) {
         throw std::invalid_argument("Blit requires distinct, equally sized textures and a render target destination");
     }
+    UINT64 df = 0;
     state_->blit(input.texture, output.texture, from.width, from.height, from.footprint.Footprint.Format, options,
-                 nullptr, 0, from.current_state, to.current_state);
+                 nullptr, 0, from.current_state, to.current_state,
+                 {input.pending_copy_fence, output.pending_copy_fence}, &df);
+    input.pending_copy_fence = 0;
+    output.pending_copy_fence = 0;
+    input.last_direct_fence = df;
+    output.last_direct_fence = df;
     from.current_state = D3D12_RESOURCE_STATE_COMMON;
     to.current_state = D3D12_RESOURCE_STATE_COMMON;
 }
@@ -1419,9 +2069,14 @@ PresentStatus Device::present(const WindowSurface& surface, const Texture2D& sou
     ComPtr<ID3D12Resource> target;
     const auto index = output.swap_chain->GetCurrentBackBufferIndex();
     check(output.swap_chain->GetBuffer(index, IID_PPV_ARGS(target.GetAddressOf())), "Get current swap-chain buffer");
+    state_->ensure_resident(input.vram_id, input.block);
+    UINT64 df = 0;
     const auto status = state_->blit(input.texture, target, output.width, output.height,
                                     DXGI_FORMAT_R8G8B8A8_UNORM, {}, output.swap_chain.Get(), sync_interval,
-                                    base.current_state, D3D12_RESOURCE_STATE_COMMON);
+                                    base.current_state, D3D12_RESOURCE_STATE_COMMON,
+                                    {input.pending_copy_fence}, &df);
+    input.pending_copy_fence = 0;
+    input.last_direct_fence = df;
     base.current_state = D3D12_RESOURCE_STATE_COMMON;
     check(status, "Present D3D12 window surface");
     return status == DXGI_STATUS_OCCLUDED ? PresentStatus::Occluded : PresentStatus::Submitted;
@@ -1465,12 +2120,17 @@ void Device::transition_barriers(std::span<const TextureBarrier> textures,
     };
     std::vector<PendingTexUpdate> tex_updates;
     std::vector<PendingBufUpdate> buf_updates;
+    std::vector<UINT64> copy_deps;
 
     for (const auto& tb : textures) {
         if (!tb.texture) {
             throw std::invalid_argument("Null texture pointer in transition_barriers");
         }
         const auto& tex = check_texture(*tb.texture);
+        state_->ensure_resident(tex.vram_id, tex.block);
+        if (tex.pending_copy_fence > 0ULL) {
+            copy_deps.push_back(tex.pending_copy_fence);
+        }
         const D3D12_RESOURCE_STATES after = to_d3d12_state(tb.state);
         if ((after == D3D12_RESOURCE_STATE_RENDER_TARGET && tex.usage != TextureUsage::RenderTarget) ||
             ((after == D3D12_RESOURCE_STATE_DEPTH_WRITE || after == D3D12_RESOURCE_STATE_DEPTH_READ) &&
@@ -1518,6 +2178,10 @@ void Device::transition_barriers(std::span<const TextureBarrier> textures,
             throw std::invalid_argument("Buffer does not belong to this RHI device");
         }
         const auto& buf = *bb.buffer->resource_;
+        state_->ensure_resident(buf.vram_id, buf.block);
+        if (buf.pending_copy_fence > 0ULL) {
+            copy_deps.push_back(buf.pending_copy_fence);
+        }
         const D3D12_RESOURCE_STATES after = to_d3d12_state(bb.state);
         if (after == D3D12_RESOURCE_STATE_RENDER_TARGET || after == D3D12_RESOURCE_STATE_DEPTH_WRITE ||
             after == D3D12_RESOURCE_STATE_DEPTH_READ) {
@@ -1529,7 +2193,13 @@ void Device::transition_barriers(std::span<const TextureBarrier> textures,
         }
     }
 
-    state_->submit_barriers(barriers);
+    state_->submit_barriers(barriers, copy_deps);
+    for (const auto& tb : textures) {
+        check_texture(*tb.texture).pending_copy_fence = 0;
+    }
+    for (const auto& bb : buffers) {
+        bb.buffer->resource_->pending_copy_fence = 0;
+    }
     for (const auto& u : tex_updates) {
         for (UINT m = u.mip_begin; m < u.mip_end; ++m) {
             u.res->mips[m].current_state = u.after;
@@ -1538,6 +2208,87 @@ void Device::transition_barriers(std::span<const TextureBarrier> textures,
     for (const auto& u : buf_updates) {
         u.res->current_state = u.after;
     }
+}
+
+void Device::advance_frame() const {
+    state_->frame_index.fetch_add(1ULL);
+}
+
+void Device::set_vram_budget_override(std::uint64_t bytes) const {
+    state_->budget_override.store(bytes);
+}
+
+std::size_t Device::trim_vram_to_budget(std::uint64_t target_budget_bytes) const {
+    return state_->trim_vram_to_budget(target_budget_bytes);
+}
+
+void Device::touch_resource(const Texture2D& texture) const {
+    const auto& tex = check_texture(texture);
+    state_->ensure_resident(tex.vram_id, tex.block);
+}
+
+void Device::touch_resource(const Buffer& buffer) const {
+    if (!buffer.resource_ || buffer.resource_->owner != state_) {
+        throw std::invalid_argument("Buffer does not belong to this RHI device");
+    }
+    state_->ensure_resident(buffer.resource_->vram_id, buffer.resource_->block);
+}
+
+void Device::set_texture_pinned(const Texture2D& texture, bool pinned) const {
+    const auto& tex = check_texture(texture);
+    state_->residency.set_pinned(tex.vram_id, pinned);
+}
+
+void Device::set_texture_first_resident_mip(const Texture2D& texture, std::uint32_t mip) const {
+    const auto& tex = check_texture(texture);
+    if (mip >= tex.mips.size()) {
+        throw std::out_of_range("First resident mip index exceeds texture mip levels");
+    }
+    state_->residency.set_first_resident_mip(tex.vram_id, mip);
+}
+
+std::uint32_t Device::texture_first_resident_mip(const Texture2D& texture) const {
+    const auto& tex = check_texture(texture);
+    const auto entry = state_->residency.get(tex.vram_id);
+    return entry.has_value() ? entry->first_resident_mip : 0U;
+}
+
+bool Device::is_texture_resident(const Texture2D& texture) const {
+    const auto& tex = check_texture(texture);
+    const auto entry = state_->residency.get(tex.vram_id);
+    return !entry.has_value() || entry->resident;
+}
+
+MemoryStats Device::memory_stats() const {
+    const auto local = local_video_memory();
+    const std::lock_guard vlock(state_->vram_mutex);
+    const std::lock_guard clock(state_->copy_mutex);
+    if (state_->copy_queue_fence && state_->staging_ring) {
+        state_->staging_ring->retire(state_->copy_queue_fence->GetCompletedValue());
+    }
+    MemoryStats stats;
+    stats.local_budget_bytes = state_->budget_override.load() > 0ULL ? state_->budget_override.load() : local.budget_bytes;
+    stats.local_usage_bytes = std::max(local.usage_bytes, state_->total_tracked_resident_bytes_locked());
+    if (state_->staging_ring) {
+        stats.staging_ring_capacity_bytes = state_->staging_ring->capacity();
+        stats.staging_ring_used_bytes = state_->staging_ring->used_bytes();
+        stats.staging_ring_reused_allocations = state_->staging_ring->reused_allocations();
+    }
+    stats.staging_fallback_allocations = state_->staging_fallback_allocations.load();
+    stats.copy_queue_submissions = state_->copy_queue_submissions.load();
+    stats.direct_queue_wait_on_copy_count = state_->direct_queue_wait_on_copy_count.load();
+    stats.copy_queue_wait_on_direct_count = state_->copy_queue_wait_on_direct_count.load();
+    stats.heap_chunk_count = state_->suballocator.chunk_count();
+    stats.heap_allocated_bytes = state_->suballocator.total_allocated_bytes();
+    stats.heap_capacity_bytes = state_->suballocator.total_chunk_bytes();
+    stats.placed_resource_count = state_->suballocator.live_allocation_count();
+    stats.resident_resource_count = state_->residency.resident_count();
+    stats.evicted_resource_count = state_->residency.evicted_count();
+    stats.mip_clamped_texture_count = state_->residency.mip_clamped_count();
+    stats.eviction_count = state_->eviction_count.load();
+    stats.promotion_count = state_->promotion_count.load();
+    stats.direct_committed_allocations = state_->direct_committed_allocations.load();
+    return stats;
 }
 
 void Device::wait_idle() const {
