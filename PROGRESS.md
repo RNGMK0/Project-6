@@ -7,6 +7,8 @@ hardware.
 
 ## Native integration milestones (`rage-native-integration`)
 
+- PR #4 merged as `63c3539`. The merge commit and `259699f` have identical
+  trees. Integration now includes `origin/main` and continues in draft PR #5.
 - The worktree starts from `259699f`, including XMem G1–G3. The build-locked
   diagnostic DLL and CLI passed strict MSVC Release and all 16 CTest cases.
   The read-only file and non-executing image-map checks passed on the local

@@ -1,9 +1,10 @@
 # Native RAGE integration handoff
 
 Work in `D:\Project 6\rhi-integration` on `rage-native-integration`.
-Freebuff owns `D:\Project 6\rhi`. The current foundation is `259699f`, which
-includes XMem G1–G3. Keep the draft PR pointed at `rhi-replacement` while PR #4
-is open. Review and fetch the shared branch before each integration round.
+Freebuff owns `D:\Project 6\rhi`. Integration began at `259699f`, including
+XMem G1–G3. PR #4 merged to `main` as `63c3539` with an identical tree. The
+integration branch incorporates that commit and PR #5 targets `main`.
+Review the latest shared backend branches before each integration round.
 [Integration PR #5](https://github.com/RNGMK0/Project-6/pull/5)
 
 ## Verified so far
