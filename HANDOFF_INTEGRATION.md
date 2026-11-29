@@ -1,0 +1,28 @@
+# Native RAGE integration handoff
+
+Work in `D:\Project 6\rhi-integration` on `rage-native-integration`.
+Freebuff owns `D:\Project 6\rhi`. The current foundation is `259699f`, which
+includes XMem G1–G3. Keep the draft PR pointed at `rhi-replacement` while PR #4
+is open. Review and fetch the shared branch before each integration round.
+[Integration PR #5](https://github.com/RNGMK0/Project-6/pull/5)
+
+## Verified so far
+
+- `7e00600` adds a passive Windows runtime probe. The pinned title matched the
+  exact SHA-256, 20 x64 entry ranges, eight writable renderer locations and all
+  20 entry prefixes in a non-executing image map. The probe rejects unrelated
+  processes. The verified command-list helper publishes through `RenderCtx`.
+- `5ff50bf` decodes compact `PRIV` direct parameters and serializes desktop
+  D3D12 root signatures. All ten original direct signatures round-tripped.
+  Desktop DXC rejected their accompanying four-byte LLVM placeholders.
+- Use the shared hardware-test wrapper for all RTX activity. It passed
+  two-process contention, nonzero exit forwarding and reacquisition tests.
+  [Coordination](docs/AGENT_COORDINATION.md)
+
+## Next integration proof
+
+Validate the first exact native pixel shader variant through desktop DXIL,
+then capture a typed engine-originated event from a verified offline host.
+The historical VIctory logs establish reference behavior. They do not show
+Project 6 handling the title's calls. Production resource routing, general
+shader lowering, and the first genuine title frame remain open.
