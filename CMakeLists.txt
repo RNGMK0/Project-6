@@ -26,6 +26,10 @@ add_library(project6_shader_container STATIC src/shader_container.cpp)
 target_include_directories(project6_shader_container PUBLIC include)
 target_compile_features(project6_shader_container PUBLIC cxx_std_20)
 
+add_library(project6_xbox_texture_layout STATIC src/xbox_texture_layout.cpp)
+target_include_directories(project6_xbox_texture_layout PUBLIC include)
+target_compile_features(project6_xbox_texture_layout PUBLIC cxx_std_20)
+
 add_executable(p6_shader_inventory tools/shader_inventory.cpp)
 target_link_libraries(p6_shader_inventory PRIVATE project6_shader_container)
 
@@ -50,6 +54,10 @@ if(BUILD_TESTING)
     add_executable(rhi_linear_texture_test tests/linear_texture.cpp)
     target_link_libraries(rhi_linear_texture_test PRIVATE project6_linear_texture)
     add_test(NAME rhi.linear_texture COMMAND rhi_linear_texture_test)
+
+    add_executable(p6_xbox_texture_layout_test tests/xbox_texture_layout.cpp)
+    target_link_libraries(p6_xbox_texture_layout_test PRIVATE project6_xbox_texture_layout)
+    add_test(NAME rhi.xbox_texture_layout COMMAND p6_xbox_texture_layout_test)
 endif()
 
 if(WIN32)
