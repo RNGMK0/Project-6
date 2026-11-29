@@ -46,6 +46,10 @@ validation. Reproduce either transfer run with
 `rhi_transfer_test.exe --warp --validate` or the `--hardware` equivalent.
 This path uses aligned base-level blocks. The observed 66×66 case still needs
 its source mip extent and layout before replay.
+Typed BC1 atlas replay also passed on WARP and RTX with GPU validation.
+The replay fixture checks packed uploads, nonzero region offsets, sentinel
+blocks, a full copy into a fresh texture, and capture order after release.
+Repeat with `rhi_texture_replay_test.exe --hardware --validate`.
 The native window smoke test submitted five frames on hidden WARP and five on
 the visible RTX window. Repeat with
 `rhi_presentation_test --hardware --require-visible --validate`.

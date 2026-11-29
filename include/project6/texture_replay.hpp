@@ -17,6 +17,7 @@ struct ReplayCreateTexture {
     std::uint32_t width;
     std::uint32_t height;
     TextureUsage usage = TextureUsage::Sampled;
+    TextureFormat format = TextureFormat::Rgba8Unorm;
 };
 
 struct ReplayUploadTexture {
@@ -38,8 +39,22 @@ struct ReplayReleaseTexture {
     TextureReplayId id;
 };
 
+struct ReplayUploadPackedTexture {
+    TextureReplayId id;
+    std::span<const std::byte> pixels;
+};
+
+struct ReplayCopyTextureRegion {
+    TextureReplayId source;
+    TextureReplayId destination;
+    TextureRegion2D source_region;
+    std::uint32_t destination_x;
+    std::uint32_t destination_y;
+};
+
 using TextureReplayCommand = std::variant<ReplayCreateTexture, ReplayUploadTexture, ReplayBlitTexture,
-                                          ReplayCaptureTexture, ReplayReleaseTexture>;
+                                          ReplayCaptureTexture, ReplayReleaseTexture, ReplayUploadPackedTexture,
+                                          ReplayCopyTextureRegion>;
 
 struct TextureReplayCapture {
     TextureReplayId id;
@@ -48,10 +63,12 @@ struct TextureReplayCapture {
 
 // Replays commands in order on one device. Each call begins with a fresh ID
 // namespace, and an ID remains reserved after release. Uploads borrow CPU bytes
-// until copied to staging. Blit sources and captures require initialized pixels.
-// Captures wait for preceding work and return packed
-// pixels in capture order. A failed command throws std::runtime_error with its
-// one-based position. Previously submitted work can still complete afterward.
+// until copied to staging. Blit and copy sources and captures require initialized
+// textures. A copy into a fresh destination must cover the entire destination.
+// Copy coordinates are in texels, with BC1 regions aligned to 4x4 blocks.
+// Captures wait for preceding work and return packed texel or block rows in capture
+// order. A failed command throws std::runtime_error with its one-based position.
+// Previously submitted work can still complete afterward.
 [[nodiscard]] std::vector<TextureReplayCapture> replay_texture_commands(
     const Device& device, std::span<const TextureReplayCommand> commands);
 

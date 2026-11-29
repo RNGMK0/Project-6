@@ -59,12 +59,17 @@ hardware.
   Packed readback verifies the source and every atlas byte, including the
   untouched blocks. Invalid bounds, alignment, resources, and formats are
   rejected before D3D12 command recording. All ten CTest cases passed.
+- Typed replay now accepts packed texture uploads and region copies. WARP and
+  RTX GPU validation passed a 20×12 BC1 atlas replay with nonzero copy offsets,
+  preserved sentinel blocks, ordered captures after source release, and a full
+  copy into a fresh texture. All ten CTest cases passed again.
 
 ## Backlog
 
 | Priority | Work | Acceptance evidence |
 | --- | --- | --- |
-| 3 | Replay verified texture region copies and capture the remaining BC1 parameters. | Verify the aligned atlas through typed replay. Resolve the observed 66×66 copy’s source mip extent and layout before reproducing it. |
+| 3 | Connect BC1 atlas textures to the host shader path. | Sample authored BC1 blocks through a native SRV and verify exact RGBA8 output on WARP and RTX. |
+| 3 | Capture the remaining BC1 parameters. | Resolve the observed 66×66 copy’s source mip extent and layout before reproducing it. |
 | 3 | Decode the verified title's tiled texture and graphics command contracts. | Record the exact resource layout, subresource data and command lifetimes, then compare a decoded texture with a linear reference. |
 | 3 | Build the guest-facing graphics adapter and shader translation path. | Run an original fixture through guest input, host command recording, and pixel readback. |
 | 4 | Exercise target-title rendering, streaming and presentation. | Compare frame captures, including streets, shadows, and textures under streaming pressure. |

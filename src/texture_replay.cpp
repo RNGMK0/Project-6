@@ -16,6 +16,8 @@ struct ReplayVisitor : Operations... {
 
 struct TextureState {
     std::optional<Device::Texture2D> handle;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
     bool initialized = false;
 };
 
@@ -61,7 +63,10 @@ std::vector<TextureReplayCapture> replay_texture_commands(
                                                          : "cannot recreate released texture ID ";
                 throw std::invalid_argument(reason + std::to_string(create.id));
             }
-            entry->second.handle.emplace(device.create_rgba8_texture(create.width, create.height, create.usage));
+            entry->second.handle.emplace(device.create_texture2d(create.width, create.height, create.format,
+                                                                 create.usage));
+            entry->second.width = create.width;
+            entry->second.height = create.height;
         },
         [&](const ReplayUploadTexture& upload) {
             operation = "upload";
@@ -86,6 +91,26 @@ std::vector<TextureReplayCapture> replay_texture_commands(
         [&](const ReplayReleaseTexture& release) {
             operation = "release";
             live_texture(release.id).handle.reset();
+        },
+        [&](const ReplayUploadPackedTexture& upload) {
+            operation = "upload packed";
+            auto& texture = live_texture(upload.id);
+            device.upload(*texture.handle, upload.pixels);
+            texture.initialized = true;
+        },
+        [&](const ReplayCopyTextureRegion& copy) {
+            operation = "copy region";
+            const auto& source = live_texture(copy.source);
+            auto& destination = live_texture(copy.destination);
+            require_pixels(copy.source, source);
+            const bool covers_destination = copy.destination_x == 0 && copy.destination_y == 0 &&
+                copy.source_region.width == destination.width && copy.source_region.height == destination.height;
+            if (!covers_destination) {
+                require_pixels(copy.destination, destination);
+            }
+            device.copy_texture_region(*source.handle, copy.source_region, *destination.handle,
+                                       copy.destination_x, copy.destination_y);
+            destination.initialized = true;
         },
     };
 

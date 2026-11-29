@@ -1,5 +1,6 @@
 #include "project6/texture_replay.hpp"
 
+#include <algorithm>
 #include <array>
 #include <iostream>
 #include <stdexcept>
@@ -13,10 +14,13 @@ using project6::rhi::Device;
 using project6::rhi::LinearRgba8View;
 using project6::rhi::ReplayBlitTexture;
 using project6::rhi::ReplayCaptureTexture;
+using project6::rhi::ReplayCopyTextureRegion;
 using project6::rhi::ReplayCreateTexture;
 using project6::rhi::ReplayReleaseTexture;
+using project6::rhi::ReplayUploadPackedTexture;
 using project6::rhi::ReplayUploadTexture;
 using project6::rhi::TextureReplayCommand;
+using project6::rhi::TextureFormat;
 using project6::rhi::TextureUsage;
 using project6::rhi::replay_texture_commands;
 
@@ -85,6 +89,50 @@ void verify_replay(const Device& device) {
     require(captures[1].pixels == first_expected, "First blit output differed after descriptor reuse");
 }
 
+constexpr std::array<std::byte, 8> bc1_block(std::uint16_t rgb565) {
+    // One RGB565 endpoint and all zero selectors encode a uniform 4x4 block.
+    return {static_cast<std::byte>(rgb565 & 0xffu), static_cast<std::byte>(rgb565 >> 8u)};
+}
+
+void verify_atlas_replay(const Device& device) {
+    constexpr auto format = TextureFormat::Bc1Unorm;
+    constexpr auto usage = TextureUsage::Sampled;
+    constexpr std::array tile{
+        bc1_block(0xf800), bc1_block(0x07e0), bc1_block(0x001f),
+        bc1_block(0xffe0), bc1_block(0xf81f), bc1_block(0x07ff),
+    };
+    std::array<std::array<std::byte, 8>, 15> untouched;
+    untouched.fill(bc1_block(0xffff));
+    auto expected = untouched;
+    expected[7] = tile[1];
+    expected[8] = tile[2];
+    expected[12] = tile[4];
+    expected[13] = tile[5];
+
+    const std::array<TextureReplayCommand, 12> commands{
+        ReplayCreateTexture{1, 12, 8, usage, format},
+        ReplayCreateTexture{2, 20, 12, usage, format},
+        ReplayCreateTexture{3, 20, 12, usage, format},
+        ReplayUploadPackedTexture{1, std::as_bytes(std::span(tile))},
+        ReplayUploadPackedTexture{2, std::as_bytes(std::span(untouched))},
+        ReplayCopyTextureRegion{1, 2, {4, 0, 8, 8}, 8, 4},
+        ReplayReleaseTexture{1},
+        ReplayCaptureTexture{2},
+        ReplayCopyTextureRegion{2, 3, {0, 0, 20, 12}, 0, 0},
+        ReplayReleaseTexture{2},
+        ReplayCaptureTexture{3},
+        ReplayReleaseTexture{3},
+    };
+    const auto captures = replay_texture_commands(device, commands);
+    require(captures.size() == 2 && captures[0].id == 2 && captures[1].id == 3,
+            "Atlas replay captures were lost or reordered");
+    const auto expected_bytes = std::as_bytes(std::span(expected));
+    for (const auto& capture : captures) {
+        require(std::ranges::equal(capture.pixels, expected_bytes),
+                "Atlas replay changed copied or sentinel BC1 blocks");
+    }
+}
+
 void rejects(const Device& device, std::span<const TextureReplayCommand> commands,
              std::string_view position, std::string_view diagnostic) {
     try {
@@ -145,6 +193,51 @@ void verify_rejections(const Device& device) {
     rejects(device, released_after_submission, "Texture replay command 6 (capture)", "released texture ID 1");
 }
 
+void verify_atlas_rejections(const Device& device) {
+    constexpr auto format = TextureFormat::Bc1Unorm;
+    constexpr auto usage = TextureUsage::Sampled;
+    constexpr auto block = bc1_block(0xf800);
+    constexpr std::array atlas{block, block};
+    const std::array<TextureReplayCommand, 2> short_upload{
+        ReplayCreateTexture{1, 4, 4, usage, format},
+        ReplayUploadPackedTexture{1, std::span(block).first<7>()},
+    };
+    rejects(device, short_upload, "Texture replay command 2 (upload packed)", "size");
+
+    const std::array<TextureReplayCommand, 4> fresh_atlas{
+        ReplayCreateTexture{1, 4, 4, usage, format},
+        ReplayCreateTexture{2, 8, 4, usage, format},
+        ReplayUploadPackedTexture{1, block},
+        ReplayCopyTextureRegion{1, 2, {0, 0, 4, 4}, 4, 0},
+    };
+    rejects(device, fresh_atlas, "Texture replay command 4 (copy region)", "uninitialized texture ID 2");
+
+    const std::array<TextureReplayCommand, 5> misaligned{
+        ReplayCreateTexture{1, 4, 4, usage, format},
+        ReplayCreateTexture{2, 8, 4, usage, format},
+        ReplayUploadPackedTexture{1, block},
+        ReplayUploadPackedTexture{2, std::as_bytes(std::span(atlas))},
+        ReplayCopyTextureRegion{1, 2, {0, 0, 4, 4}, 1, 0},
+    };
+    rejects(device, misaligned, "Texture replay command 5 (copy region)", "block aligned");
+
+    const std::array<TextureReplayCommand, 4> wrong_format{
+        ReplayCreateTexture{1, 4, 4, usage, format},
+        ReplayCreateTexture{2, 4, 4},
+        ReplayUploadPackedTexture{1, block},
+        ReplayCopyTextureRegion{1, 2, {0, 0, 4, 4}, 0, 0},
+    };
+    rejects(device, wrong_format, "Texture replay command 4 (copy region)", "same format");
+
+    const std::array<TextureReplayCommand, 4> released_source{
+        ReplayCreateTexture{1, 4, 4, usage, format},
+        ReplayCreateTexture{2, 4, 4, usage, format},
+        ReplayReleaseTexture{1},
+        ReplayCopyTextureRegion{1, 2, {0, 0, 4, 4}, 0, 0},
+    };
+    rejects(device, released_source, "Texture replay command 4 (copy region)", "released texture ID 1");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -170,12 +263,14 @@ int main(int argc, char** argv) {
         }
         Device device(adapter);
         verify_rejections(device);
+        verify_atlas_rejections(device);
         verify_replay(device);
+        verify_atlas_replay(device);
         if (validation) {
             device.check_gpu_validation();
         }
         const auto& info = device.adapter_info();
-        std::wcout << L"Verified replay captures and recovery on " << info.name << L" (PCI "
+        std::wcout << L"Verified replay captures, BC1 atlas copies, and recovery on " << info.name << L" (PCI "
                    << std::hex << info.vendor_id << L':' << info.device_id << L")\n";
         return 0;
     } catch (const std::exception& error) {
