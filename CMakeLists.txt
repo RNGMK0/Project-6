@@ -106,6 +106,10 @@ if(WIN32)
         target_link_libraries(p6_native_pixel_lowering_test PRIVATE project6_native_pixel_lowering)
         add_test(NAME rhi.native_pixel_lowering COMMAND p6_native_pixel_lowering_test)
 
+        add_executable(p6_d3d12_native_pixel_test tests/d3d12_native_pixel.cpp)
+        target_link_libraries(p6_d3d12_native_pixel_test PRIVATE project6_rhi project6_shader_container
+                              project6_native_pixel_lowering d3d12 dxgi)
+
         add_test(NAME rhi.rage_runtime_rejects_unrelated_image COMMAND p6_rage_probe --self-test)
 
         add_executable(p6_d3d12_priv_root_signature_test tests/d3d12_priv_root_signature.cpp)

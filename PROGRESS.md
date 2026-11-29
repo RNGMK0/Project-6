@@ -31,6 +31,10 @@ hardware.
   flat input and scalar output. All 19 strict CTest cases passed. The compatible
   path covers this content digest and export variant only.
   [Native shader bring-up](docs/NATIVE_SHADER_BRINGUP.md)
+- D3D12 WARP drew with the translated Float32 title shader and compact root
+  signature. Restoring the unread `SV_Position` input resolved the original
+  vertex-to-pixel register alignment. The authored fixture read back three
+  bit-exact FP32 values. All 19 strict CTest cases passed again.
 - Live acceptance still needs an authorized offline host event, a validated
   call path into `ScarlettRhiBridge`, shader execution and a native frame.
 

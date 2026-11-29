@@ -21,7 +21,7 @@ constexpr std::array<UCHAR, 32> float32_pixel_sha256{
 // In the verified 32_R preset, the reachable PS instructions have one
 // flat x-component read and one uncompressed, one-channel MRT0 export.
 constexpr std::string_view float32_pixel_hlsl = R"hlsl(
-float main(nointerpolation float value : TEXCOORD0) : SV_Target0 {
+float main(float4 position : SV_Position, nointerpolation float value : TEXCOORD0) : SV_Target0 {
     return value;
 }
 )hlsl";
