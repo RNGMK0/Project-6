@@ -165,6 +165,20 @@ hardware.
   documented gaps in [RAGE_NON_RHI_DEPENDENCIES.md](docs/RAGE_NON_RHI_DEPENDENCIES.md) and rejected
   explicitly rather than stubbed.
 
+- **XMem G1–G3 closure (`project6_scarlett_abi`)**: `xmem_map_physical_pages_scatter`,
+  `xmem_tools_memory_available`/`xmem_tools_working_set_bytes`/`xmem_fill_tools_memory`/
+  `xmem_transfer_tools_memory`, and `xmem_alloc`/`xmem_free` are implemented on the existing page
+  table, bounded staging ring and `HeapSuballocator` — still one suballocator, one ring and one
+  residency table, with no CPU shadow copy. Scatter tiles committed runs from any pools after
+  validating pool bounds, reservation containment and overlap; tools memory requires an explicitly
+  configured `xmem_tools_working_set_bytes` and moves at most the verified 16 MiB block; CRT
+  allocations carve a committed reservation from the configured
+  `xmem_arena_base`/`xmem_arena_span` with full rollback on failure. Unconfigured retail defaults
+  keep raising explicit `std::logic_error`s instead of inventing capacity. `p6_scarlett_abi_test`
+  now covers scatter round-trip/routing plus rejection cases, the deterministic unavailable tools
+  path and the staged/capped transfer, and aligned CRT alloc/free with 2 MiB alignment, exact heap
+  return, arena VA reuse and double-free rejection.
+
 ### Latest clean strict verification (`/W4 /WX /EHsc /GR`)
 
 - Fresh configure + Release build from scratch in a clean directory with `/W4 /WX /EHsc /GR`: succeeded.
@@ -185,7 +199,7 @@ hardware.
 | --- | --- | --- |
 | 1 | Replace RAGE `sga`/`grc` init, resource, view, PSO, command, barrier, and present entry points in an opt-in DLL/hook harness locked to `0x6af783d4`. | Hooked subsystems (`0x2478440`, `0x006dc20`, `0x193de10`, `0x501f530`, `0x0fa09f0`, `0x2479760`, `0x247fd30`, `0x032520`, `0x4dbce00`, `0x2481e90`) redirect to `ScarlettRhiBridge` + `project6::rhi` without modifying game binaries on disk. |
 | 2 | Decode remaining compact `PRIV` (`0x55ac630`) root-parameter payload & inline descriptor slots (`[buf+0x38]`) + Wave64→Wave32 shader lowering for pre-compiled `FSSM`/`FSPX` passes. | Reconstruct full `D3D12_ROOT_SIGNATURE_DESC` from synthetic `PRIV` bytes and verify lowered PC DXIL PSO creation + cached `ID3D12PipelineLibrary` execution on RTX. |
-| 3 | Extend the adapted XMem layer to the remaining `xmem.dll` gaps (G1 scatter mapping, G2 devkit tools memory, G3 null-address `XMemAlloc`), then drive it from the detoured guest call sites. | Scatter-mapped streamed pages and CRT-style allocations resolve through the same placed/staging/residency machinery, or remain explicitly rejected; measured on RTX 3050 4 GB with GPU validation. |
+| 3 | Drive the completed XMem layer (G1 scatter, G2 tools working set, G3 CRT arena) from the detoured guest call sites. | Guest `xmem.dll` call sites resolve through the same placed/staging/residency machinery on RTX 3050 4 GB with GPU validation; measured against a reference workload. |
 | 4 | Exercise live target-title startup, streaming, visible 1080p presentation, and performance profiling (including future DLSS SR / Frame Generation hookability). | Repeatable 1080p route on target PC showing correct textures, frame-time percentiles, VRAM <= 4 GB, and `rhi_presentation_test --hardware --require-visible --validate` submitting visible frames. |
 
 ## Reference evidence

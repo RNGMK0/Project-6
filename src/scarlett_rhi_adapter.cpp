@@ -776,6 +776,9 @@ GuestCpuAddress ScarlettRhiBridge::xmem_virtual_alloc(GuestCpuAddress requested_
 
 void ScarlettRhiBridge::xmem_virtual_free(GuestCpuAddress base, std::uint64_t bytes) {
   std::lock_guard lock(mutex_);
+  if (xmem_crt_allocations_.find(base.value) != xmem_crt_allocations_.end()) {
+    throw std::logic_error("XMemVirtualFree cannot release a live XMemAlloc allocation; use XMemFree");
+  }
   const auto it = std::find_if(xmem_reservations_.begin(), xmem_reservations_.end(),
                                [&](const XmemReservation& r) { return r.base == base.value; });
   if (it == xmem_reservations_.end()) {
@@ -885,6 +888,57 @@ void ScarlettRhiBridge::xmem_map_physical_pages(GuestCpuAddress destination, std
                                       [&](const XmemMapping& m) { return m.base > destination.value; });
   xmem_mappings_.insert(insert_at,
                         XmemMapping{destination.value, bytes, pool, pool_offset_bytes, 0ULL});
+}
+
+void ScarlettRhiBridge::xmem_map_physical_pages_scatter(GuestCpuAddress destination,
+                                                       std::span<const XmemScatterRange> ranges) {
+  constexpr auto page = XmemPageGeometry::kPhysicalPageBytes;
+  if (ranges.empty()) {
+    throw std::invalid_argument("XMemMapPhysicalPagesScatter requires at least one committed page run");
+  }
+  if ((destination.value % page) != 0ULL) {
+    throw std::invalid_argument("XMemMapPhysicalPagesScatter destination must be 64 KiB page aligned");
+  }
+  std::uint64_t total = 0ULL;
+  for (const auto& range : ranges) {
+    if (range.bytes == 0ULL || (range.bytes % page) != 0ULL) {
+      throw std::invalid_argument(
+          "XMemMapPhysicalPagesScatter ranges must be nonzero multiples of 64 KiB pages");
+    }
+    if ((range.pool_offset_bytes % page) != 0ULL) {
+      throw std::invalid_argument("XMemMapPhysicalPagesScatter pool offsets must be 64 KiB page aligned");
+    }
+    if (total > std::numeric_limits<std::uint64_t>::max() - range.bytes) {
+      throw std::overflow_error("XMemMapPhysicalPagesScatter range total overflows the guest address space");
+    }
+    total += range.bytes;
+  }
+  if (destination.value > std::numeric_limits<std::uint64_t>::max() - total) {
+    throw std::overflow_error("XMemMapPhysicalPagesScatter destination overflows the guest address space");
+  }
+  std::lock_guard lock(mutex_);
+  // Validate every run against its committed pool before mutating the page table, so a rejected
+  // scatter leaves the mapping state exactly as it was.
+  for (const auto& range : ranges) {
+    const auto pool_it = xmem_pools_.find(range.pool);
+    if (pool_it == xmem_pools_.end()) {
+      throw std::invalid_argument("XMemMapPhysicalPagesScatter received an unknown physical page pool");
+    }
+    if (range.pool_offset_bytes > pool_it->second->bytes ||
+        range.bytes > pool_it->second->bytes - range.pool_offset_bytes) {
+      throw std::out_of_range("XMemMapPhysicalPagesScatter range exceeds the committed physical pages");
+    }
+  }
+  check_xmem_mapping_target_locked(destination.value, total);
+  // One page-table entry per run: scatter is a tiling of the same table, never a copy or a heap.
+  std::uint64_t cursor = destination.value;
+  for (const auto& range : ranges) {
+    const auto insert_at = std::find_if(xmem_mappings_.begin(), xmem_mappings_.end(),
+                                        [&](const XmemMapping& m) { return m.base > cursor; });
+    xmem_mappings_.insert(
+        insert_at, XmemMapping{cursor, range.bytes, range.pool, range.pool_offset_bytes, 0ULL});
+    cursor += range.bytes;
+  }
 }
 
 void ScarlettRhiBridge::xmem_unmap_physical_pages(GuestCpuAddress destination, std::uint64_t bytes) {
@@ -1087,10 +1141,16 @@ void ScarlettRhiBridge::xmem_unlock_pages(GuestCpuAddress base, std::uint64_t by
 }
 
 void ScarlettRhiBridge::xmem_write_mapped(GuestCpuAddress destination, std::span<const std::byte> bytes) {
+  std::lock_guard lock(mutex_);
+  xmem_write_mapped_locked(destination, bytes);
+}
+
+/// Callers must already hold `mutex_`; keeps the tools transfer a single critical section.
+void ScarlettRhiBridge::xmem_write_mapped_locked(GuestCpuAddress destination,
+                                                 std::span<const std::byte> bytes) {
   if (bytes.empty()) {
     throw std::invalid_argument("A mapped guest write requires at least one byte");
   }
-  std::lock_guard lock(mutex_);
   std::vector<XmemSegment> segments;
   resolve_xmem_segments_locked(destination, static_cast<std::uint64_t>(bytes.size()), segments);
   // Slice each segment to fit the bounded staging ring so guest writes never need a committed
@@ -1155,6 +1215,142 @@ void ScarlettRhiBridge::xmem_flush_pages(GuestCpuAddress base, std::uint64_t byt
   host_device_.wait_idle();
 }
 
+bool ScarlettRhiBridge::xmem_tools_memory_available() const {
+  std::lock_guard lock(mutex_);
+  return !xmem_tools_working_set_.empty();
+}
+
+std::uint64_t ScarlettRhiBridge::xmem_tools_working_set_bytes() const {
+  std::lock_guard lock(mutex_);
+  return static_cast<std::uint64_t>(xmem_tools_working_set_.size());
+}
+
+void ScarlettRhiBridge::xmem_fill_tools_memory(std::span<const std::byte> bytes) {
+  std::lock_guard lock(mutex_);
+  if (xmem_tools_working_set_.empty()) {
+    throw std::logic_error(
+        "Devkit tools memory is absent on a retail PC (gap G2): configure xmem_tools_working_set_bytes "
+        "to model a tools working set instead of pretending the write landed");
+  }
+  if (bytes.empty()) {
+    throw std::invalid_argument("A devkit tools write requires at least one byte");
+  }
+  if (bytes.size() > xmem_tools_working_set_.size()) {
+    throw std::out_of_range("Devkit tools write exceeds the configured tools working set");
+  }
+  std::copy(bytes.begin(), bytes.end(), xmem_tools_working_set_.begin());
+}
+
+void ScarlettRhiBridge::xmem_transfer_tools_memory(GuestCpuAddress destination, std::uint64_t bytes) {
+  // Verified tools transfer block from the title's `xmem.dll` call sites: at most 16 MiB per call.
+  constexpr std::uint64_t kToolsTransferBlockBytes = 16ULL * 1024ULL * 1024ULL;
+  if (bytes == 0ULL) {
+    throw std::invalid_argument("XMemTransferMemory requires a nonzero transfer size");
+  }
+  if (bytes > kToolsTransferBlockBytes) {
+    throw std::invalid_argument("XMemTransferMemory is limited to the verified 16 MiB tools block");
+  }
+  std::lock_guard lock(mutex_);
+  if (xmem_tools_working_set_.empty()) {
+    throw std::logic_error(
+        "XMemTransferMemory requires a devkit tools working set (gap G2); a retail PC has none, so "
+        "the bridge reports tools memory unavailable instead of faking a transfer");
+  }
+  if (bytes > static_cast<std::uint64_t>(xmem_tools_working_set_.size())) {
+    throw std::out_of_range("XMemTransferMemory exceeds the configured tools working set");
+  }
+  // Same bounded staging ring and page table as every other guest write: no side channel, no copy.
+  xmem_write_mapped_locked(destination, std::span<const std::byte>(xmem_tools_working_set_.data(),
+                                                                 static_cast<std::size_t>(bytes)));
+  xmem_tools_transferred_bytes_ += bytes;
+}
+
+GuestCpuAddress ScarlettRhiBridge::xmem_alloc(std::uint64_t bytes, std::uint64_t alignment) {
+  constexpr auto page = XmemPageGeometry::kPhysicalPageBytes;
+  if (bytes == 0ULL) {
+    throw std::invalid_argument("XMemAlloc requires a nonzero allocation size");
+  }
+  if (alignment == 0ULL || (alignment & (alignment - 1ULL)) != 0ULL) {
+    throw std::invalid_argument("XMemAlloc requires a power-of-two alignment");
+  }
+  if (bytes > std::numeric_limits<std::uint64_t>::max() - (page - 1ULL)) {
+    throw std::overflow_error("XMemAlloc size overflows the committed page count");
+  }
+  const std::uint64_t mapped_bytes = xmem_align_up(bytes, page);
+  // A mapping destination is 64 KiB granular, so the VA allocation honours the caller's alignment
+  // raised to the physical page size rather than promising alignment the page table cannot keep.
+  const std::uint64_t va_alignment = std::max<std::uint64_t>(alignment, page);
+  {
+    std::lock_guard lock(mutex_);
+    if (xmem_arena_base_ == 0ULL) {
+      throw std::logic_error(
+          "XMemAlloc requires a configured guest arena (gap G3); the bridge does not invent guest "
+          "address ranges");
+    }
+  }
+  // Three steps, each rolled back on failure: native pool, arena VA (recorded as a committed
+  // reservation so it is a legal mapping target), page-table mapping. A rejected allocation
+  // therefore never leaves heap bytes or address space held.
+  const std::uint32_t pool = xmem_allocate_physical_pages(mapped_bytes);
+  std::uint64_t va = 0ULL;
+  bool reservation_live = false;
+  try {
+    {
+      std::lock_guard lock(mutex_);
+      va = xmem_arena_allocate_locked(mapped_bytes, va_alignment);
+      xmem_reservations_.push_back(
+          XmemReservation{va, mapped_bytes, XmemPageFlags::Commit, true});
+      reservation_live = true;
+    }
+    xmem_map_physical_pages(GuestCpuAddress{va}, pool, 0ULL, mapped_bytes);
+  } catch (...) {
+    try {
+      xmem_free_physical_pages(pool);
+    } catch (...) {  // rollback only; the original failure is what the caller must see
+    }
+    if (va != 0ULL) {
+      std::lock_guard lock(mutex_);
+      if (reservation_live) {
+        xmem_reservations_.erase(
+            std::remove_if(xmem_reservations_.begin(), xmem_reservations_.end(),
+                           [&](const XmemReservation& r) { return r.arena_owned && r.base == va; }),
+            xmem_reservations_.end());
+      }
+      xmem_arena_release_locked(va, mapped_bytes);
+    }
+    throw;
+  }
+  std::lock_guard lock(mutex_);
+  xmem_crt_allocations_.emplace(va, XmemCrtAllocation{bytes, mapped_bytes, pool});
+  xmem_crt_allocated_bytes_ += bytes;
+  return GuestCpuAddress{va};
+}
+
+void ScarlettRhiBridge::xmem_free(GuestCpuAddress address) {
+  XmemCrtAllocation record;
+  {
+    std::lock_guard lock(mutex_);
+    const auto it = xmem_crt_allocations_.find(address.value);
+    if (it == xmem_crt_allocations_.end()) {
+      throw std::invalid_argument("XMemFree received an address that is not a live XMemAlloc allocation");
+    }
+    record = it->second;
+  }
+  // Release the page table, the native pool and the arena range in the only order the layer allows.
+  xmem_unmap_physical_pages(address, record.mapped_bytes);
+  xmem_free_physical_pages(record.pool);
+  std::lock_guard lock(mutex_);
+  xmem_crt_allocations_.erase(address.value);
+  xmem_crt_allocated_bytes_ -= record.bytes;
+  xmem_reservations_.erase(
+      std::remove_if(xmem_reservations_.begin(), xmem_reservations_.end(),
+                     [&](const XmemReservation& r) {
+                       return r.arena_owned && r.base == address.value;
+                     }),
+      xmem_reservations_.end());
+  xmem_arena_release_locked(address.value, record.mapped_bytes);
+}
+
 XmemWorkingSetStatistics ScarlettRhiBridge::xmem_working_set_statistics() const {
   const auto device_stats = host_device_.memory_stats();
   constexpr auto page = XmemPageGeometry::kPhysicalPageBytes;
@@ -1192,6 +1388,11 @@ XmemWorkingSetStatistics ScarlettRhiBridge::xmem_working_set_statistics() const 
     }
   }
   stats.locked_page_count = static_cast<std::uint32_t>(stats.locked_bytes / page);
+  stats.tools_available = !xmem_tools_working_set_.empty();
+  stats.tools_working_set_bytes = static_cast<std::uint64_t>(xmem_tools_working_set_.size());
+  stats.tools_transferred_bytes = xmem_tools_transferred_bytes_;
+  stats.crt_allocated_bytes = xmem_crt_allocated_bytes_;
+  stats.crt_allocation_count = static_cast<std::uint32_t>(xmem_crt_allocations_.size());
   return stats;
 }
 

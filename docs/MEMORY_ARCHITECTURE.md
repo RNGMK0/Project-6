@@ -91,6 +91,9 @@ verified `xmem.dll` entry point to the memory manager above:
 | `xmem_virtual_alloc` / `xmem_virtual_free` | `XMemVirtualAlloc` / `XMemVirtualFree` | Guest-VA reservation bookkeeping on 4 KiB pages with overlap and alignment rejection. Reserve-only means no host memory is committed, which matches the guest contract. |
 | `xmem_allocate_physical_pages` / `xmem_free_physical_pages` | `XMemAllocatePhysicalPages` / `XMemFreePhysicalPages` | Real 64 KiB physical pages: a device buffer placed through `HeapSuballocator` chunks, zero-filled through the staging ring, released by the retirable-fence buffer destructor. |
 | `xmem_map_physical_pages` / `xmem_unmap_physical_pages` | `XMemMapPhysicalPages` / `XMemUnmapPhysicalPages` | Page-granular (64 KiB) mapping table from guest VA ranges into committed pool offsets, validated against reservations and pool bounds. |
+| `xmem_map_physical_pages_scatter` | `XMemMapPhysicalPagesScatter` | One page-table entry per committed 64 KiB run, tiled into one reserved range using the same table as single-range mapping; pool bounds, reservation containment and overlap are all validated before any mutation, so a rejected scatter leaves the mapping state untouched. |
+| `xmem_tools_memory_available` / `xmem_tools_working_set_bytes` / `xmem_fill_tools_memory` / `xmem_transfer_tools_memory` | `XMemIsToolsMemAvailable` / `XMemTransferMemory` | Devkit tools RAM as an explicitly configured host buffer. The retail default (0 bytes) reports unavailable and rejects both the tool-side write and any transfer; a configured set moves at most the verified 16 MiB block through the same bounded staging ring and page table. |
+| `xmem_alloc` / `xmem_free` | `XMemAlloc` / `XMemFree` | CRT-style aligned allocation from the configured guest arena: a committed reservation for the 64 KiB-rounded range, a placed page pool, and a page-table mapping, each rolled back on failure. Freed ranges return to the arena and are reused exactly. |
 | `xmem_write_mapped` / `xmem_read_mapped` | CPU writes and reads behind the UMA pointer | Writes slice into the bounded `UPLOAD` staging ring and submit on the dedicated COPY queue with `Queue::Wait` fences; reads use the READBACK path that already waits on the resource's pending copy fence. |
 | `xmem_lock_pages` / `xmem_unlock_pages` | Page-lock helpers used around GPU submission | `MakeResident` promotion plus residency pinning (`Device::set_buffer_pinned`) so `trim_vram_to_budget` cannot evict a locked pool's heap chunk. |
 | `xmem_flush_pages` | CPU-write flush before GPU use | Queue drain (`Device::wait_idle`). D3D12 exposes no scoped flush for a persistent upload ring, so the flush is device-wide and reports the flushed range. |
@@ -122,10 +125,15 @@ The only VIctory reference artifact in this repository is
 transfer-rate counters**, so no VIctory memory/transfer baseline can be computed here and none is
 claimed. The numbers above are Project 6 self-measurements.
 
-### Remaining XMem gaps (explicit, never fake success)
+### G1–G3 status
 
-`XMemMapPhysicalPagesScatter`, devkit tools memory (`XMemIsToolsMemAvailable`,
-`XMemTransferMemory`), the `XMemAlloc`/`XMemFree` CRT-style fallback, and a null-address
-`XMemVirtualAlloc` request are not served by this layer. The bridge rejects unsupported shapes with
-explicit errors instead of fabricating addresses, zeroed statistics or fake success. See
-[RAGE_NON_RHI_DEPENDENCIES.md](RAGE_NON_RHI_DEPENDENCIES.md).
+`XMemMapPhysicalPagesScatter` (G1), devkit tools memory (G2) and the CRT-style `XMemAlloc`/
+`XMemFree` fallback with a null-base `XMemVirtualAlloc` (G3) now run through that same page table,
+staging ring, suballocator and residency controller. No second allocator, staging ring or shadow
+copy was introduced, and the page granularity and alignment contracts are unchanged.
+
+The two guest-only paths remain opt-in because a retail PC has neither a devkit tools partition nor
+a guest address space: tools memory requires `xmem_tools_working_set_bytes` and CRT allocations
+require `xmem_arena_base`/`xmem_arena_span`. Unconfigured calls raise explicit `std::logic_error`s
+instead of fabricating addresses, zeroed statistics or fake success. See
+[RAGE_NON_RHI_DEPENDENCIES.md](RAGE_NON_RHI_DEPENDENCIES.md) §2.

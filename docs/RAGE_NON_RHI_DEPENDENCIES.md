@@ -31,16 +31,16 @@ design and measurements in [MEMORY_ARCHITECTURE.md](MEMORY_ARCHITECTURE.md) §4)
 
 | `xmem.dll` export | Status | Native backing |
 |---|---|---|
-| `XMemVirtualAlloc` / `XMemVirtualFree` | **Adapted** | Guest-VA reservation on 4 KiB pages, overlap/alignment checked, rejects a null base (see gap G3) |
+| `XMemVirtualAlloc` / `XMemVirtualFree` | **Adapted** | Guest-VA reservation on 4 KiB pages, overlap/alignment checked; a null base is served from the configured guest arena, or rejected explicitly when no arena exists |
 | `XMemAllocatePhysicalPages` / `XMemFreePhysicalPages` | **Adapted** | 64 KiB placed device pages from `HeapSuballocator` chunks, zero-filled via the staging ring |
 | `XMemMapPhysicalPages` / `XMemUnmapPhysicalPages` | **Adapted** | 64 KiB mapping table into committed pools, validated against reservations |
 | CPU writes/reads behind the UMA pointer | **Adapted** | `UPLOAD` staging ring on the COPY queue with `Queue::Wait` fences; READBACK for reads |
 | Page-lock helpers used around submission | **Adapted** | `MakeResident` promotion plus residency pinning so budget trim cannot evict a locked heap chunk |
 | `XMemGetWorkingSetStatistics` | **Adapted** | Live DXGI budget/usage plus ring, heap, residency, staging and page counters in bytes |
-| `XMemMapPhysicalPagesScatter` | **Gap G1** | Requires guest tiled/scatter page tables; the native path maps whole 64 KiB pages only |
-| `XMemIsToolsMemAvailable` / `XMemTransferMemory` | **Gap G2** | Devkit tools memory does not exist on a retail PC; a shim must report unavailable, not fake success |
-| `XMemAlloc` / `XMemFree` / `XMemAllocDefault` / `FreeDefault` | **Gap G3** | CRT-style anywhere-allocation needs a guest address-space allocator the bridge does not own |
-| `XMemGetWorkingSetStatistics` tools fields | **Gap G2** | Tools working-set figures are reported as absent rather than zeroed success |
+| `XMemMapPhysicalPagesScatter` | **Adapted** | One page-table entry per committed 64 KiB run, tiled from any pools into a single reserved range; no copy and no second heap |
+| `XMemIsToolsMemAvailable` / `XMemTransferMemory` | **Adapted, opt-in** | Devkit tools RAM modeled by the explicitly configured `xmem_tools_working_set_bytes`; retail default reports unavailable and rejects transfers, a configured set moves at most the verified `<= 16 MiB` block through the bounded staging ring |
+| `XMemAlloc` / `XMemFree` / `XMemAllocDefault` / `FreeDefault` | **Adapted, opt-in** | CRT-style aligned allocation carved from the configured guest arena, committed through the same suballocator and mapped in the same page table; `XMemAllocDefault`/`FreeDefault` remain CRT hook slots with no direct `.text` call sites |
+| `XMemGetWorkingSetStatistics` tools fields | **Adapted** | Tools availability/size, tools transferred bytes and CRT allocation counters reported from the real configured buffer and page table |
 
 Unsupported shapes raise explicit errors (`std::invalid_argument` / `std::logic_error`) so a missing
 native path is observable at the call site instead of silently returning a fabricated address,

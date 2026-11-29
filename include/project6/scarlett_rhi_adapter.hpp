@@ -424,7 +424,8 @@ class ScarlettRhiBridge {
     std::uint64_t bytes = 0;
   };
   struct XmemCrtAllocation {
-    std::uint64_t bytes = 0;
+    std::uint64_t bytes = 0;         // bytes the guest asked for (statistics)
+    std::uint64_t mapped_bytes = 0;  // 64 KiB-rounded bytes committed and mapped
     std::uint32_t pool = 0;
   };
   struct XmemPagePool {
@@ -469,6 +470,7 @@ class ScarlettRhiBridge {
 
   void resolve_xmem_segments_locked(GuestCpuAddress base, std::uint64_t bytes,
                                     std::vector<XmemSegment>& out) const;
+  void xmem_write_mapped_locked(GuestCpuAddress destination, std::span<const std::byte> bytes);
   void refresh_xmem_pool_locks_locked();
   void check_xmem_mapping_target_locked(std::uint64_t base, std::uint64_t bytes) const;
   [[nodiscard]] std::uint64_t xmem_arena_allocate_locked(std::uint64_t bytes, std::uint64_t alignment);
