@@ -12,16 +12,15 @@ hardware.
   and three textured draws with fence-protected descriptor reuse.
 - Four named graphics import locations were corroborated in the local executable
   during earlier read-only inspection. They establish discovery evidence only.
-- The portable constant ring passed its allocation, wrap, rollback and
-  retirement tests. The Windows x64 build includes the mapped CBV ring and
-  a GPU test with distinct constants across three queued draws. WARP execution
-  of this change is pending CI.
+- MSVC Release and all three CTest cases pass locally. The mapped CBV ring
+  preserves distinct constants across four WARP draws that reuse two slots.
+  Hardware pixel checks pass. DXGI's reported name conflicts with the Windows
+  and NVIDIA adapter names, so confirm the PCI identity before closing RTX 3050 verification.
 
 ## Backlog
 
 | Priority | Work | Acceptance evidence |
 | --- | --- | --- |
-| 1 | Run the transient draw constant GPU test on Windows. | Windows draws verify distinct per-draw constants and exact output. |
 | 1 | Add a repeatable read-only graphics import inventory. | Synthetic PE tests cover success and malformed input. Validate the local executable without copying it into Git. |
 | 2 | Expand host descriptor support. | Verify view type, format, lifetime and fence retirement with synthetic GPU draws or dispatches. |
 | 2 | Translate host-neutral descriptor tables to desktop root signatures. | Round-trip table order, register spaces and view kinds through native serialization, then bind the result in a WARP pipeline. |

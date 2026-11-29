@@ -7,11 +7,19 @@ target_include_directories(project6_descriptors PUBLIC include)
 target_compile_features(project6_descriptors PUBLIC cxx_std_20)
 target_link_libraries(project6_descriptors PRIVATE Threads::Threads)
 
+add_library(project6_constants STATIC src/constant_ring.cpp)
+target_include_directories(project6_constants PUBLIC include)
+target_compile_features(project6_constants PUBLIC cxx_std_20)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(rhi_descriptor_test tests/descriptor_writes.cpp)
     target_link_libraries(rhi_descriptor_test PRIVATE project6_descriptors)
     add_test(NAME rhi.descriptor_writes COMMAND rhi_descriptor_test)
+
+    add_executable(rhi_constant_ring_test tests/constant_ring.cpp)
+    target_link_libraries(rhi_constant_ring_test PRIVATE project6_constants)
+    add_test(NAME rhi.constant_ring COMMAND rhi_constant_ring_test)
 endif()
 
 if(WIN32)
@@ -19,7 +27,7 @@ if(WIN32)
     target_include_directories(project6_rhi PUBLIC include)
     target_compile_features(project6_rhi PUBLIC cxx_std_20)
     target_compile_definitions(project6_rhi PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-    target_link_libraries(project6_rhi PUBLIC project6_descriptors PRIVATE d3d12 dxgi d3dcompiler)
+    target_link_libraries(project6_rhi PUBLIC project6_descriptors PRIVATE project6_constants d3d12 dxgi d3dcompiler)
 
     if(BUILD_TESTING)
         add_executable(rhi_transfer_test tests/transfer_roundtrip.cpp)

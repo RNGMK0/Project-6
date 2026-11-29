@@ -52,6 +52,7 @@ void verify_texture(const project6::rhi::Device& device, const project6::rhi::De
 }
 
 void verify_blits(const project6::rhi::Device& device, const project6::rhi::Device& other) {
+    using project6::rhi::BlitOptions;
     using project6::rhi::TextureUsage;
     constexpr std::uint32_t width = 65;
     constexpr std::uint32_t height = 7;
@@ -64,6 +65,10 @@ void verify_blits(const project6::rhi::Device& device, const project6::rhi::Devi
     auto first_target = device.create_rgba8_texture(width, height, TextureUsage::RenderTarget);
     auto second_target = device.create_rgba8_texture(width, height, TextureUsage::RenderTarget);
     auto chained_target = device.create_rgba8_texture(width, height, TextureUsage::RenderTarget);
+    auto default_target = device.create_rgba8_texture(width, height, TextureUsage::RenderTarget);
+    const BlitOptions first_options{{1.0f, 0.0f, 2.0f, 1.0f}};
+    const BlitOptions second_options{{0.0f, 1.0f, 1.0f, 2.0f}};
+    const BlitOptions chain_options{{1.0f, 1.0f, 0.0f, 1.0f}};
     {
         auto first_source = device.create_rgba8_texture(width, height);
         auto second_source = device.create_rgba8_texture(width, height);
@@ -78,14 +83,26 @@ void verify_blits(const project6::rhi::Device& device, const project6::rhi::Devi
         expect_error<std::invalid_argument>([&] {
             device.blit(first_source, device.create_rgba8_texture(width - 1, height, TextureUsage::RenderTarget));
         }, "Accepted mismatched blit extents");
-        device.blit(first_source, first_target);
-        device.blit(second_source, second_target);
+        device.blit(first_source, first_target, first_options);
+        device.blit(second_source, second_target, second_options);
     }
-    // The third draw reuses the first descriptor slot and samples the earlier render target.
-    device.blit(first_target, chained_target);
-    if (device.readback(chained_target) != first || device.readback(first_target) != first ||
-        device.readback(second_target) != second) {
-        throw std::runtime_error("Queued blits did not preserve distinct bindings and render-target contents");
+    // Reuse both descriptor slots and sample two earlier outputs before reading any back.
+    device.blit(first_target, chained_target, chain_options);
+    device.blit(second_target, default_target);
+
+    const auto apply_color = [](std::vector<std::byte> pixels, const BlitOptions& options) {
+        for (std::size_t byte = 0; byte < pixels.size(); ++byte) {
+            const auto value = std::to_integer<unsigned>(pixels[byte]) * options.color_multiplier[byte % 4];
+            pixels[byte] = static_cast<std::byte>(static_cast<unsigned>(std::min(255.0f, value)));
+        }
+        return pixels;
+    };
+    const auto first_expected = apply_color(first, first_options);
+    const auto second_expected = apply_color(second, second_options);
+    if (device.readback(chained_target) != apply_color(first_expected, chain_options) ||
+        device.readback(default_target) != second_expected || device.readback(first_target) != first_expected ||
+        device.readback(second_target) != second_expected) {
+        throw std::runtime_error("Queued blits did not preserve distinct texture and constant bindings");
     }
     device.wait_idle();
 }
@@ -134,7 +151,7 @@ void verify(project6::rhi::Adapter adapter) {
     }
     verify_texture(device, other);
     verify_blits(device, other);
-    std::wcout << L"Verified transfers, descriptor reuse, and three textured draws on "
+    std::wcout << L"Verified transfers and four textured draws with descriptor and constant reuse on "
                << device.adapter_name() << L'\n';
 }
 

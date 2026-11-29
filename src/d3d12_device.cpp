@@ -1,4 +1,5 @@
 #include "project6/rhi.hpp"
+#include "project6/constant_ring.hpp"
 
 #include <windows.h>
 #include <d3d12.h>
@@ -81,6 +82,9 @@ D3D12_RESOURCE_BARRIER transition(
 
 constexpr char blit_shaders[] = R"hlsl(
 Texture2D<float4> image : register(t0);
+cbuffer BlitConstants : register(b0) {
+    float4 color_multiplier;
+};
 
 float4 vertex_main(uint index : SV_VertexID) : SV_Position {
     float2 corner = float2((index << 1) & 2, index & 2);
@@ -88,7 +92,7 @@ float4 vertex_main(uint index : SV_VertexID) : SV_Position {
 }
 
 float4 pixel_main(float4 position : SV_Position) : SV_Target {
-    return image.Load(int3(int2(position.xy), 0));
+    return image.Load(int3(int2(position.xy), 0)) * color_multiplier;
 }
 )hlsl";
 
@@ -107,6 +111,9 @@ ComPtr<ID3DBlob> compile_shader(const char* entry, const char* target) {
 
 struct BlitPipeline {
     static constexpr UINT slot_count = 2;
+    static constexpr UINT views_per_slot = 2;
+    static constexpr auto upload_capacity = slot_count * ConstantRing::alignment;
+    static_assert(ConstantRing::alignment == D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
 
     struct Slot {
         ComPtr<ID3D12CommandAllocator> allocator;
@@ -118,21 +125,25 @@ struct BlitPipeline {
 
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pipeline;
-    ComPtr<ID3D12DescriptorHeap> cpu_srvs;
-    ComPtr<ID3D12DescriptorHeap> visible_srvs;
+    ComPtr<ID3D12DescriptorHeap> cpu_views;
+    ComPtr<ID3D12DescriptorHeap> visible_views;
     ComPtr<ID3D12DescriptorHeap> rtvs;
-    UINT srv_stride;
+    ComPtr<ID3D12Resource> upload;
+    ConstantRing constants{upload_capacity};
+    std::byte* mapped_constants = nullptr;
+    UINT view_stride;
     UINT rtv_stride;
     std::array<Slot, slot_count> slots;
     UINT next_slot = 0;
 
-    explicit BlitPipeline(ID3D12Device& device)
-        : srv_stride(device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)),
+    BlitPipeline(ID3D12Device& device, ComPtr<ID3D12Resource> constant_upload)
+        : upload(std::move(constant_upload)),
+          view_stride(device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)),
           rtv_stride(device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)) {
         create_pipeline(device);
-        cpu_srvs = create_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1);
-        visible_srvs = create_heap(
-            device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, slot_count, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
+        cpu_views = create_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, views_per_slot);
+        visible_views = create_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, slot_count * views_per_slot,
+                                    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
         rtvs = create_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, slot_count);
         for (auto& slot : slots) {
             check(device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -141,22 +152,37 @@ struct BlitPipeline {
                       IID_PPV_ARGS(slot.commands.GetAddressOf())), "Create blit command list");
             check(slot.commands->Close(), "Close initial blit command list");
         }
+        const D3D12_RANGE no_reads{0, 0};
+        void* mapped = nullptr;
+        check(upload->Map(0, &no_reads, &mapped), "Map blit constant upload buffer");
+        mapped_constants = static_cast<std::byte*>(mapped);
+    }
+
+    ~BlitPipeline() {
+        upload->Unmap(0, nullptr);
     }
 
     void record(ID3D12Device& device, UINT index, ID3D12Resource* source, ID3D12Resource* target,
-                UINT width, UINT height) const {
+                UINT width, UINT height, const BlitOptions& options, const ConstantAllocation& allocation) const {
         D3D12_SHADER_RESOURCE_VIEW_DESC view{};
         view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         view.Texture2D.MipLevels = 1;
-        const auto cpu_srv = cpu_srvs->GetCPUDescriptorHandleForHeapStart();
+        const auto cpu_srv = cpu_views->GetCPUDescriptorHandleForHeapStart();
         device.CreateShaderResourceView(source, &view, cpu_srv);
-        auto visible_cpu = visible_srvs->GetCPUDescriptorHandleForHeapStart();
-        visible_cpu.ptr += index * srv_stride;
-        device.CopyDescriptorsSimple(1, visible_cpu, cpu_srv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        auto visible_gpu = visible_srvs->GetGPUDescriptorHandleForHeapStart();
-        visible_gpu.ptr += index * srv_stride;
+        std::memcpy(mapped_constants + allocation.offset, options.color_multiplier.data(),
+                    sizeof(options.color_multiplier));
+        const D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{
+            upload->GetGPUVirtualAddress() + allocation.offset, static_cast<UINT>(allocation.size)
+        };
+        device.CreateConstantBufferView(&cbv, {cpu_srv.ptr + view_stride});
+        const auto table_offset = index * views_per_slot * view_stride;
+        auto visible_cpu = visible_views->GetCPUDescriptorHandleForHeapStart();
+        visible_cpu.ptr += table_offset;
+        device.CopyDescriptorsSimple(views_per_slot, visible_cpu, cpu_srv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        auto visible_gpu = visible_views->GetGPUDescriptorHandleForHeapStart();
+        visible_gpu.ptr += table_offset;
         auto rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
         rtv.ptr += index * rtv_stride;
         device.CreateRenderTargetView(target, nullptr, rtv);
@@ -170,7 +196,7 @@ struct BlitPipeline {
             transition(target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET),
         };
         list->ResourceBarrier(static_cast<UINT>(before.size()), before.data());
-        ID3D12DescriptorHeap* heaps[] = {visible_srvs.Get()};
+        ID3D12DescriptorHeap* heaps[] = {visible_views.Get()};
         list->SetDescriptorHeaps(1, heaps);
         list->SetGraphicsRootSignature(root.Get());
         list->SetGraphicsRootDescriptorTable(0, visible_gpu);
@@ -200,10 +226,13 @@ private:
     }
 
     void create_pipeline(ID3D12Device& device) {
-        const D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+        const D3D12_DESCRIPTOR_RANGE ranges[]{
+            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
+            {D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 0, 0, 1},
+        };
         D3D12_ROOT_PARAMETER parameter{};
         parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        parameter.DescriptorTable = {1, &range};
+        parameter.DescriptorTable = {views_per_slot, ranges};
         parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         const D3D12_ROOT_SIGNATURE_DESC signature{
             1, &parameter, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
@@ -353,6 +382,7 @@ struct Device::State {
             throw std::runtime_error("D3D12 queue fence did not report a valid completion");
         }
         if (blits) {
+            blits->constants.retire(completed);
             for (auto& slot : blits->slots) {
                 if (slot.fence != 0 && slot.fence <= completed) {
                     slot.source.Reset();
@@ -386,19 +416,32 @@ struct Device::State {
         pending_resource.Reset();
     }
 
-    void blit(const ComPtr<ID3D12Resource>& source, const ComPtr<ID3D12Resource>& target, UINT width, UINT height) {
+    void blit(const ComPtr<ID3D12Resource>& source, const ComPtr<ID3D12Resource>& target, UINT width, UINT height,
+              const BlitOptions& options) {
         const std::lock_guard lock(queue_mutex);
         const auto complete = next_completion();
         if (!blits) {
-            blits = std::make_unique<BlitPipeline>(*device.Get());
+            blits = std::make_unique<BlitPipeline>(*device.Get(),
+                allocate_buffer(BlitPipeline::upload_capacity, D3D12_HEAP_TYPE_UPLOAD,
+                                D3D12_RESOURCE_STATE_GENERIC_READ));
         }
         const auto index = blits->next_slot;
         auto& slot = blits->slots[index];
         wait_for(slot.fence);
-        blits->record(*device.Get(), index, source.Get(), target.Get(), width, height);
+        const auto allocation = blits->constants.reserve(sizeof(options.color_multiplier), complete);
+        if (!allocation) {
+            throw std::logic_error("Blit constant ring still full after a descriptor slot retired");
+        }
+        try {
+            blits->record(*device.Get(), index, source.Get(), target.Get(), width, height, options, *allocation);
+        } catch (...) {
+            blits->constants.cancel();
+            throw;
+        }
         slot.source = source;
         slot.target = target;
         slot.fence = complete;
+        blits->constants.commit();
         enqueue(slot.commands.Get(), complete);
         blits->next_slot = (index + 1) % BlitPipeline::slot_count;
     }
@@ -601,14 +644,14 @@ std::vector<std::byte> Device::readback(const Texture2D& source) const {
     return pixels;
 }
 
-void Device::blit(const Texture2D& source, const Texture2D& destination) const {
+void Device::blit(const Texture2D& source, const Texture2D& destination, const BlitOptions& options) const {
     const auto& input = check_texture(source);
     const auto& output = check_texture(destination);
     if (&input == &output || output.usage != TextureUsage::RenderTarget ||
         input.row_bytes != output.row_bytes || input.rows != output.rows) {
         throw std::invalid_argument("Blit requires distinct, equally sized textures and a render target destination");
     }
-    state_->blit(input.texture, output.texture, input.footprint.Footprint.Width, input.rows);
+    state_->blit(input.texture, output.texture, input.footprint.Footprint.Width, input.rows, options);
 }
 
 void Device::wait_idle() const {

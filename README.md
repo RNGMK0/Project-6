@@ -33,8 +33,8 @@ ctest --test-dir build -C Release --output-on-failure
 CTest uses Microsoft's WARP software adapter. The hardware command selects a
 D3D12-capable GPU using DXGI's high-performance preference when available. Both
 tests verify partial buffer uploads and a 65×7 RGBA8 texture whose rows require
-staging padding. Three queued draws use distinct textures and constants,
-then check every output byte after descriptor and constant reuse. The test
+staging padding. Four queued draws check every output byte after descriptor
+and constant reuse, including two draws that sample earlier outputs. The test
 also rejects invalid transfers and blit bindings. GitHub Actions runs these
 checks on Windows.
 

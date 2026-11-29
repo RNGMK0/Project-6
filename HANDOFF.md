@@ -15,15 +15,11 @@ ctest --test-dir build -C Release --output-on-failure
 .\build\Release\rhi_transfer_test.exe --hardware
 ```
 
-Configure and run CTest on Linux to exercise the portable tests. GitHub Actions
-runs the Windows WARP checks on pushes and pull requests. The previous WARP
-result covers synthetic graphics operations. Target-title rendering and native
-RTX hardware performance remain open. [Previous Windows run](https://github.com/ref434vc-alt/Project-6/actions/runs/46277493211/job/141391931054)
-
-The mapped constant upload ring shares the existing direct-queue fence.
-Reservations are tentative while recording, committed before submission, and
-reclaimed after completion. Linux tests and the Windows x64 build passed
-with strict compiler warnings. The new GPU pixel test still needs WARP execution.
+The upstream branch stopped after changing the blit declaration. The backend,
+portable CTest target, and four-draw pixel checks now pass on Windows Release.
+The mapped constant ring shares the direct-queue fence with each descriptor table
+and command allocator. WARP and hardware draws match every expected byte. Confirm
+the hardware adapter's PCI identity before recording it as an RTX 3050 result.
 
 ## Current boundaries
 
@@ -33,6 +29,6 @@ abbreviated hash without specifying its algorithm. Corroborate build-specific
 contracts independently. Keep console SDK
 material, game files, and extracts outside the repository.
 
-The connected VS Code tunnel was visible in an earlier session. A Windows
-PowerShell command did not run through it in that session. Use CI for WARP
-checks and report RTX results only after a native run.
+The active local checkout is `D:\Project 6\rhi` on `codex/rhi-continuation`,
+based on `rhi-constant-upload` at `7ded38c`. Use the backlog to continue with
+the PE import inventory, root-signature translation, and target adapter identity.
