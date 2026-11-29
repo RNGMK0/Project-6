@@ -37,12 +37,24 @@ Review the latest shared backend branches before each integration round.
   10 by 12 pass for both an authored root buffer and an invalid varying
   header. The raw SRV validator checks the full nonindexed vertex range before
   binding. All 20 strict CTest cases passed again.
+- The bridge preserves stage-specific buffer extent and current address lookup
+  across retirement. The paired passive buffer callback classifies success,
+  backing-only and failure with the original `AL` and typed metadata. It passed
+  with authored objects and the exact title mapped without execution.
 
-## Next integration proof
+## Prioritized backlog
 
-Capture a typed engine-originated event from a verified offline host, then
-pair a verified successful buffer lifetime with a native bridge resource.
-Capture the recorded UInt32 pipeline's original vertex bytes and draw range.
+1. Capture a typed engine-originated event from a licensing-preserving offline
+   host. Pair a successful buffer lifetime with a native bridge resource when
+   its backing extent, object identity and destruction boundary are verified.
+2. Capture the recorded UInt32 pipeline's original vertex bytes and draw range.
+   Verify the two lowered stages on the RTX under the shared test lease.
+3. Verify the renderer's initialization, command submission and presentation
+   boundaries before connecting native resource and draw callbacks.
+4. Generalize shader lowering from additional observed PSOs and explicit
+   cross-lane semantics. A genuine game-generated frame is the acceptance gate
+   before gameplay stability or performance can be measured.
+
 Historical VIctory logs establish reference behavior. Inspected local
 launchers register a synthetic active-license provider. A fresh title
 session needs an entitlement-preserving offline host. Production resource

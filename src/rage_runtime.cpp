@@ -5,6 +5,7 @@
 #include <bcrypt.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstring>
 #include <limits>
@@ -16,6 +17,7 @@ namespace project6::rage_runtime {
 
 struct PassiveSession {
     const void* image_base;
+    std::uint64_t identity;
 };
 
 namespace {
@@ -36,6 +38,32 @@ constexpr std::array draw_calls{
     DrawCallSite{0x248cf0c, ScarlettHookRvaTable::kDrawCtxFlush},
     DrawCallSite{0x248cf36, 0x32130},
 };
+constexpr std::uint32_t buffer_call = 0x4ec5491;
+constexpr std::uint32_t buffer_thunk = 0x4ec54f0;
+constexpr std::uint32_t buffer_return = buffer_call + near_call_bytes;
+constexpr std::size_t buffer_metadata_start = 0x08;
+constexpr std::uint16_t buffer_stride_mask = 0x0fff;
+constexpr std::uint16_t buffer_cbv_bit = 0x04;
+constexpr std::uint16_t buffer_owns_backing_bit = 0x04;
+
+struct PendingBuffer {
+    std::uint64_t session_identity;
+    std::uint64_t invocation;
+    const void* object;
+    std::uint64_t supplied_backing;
+    BufferObservation capture;
+};
+
+thread_local PendingBuffer pending_buffer{};
+std::atomic<std::uint64_t> next_identity{1};
+
+std::uint64_t issue_identity() noexcept {
+    auto value = next_identity.load(std::memory_order_relaxed);
+    while (value != std::numeric_limits<std::uint64_t>::max()) {
+        if (next_identity.compare_exchange_weak(value, value + 1, std::memory_order_relaxed)) return value;
+    }
+    return 0;
+}
 
 struct FunctionRange {
     std::uint32_t begin;
@@ -259,22 +287,32 @@ ProbeStatus probe(const wchar_t* path, const void* module, bool map_image, Probe
             ++report.checked_loaded_entries;
         }
     }
-    for (const auto site : draw_calls) {
-        const auto call = image.backed(site.call, near_call_bytes, IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE);
+    const auto check_transfer = [&](std::uint32_t from, std::uint32_t to, std::byte opcode) noexcept {
+        const auto instruction = image.backed(from, near_call_bytes, IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE);
         std::int32_t displacement = 0;
-        if (call.empty() || call.front() != std::byte{0xe8} || !read(call, 1, displacement) ||
-            static_cast<std::int64_t>(site.call + near_call_bytes) + displacement != site.target) {
-            report.failed_rva = site.call;
+        if (instruction.empty() || instruction.front() != opcode || !read(instruction, 1, displacement) ||
+            static_cast<std::int64_t>(from + near_call_bytes) + displacement != to) {
+            report.failed_rva = from;
             return ProbeStatus::BoundaryMismatch;
         }
         if (module) {
             std::array<std::byte, near_call_bytes> loaded{};
-            if (!read_mapped(module, site.call, loaded) || std::memcmp(loaded.data(), call.data(), call.size()) != 0) {
-                report.failed_rva = site.call;
+            if (!read_mapped(module, from, loaded) ||
+                std::memcmp(loaded.data(), instruction.data(), loaded.size()) != 0) {
+                report.failed_rva = from;
                 return ProbeStatus::LoadedImageMismatch;
             }
         }
+        return ProbeStatus::Verified;
+    };
+    for (const auto site : draw_calls) {
+        const auto status = check_transfer(site.call, site.target, std::byte{0xe8});
+        if (status != ProbeStatus::Verified) return status;
     }
+    const auto buffer_call_status = check_transfer(buffer_call, buffer_thunk, std::byte{0xe8});
+    if (buffer_call_status != ProbeStatus::Verified) return buffer_call_status;
+    const auto buffer_thunk_status = check_transfer(buffer_thunk, ScarlettHookRvaTable::kBufferCreate, std::byte{0xe9});
+    if (buffer_thunk_status != ProbeStatus::Verified) return buffer_thunk_status;
     for (const auto rva : globals) {
         IMAGE_SECTION_HEADER section{};
         if (!image.section(rva, sizeof(std::uint64_t), IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE, section)) {
@@ -307,6 +345,80 @@ bool read_draw_context(const void* context, DrawObservation& out) noexcept {
            read(bytes, 0x123fd - first, out.cached_topology) &&
            read(bytes, 0x12380 - first, out.requested_shading_rate) &&
            read(bytes, 0x12400 - first, out.cached_shading_rate);
+}
+
+bool matches_buffer_return(const PassiveSession& session, const void* address) noexcept {
+    const auto base = reinterpret_cast<std::uintptr_t>(session.image_base);
+    const auto result = reinterpret_cast<std::uintptr_t>(address);
+    return result >= base && result - base == buffer_return;
+}
+
+bool matches_pending_buffer(const PassiveSession& session, std::uint64_t invocation) noexcept {
+    return invocation != 0 && pending_buffer.invocation == invocation && pending_buffer.session_identity == session.identity;
+}
+
+BufferProbeStatus read_buffer_entry(const void* object, const void* initializer, PendingBuffer& event) noexcept {
+    // The selected caller constructs four initializer qwords on its stack.
+    // Read them while RDX still describes that initializer.
+    std::array<std::byte, 0x18> fields{};
+    std::array<std::byte, 0x20> init_fields{};
+    if (!read_mapped(object, buffer_metadata_start, fields) || !read_mapped(initializer, 0, init_fields)) {
+        return BufferProbeStatus::SnapshotUnavailable;
+    }
+
+    std::uint64_t source = 0, copy_bytes = 0, initial_backing = 0, declared_bytes = 0;
+    auto& out = event.capture;
+    read(fields, 0x00, out.element_count);
+    read(fields, 0x04, out.element_stride);
+    read(fields, 0x06, out.usage_flags);
+    read(fields, 0x08, out.entry_pool_flags);
+    read(fields, 0x10, initial_backing);
+    read(init_fields, 0x00, source);
+    read(init_fields, 0x08, copy_bytes);
+    read(init_fields, 0x10, event.supplied_backing);
+    read(init_fields, 0x18, declared_bytes);
+    out.element_stride &= buffer_stride_mask;
+
+    const auto bytes = static_cast<std::uint64_t>(out.element_count) * out.element_stride;
+    const auto width = (out.usage_flags & 7) != 0 ? (bytes + 15) & ~std::uint64_t{15} : bytes;
+    if (source != 0 || copy_bytes != 0 || initial_backing != event.supplied_backing || declared_bytes != bytes ||
+        width > std::numeric_limits<std::uint32_t>::max()) return BufferProbeStatus::InvocationShapeMismatch;
+
+    out.call_rva = buffer_call;
+    out.target_rva = ScarlettHookRvaTable::kBufferCreate;
+    out.backing_bytes = static_cast<std::uint32_t>(bytes);
+    out.resource_width = static_cast<std::uint32_t>(width);
+    if (event.supplied_backing != 0) out.present_fields |= HasSuppliedBacking;
+    out.requests_cbv = static_cast<std::uint8_t>((out.usage_flags & buffer_cbv_bit) != 0);
+    return BufferProbeStatus::Accepted;
+}
+
+BufferProbeStatus read_buffer_success(const PendingBuffer& event, BufferObservation& out) noexcept {
+    std::array<std::byte, 0x40 - buffer_metadata_start> fields{};
+    if (!read_mapped(event.object, buffer_metadata_start, fields)) return BufferProbeStatus::SnapshotUnavailable;
+
+    std::uint32_t count = 0;
+    std::uint16_t stride = 0, usage = 0;
+    std::uint64_t backing = 0, resource = 0, gpu_address_or_cbv = 0;
+    read(fields, 0x00, count);
+    read(fields, 0x04, stride);
+    read(fields, 0x06, usage);
+    read(fields, 0x08, out.return_pool_flags);
+    read(fields, 0x10, backing);
+    read(fields, 0x18, resource);
+    read(fields, 0x30, gpu_address_or_cbv);
+    if (count != out.element_count || (stride & buffer_stride_mask) != out.element_stride || usage != out.usage_flags ||
+        backing == 0 || (event.supplied_backing != 0 && backing != event.supplied_backing)) {
+        return BufferProbeStatus::InvocationShapeMismatch;
+    }
+
+    out.result = resource == 0 ? BufferResult::BackingOnly : BufferResult::ResourceBearing;
+    out.present_fields |= HasBufferBacking;
+    if (resource != 0) out.present_fields |= HasBufferResource;
+    // The no-placement path clears +0x20 before joining the success tail that writes +0x38.
+    if (gpu_address_or_cbv != 0) out.present_fields |= out.requests_cbv != 0 ? HasBufferCbvHandle : HasBufferGpuAddress;
+    out.owns_backing = static_cast<std::uint8_t>((out.return_pool_flags & buffer_owns_backing_bit) != 0);
+    return BufferProbeStatus::Accepted;
 }
 
 } // namespace
@@ -342,11 +454,14 @@ ProbeStatus p6_rage_open_passive_session_v1(const wchar_t* path, const void* map
     if (!session || !report || !path || !*path || !mapped_title_base) return ProbeStatus::InvalidArgument;
     const auto status = probe(path, mapped_title_base, false, *report);
     if (status != ProbeStatus::Verified) return status;
-    *session = new (std::nothrow) PassiveSession{mapped_title_base};
+    const auto identity = issue_identity();
+    if (identity == 0) return ProbeStatus::SessionUnavailable;
+    *session = new (std::nothrow) PassiveSession{mapped_title_base, identity};
     return *session ? ProbeStatus::Verified : ProbeStatus::SessionUnavailable;
 }
 
 void p6_rage_close_passive_session_v1(PassiveSession* session) noexcept {
+    if (session && pending_buffer.session_identity == session->identity) pending_buffer = {};
     delete session;
 }
 
@@ -370,6 +485,57 @@ DrawProbeStatus p6_rage_observe_draw_v1(const PassiveSession* session, const voi
         return DrawProbeStatus::Observed;
     }
     return DrawProbeStatus::UnrecognizedReturnAddress;
+}
+
+BufferProbeStatus p6_rage_begin_buffer_v1(const PassiveSession* session, const void* original_return_address,
+                                          const void* buffer, const void* initializer,
+                                          std::uint64_t* invocation) noexcept {
+    if (!invocation) return BufferProbeStatus::InvalidArgument;
+    *invocation = 0;
+    if (!session || !original_return_address || !buffer || !initializer) return BufferProbeStatus::InvalidArgument;
+    if (!matches_buffer_return(*session, original_return_address)) return BufferProbeStatus::UnrecognizedReturnAddress;
+    if (pending_buffer.invocation != 0) return BufferProbeStatus::InvocationPending;
+
+    PendingBuffer event{};
+    const auto status = read_buffer_entry(buffer, initializer, event);
+    if (status != BufferProbeStatus::Accepted) return status;
+    event.invocation = issue_identity();
+    if (event.invocation == 0) return BufferProbeStatus::InvocationUnavailable;
+    event.session_identity = session->identity;
+    event.object = buffer;
+    pending_buffer = event;
+    *invocation = event.invocation;
+    return BufferProbeStatus::Accepted;
+}
+
+BufferProbeStatus p6_rage_finish_buffer_v1(const PassiveSession* session, const void* original_return_address,
+                                           const void* buffer, std::uint64_t invocation, std::uint8_t original_al,
+                                           BufferObservation* observation) noexcept {
+    if (!observation) return BufferProbeStatus::InvalidArgument;
+    *observation = {};
+    if (!session || !original_return_address || !buffer) return BufferProbeStatus::InvalidArgument;
+    if (!matches_buffer_return(*session, original_return_address)) return BufferProbeStatus::UnrecognizedReturnAddress;
+    if (!matches_pending_buffer(*session, invocation) || pending_buffer.object != buffer) {
+        return BufferProbeStatus::InvocationMismatch;
+    }
+
+    const auto event = pending_buffer;
+    pending_buffer = {};
+    if (original_al > 1) return BufferProbeStatus::InvocationShapeMismatch;
+    auto capture = event.capture;
+    if (original_al != 0) {
+        const auto status = read_buffer_success(event, capture);
+        if (status != BufferProbeStatus::Accepted) return status;
+    }
+    *observation = capture;
+    return BufferProbeStatus::Accepted;
+}
+
+BufferProbeStatus p6_rage_cancel_buffer_v1(const PassiveSession* session, std::uint64_t invocation) noexcept {
+    if (!session) return BufferProbeStatus::InvalidArgument;
+    if (!matches_pending_buffer(*session, invocation)) return BufferProbeStatus::InvocationMismatch;
+    pending_buffer = {};
+    return BufferProbeStatus::Accepted;
 }
 
 } // namespace project6::rage_runtime

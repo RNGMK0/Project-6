@@ -16,13 +16,15 @@ The probe and corrections to the `RenderCtx` contract are documented in
 
 The compact `PRIV` direct-parameter translator round-tripped ten original root
 descriptions through desktop D3D12 1.1. The ten accompanying programs lack valid
-LLVM bitcode and failed the SDK DXIL validator. Work from XDAT native programs
-for this set. The integration PR targets `rhi-replacement`.
+LLVM bitcode and failed the SDK DXIL validator. The recorded `R32_UINT` draw's
+two XDAT shader programs now lower to desktop DXIL. With the original VS root
+signature and an authored raw buffer, WARP verified every pixel of two passes.
+The integration PR targets `main` after PR #4 merged.
 [Integration PR #5](https://github.com/RNGMK0/Project-6/pull/5)
 
-Next capture a typed boundary event from a cooperative authorized offline
-host. Keep genuine title execution, passive mapping, and WARP regression
-results separately identified.
+The next live milestone is a typed event from a cooperative offline host that
+preserves title licensing. See the verified inputs and prioritized backlog in
+[HANDOFF_INTEGRATION.md](HANDOFF_INTEGRATION.md).
 
 ## Reproduce the verified baseline
 

@@ -57,6 +57,11 @@ hardware.
   stride correctly. It keeps the original backing extent alongside the
   aligned resource width. All 20 strict CTest cases passed, including fixtures
   for large element counts, stride flags, both alignment paths and overflow.
+- The cooperative callback verifies the `grcBuffer` call and tail thunk and
+  pairs same-thread entry and return observations. Authored fixture results
+  distinguish failed, backing-only, and resource-bearing returns in an exact
+  non-executing title mapping. Resource retirement preserves newer address
+  registrations when an older handle retires. All 20 strict CTest cases passed.
 - Live acceptance still needs an authorized offline host event, a validated
   call path into `ScarlettRhiBridge`, shader execution and a native frame.
 

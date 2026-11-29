@@ -66,6 +66,47 @@ struct DrawObservation {
     std::uint8_t tracks_resource_states;
 };
 
+enum class BufferProbeStatus : std::uint32_t {
+    Accepted,
+    InvalidArgument,
+    UnrecognizedReturnAddress,
+    SnapshotUnavailable,
+    InvocationShapeMismatch,
+    InvocationPending,
+    InvocationMismatch,
+    InvocationUnavailable,
+};
+
+enum class BufferResult : std::uint8_t {
+    Failed,
+    BackingOnly,
+    ResourceBearing,
+};
+
+enum BufferPresence : std::uint32_t {
+    HasSuppliedBacking = 1u << 0,
+    HasBufferBacking = 1u << 1,
+    HasBufferResource = 1u << 2,
+    HasBufferGpuAddress = 1u << 3,
+    HasBufferCbvHandle = 1u << 4,
+};
+
+struct BufferObservation {
+    std::uint32_t call_rva;
+    std::uint32_t target_rva;
+    std::uint32_t element_count;
+    std::uint32_t backing_bytes;
+    std::uint32_t resource_width;
+    std::uint32_t present_fields;
+    std::uint16_t element_stride;
+    std::uint16_t usage_flags;
+    std::uint16_t entry_pool_flags;
+    std::uint16_t return_pool_flags;
+    BufferResult result;
+    std::uint8_t requests_cbv;
+    std::uint8_t owns_backing;
+};
+
 // The v1 exports write a report owned by the caller. Call outside loader callbacks.
 // File mode reads the exact-build image. Process mode additionally checks the
 // mapped main executable. Neither mode installs hooks or creates D3D objects.
@@ -87,6 +128,21 @@ extern "C" P6_RAGE_RUNTIME_API void p6_rage_close_passive_session_v1(PassiveSess
 extern "C" P6_RAGE_RUNTIME_API DrawProbeStatus p6_rage_observe_draw_v1(
     const PassiveSession* session, const void* original_return_address, const void* render_ctx,
     std::uint64_t dirty_mask, DrawObservation* observation) noexcept;
+
+// Capture original RCX and RDX before the selected buffer call and capture AL
+// at its return, on the same thread and before the caller resumes. Use the
+// entry's object pointer at return. One invocation may be pending per thread.
+// Cancel a pending invocation if the original call does not return normally.
+// Finish or cancel all invocations before closing the session. Failed engine
+// calls report entry fields only. Neither callback follows any backing pointer.
+extern "C" P6_RAGE_RUNTIME_API BufferProbeStatus p6_rage_begin_buffer_v1(
+    const PassiveSession* session, const void* original_return_address, const void* buffer,
+    const void* initializer, std::uint64_t* invocation) noexcept;
+extern "C" P6_RAGE_RUNTIME_API BufferProbeStatus p6_rage_finish_buffer_v1(
+    const PassiveSession* session, const void* original_return_address, const void* buffer,
+    std::uint64_t invocation, std::uint8_t original_al, BufferObservation* observation) noexcept;
+extern "C" P6_RAGE_RUNTIME_API BufferProbeStatus p6_rage_cancel_buffer_v1(
+    const PassiveSession* session, std::uint64_t invocation) noexcept;
 
 } // namespace project6::rage_runtime
 

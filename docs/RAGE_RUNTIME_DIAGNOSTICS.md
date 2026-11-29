@@ -58,12 +58,25 @@ observed return behavior before bridge replacement.
 ## Resource creation checks
 
 The buffer and texture creation entries receive the object in RCX and the
-nullable initializer in RDX. The verified callers use AL. Buffer creation is
-the narrower pairing candidate. After original success, require backing at
-`+0x18` and a resource at `+0x20`. The flags can align the resource width to
-16 bytes while the allocation receives the unrounded count. A CBV can replace
-the value at `+0x38` with a descriptor handle. The destructor releases the
-resource, frees backing only when its ownership bit is set, and clears `+0x20`.
+nullable initializer in RDX. The verified callers use AL. The paired buffer
+observer verifies `0x4ec5491` through tail thunk `0x4ec54f0` to `0x006dc20` on
+session registration. At entry, the selected call site supplies an initializer
+with no copy source or copy length, the existing backing pointer, and the
+unrounded backing extent. At return, `0x4ec5496` tests AL directly.
+
+A cooperative host calls `p6_rage_begin_buffer_v1` with the original inputs
+and uses the invocation ID in `p6_rage_finish_buffer_v1` on the same thread,
+before the original caller resumes. Cancel the invocation if the engine call
+unwinds. The observer checks `AL` first, then reports the backing and resource
+presence for a success. Usage bit `0x04` at `+0x0e` identifies the CBV branch,
+and ownership bit `0x04` at `+0x10` controls release of the backing at `+0x18`.
+The destructor releases the resource and clears `+0x20`. Address identities,
+backing contents, and native resource routing require a follow-up host contract.
+
+For a title build owned by the tester, the existing observation test also
+exercises this paired callback with authored inputs and the exact non-executing
+image. It covers resource-bearing, backing-only and failed returns, strict
+caller provenance, and cross-thread rejection.
 
 Texture creation can return success while adopting a preexisting resource or
 publishing backing without a resource. Capture the branch, observed resource,
