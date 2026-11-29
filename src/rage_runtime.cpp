@@ -7,10 +7,17 @@
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <limits>
+#include <new>
 #include <span>
 #include <string_view>
 
 namespace project6::rage_runtime {
+
+struct PassiveSession {
+    const void* image_base;
+};
+
 namespace {
 
 using scarlett_abi::ScarlettBuildConstants;
@@ -18,6 +25,17 @@ using scarlett_abi::ScarlettHookRvaTable;
 using Bytes = std::span<const std::byte>;
 constexpr std::uint64_t title_file_bytes = 120181760;
 constexpr std::size_t entry_check_bytes = 12;
+
+struct DrawCallSite {
+    std::uint32_t call;
+    std::uint32_t target;
+};
+
+constexpr std::size_t near_call_bytes = 5;
+constexpr std::array draw_calls{
+    DrawCallSite{0x248cf0c, ScarlettHookRvaTable::kDrawCtxFlush},
+    DrawCallSite{0x248cf36, 0x32130},
+};
 
 struct FunctionRange {
     std::uint32_t begin;
@@ -167,13 +185,16 @@ bool sha256(Bytes bytes, char (&hex)[65]) noexcept {
     return true;
 }
 
-bool read_loaded(HMODULE module, std::size_t rva, std::span<std::byte> out) noexcept {
+bool read_mapped(const void* base, std::size_t offset, std::span<std::byte> out) noexcept {
+    const auto address = reinterpret_cast<std::uintptr_t>(base);
+    const auto remaining = std::numeric_limits<std::uintptr_t>::max() - address;
+    if (offset > remaining || out.size() > remaining - offset) return false;
     SIZE_T count = 0;
-    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const std::byte*>(module) + rva,
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address + offset),
                              out.data(), out.size(), &count) && count == out.size();
 }
 
-ProbeStatus probe(const wchar_t* path, HMODULE module, bool map_image, ProbeReport& report) noexcept {
+ProbeStatus probe(const wchar_t* path, const void* module, bool map_image, ProbeReport& report) noexcept {
     FileView view;
     view.file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     LARGE_INTEGER length{};
@@ -200,7 +221,7 @@ ProbeStatus probe(const wchar_t* path, HMODULE module, bool map_image, ProbeRepo
         if (!view.image_mapping) return ProbeStatus::ImageMappingUnavailable;
         view.image_data = MapViewOfFile(view.image_mapping, FILE_MAP_READ, 0, 0, 0);
         if (!view.image_data) return ProbeStatus::ImageMappingUnavailable;
-        module = reinterpret_cast<HMODULE>(const_cast<void*>(view.image_data));
+        module = view.image_data;
     }
     if (module) {
         std::array<std::byte, 4096> header{};
@@ -209,7 +230,7 @@ ProbeStatus probe(const wchar_t* path, HMODULE module, bool map_image, ProbeRepo
         const auto header_size = image.nt.OptionalHeader.SizeOfHeaders;
         if (header_size > header.size()) return ProbeStatus::LoadedImageMismatch;
         const auto bytes = std::span(header).first(header_size);
-        if (!read_loaded(module, 0, bytes) || !read_headers(bytes, nt, sections) ||
+        if (!read_mapped(module, 0, bytes) || !read_headers(bytes, nt, sections) ||
             nt.FileHeader.TimeDateStamp != image.nt.FileHeader.TimeDateStamp ||
             nt.OptionalHeader.SizeOfImage != image.nt.OptionalHeader.SizeOfImage ||
             nt.OptionalHeader.AddressOfEntryPoint != image.nt.OptionalHeader.AddressOfEntryPoint ||
@@ -230,12 +251,28 @@ ProbeStatus probe(const wchar_t* path, HMODULE module, bool map_image, ProbeRepo
         ++report.code_entries;
         if (module) {
             std::array<std::byte, entry_check_bytes> loaded{};
-            if (!read_loaded(module, function.begin, loaded) ||
+            if (!read_mapped(module, function.begin, loaded) ||
                 std::memcmp(loaded.data(), prefix.data(), prefix.size()) != 0) {
                 report.failed_rva = function.begin;
                 return ProbeStatus::LoadedImageMismatch;
             }
             ++report.checked_loaded_entries;
+        }
+    }
+    for (const auto site : draw_calls) {
+        const auto call = image.backed(site.call, near_call_bytes, IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE);
+        std::int32_t displacement = 0;
+        if (call.empty() || call.front() != std::byte{0xe8} || !read(call, 1, displacement) ||
+            static_cast<std::int64_t>(site.call + near_call_bytes) + displacement != site.target) {
+            report.failed_rva = site.call;
+            return ProbeStatus::BoundaryMismatch;
+        }
+        if (module) {
+            std::array<std::byte, near_call_bytes> loaded{};
+            if (!read_mapped(module, site.call, loaded) || std::memcmp(loaded.data(), call.data(), call.size()) != 0) {
+                report.failed_rva = site.call;
+                return ProbeStatus::LoadedImageMismatch;
+            }
         }
     }
     for (const auto rva : globals) {
@@ -247,6 +284,29 @@ ProbeStatus probe(const wchar_t* path, HMODULE module, bool map_image, ProbeRepo
         ++report.renderer_globals;
     }
     return ProbeStatus::Verified;
+}
+
+bool read_draw_context(const void* context, DrawObservation& out) noexcept {
+    // Read the two windows holding the observed fields. Never follow a guest pointer.
+    constexpr std::size_t first = 0x12328;
+    constexpr std::size_t last = 0x127d8;
+    std::array<std::byte, last - first> bytes{};
+    std::array<std::byte, 1> tracking{};
+    if (!read_mapped(context, 0x1220c, tracking) || !read_mapped(context, first, bytes)) return false;
+    const auto pointer_present = [&bytes](std::size_t offset) noexcept {
+        std::uint64_t pointer = 0;
+        return read(bytes, offset - first, pointer) && pointer != 0;
+    };
+    if (pointer_present(0x12328)) out.present_fields |= HasEffectGroup;
+    if (pointer_present(0x12330)) out.present_fields |= HasActivePso;
+    if (pointer_present(0x123b0)) out.present_fields |= HasCachedPso;
+    if (pointer_present(0x127c8)) out.present_fields |= HasOpenCommandList;
+    if (pointer_present(0x127d0)) out.present_fields |= HasPoolRecord;
+    out.tracks_resource_states = static_cast<std::uint8_t>(tracking[0] == std::byte{1});
+    return read(bytes, 0x1237d - first, out.requested_topology) &&
+           read(bytes, 0x123fd - first, out.cached_topology) &&
+           read(bytes, 0x12380 - first, out.requested_shading_rate) &&
+           read(bytes, 0x12400 - first, out.cached_shading_rate);
 }
 
 } // namespace
@@ -273,6 +333,43 @@ ProbeStatus p6_rage_probe_current_process_v1(ProbeReport* report) noexcept {
     const auto length = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
     if (!module || length == 0 || length >= path.size()) return ProbeStatus::FileUnavailable;
     return probe(path.data(), module, false, *report);
+}
+
+ProbeStatus p6_rage_open_passive_session_v1(const wchar_t* path, const void* mapped_title_base,
+                                            PassiveSession** session, ProbeReport* report) noexcept {
+    if (session) *session = nullptr;
+    if (report) *report = {};
+    if (!session || !report || !path || !*path || !mapped_title_base) return ProbeStatus::InvalidArgument;
+    const auto status = probe(path, mapped_title_base, false, *report);
+    if (status != ProbeStatus::Verified) return status;
+    *session = new (std::nothrow) PassiveSession{mapped_title_base};
+    return *session ? ProbeStatus::Verified : ProbeStatus::SessionUnavailable;
+}
+
+void p6_rage_close_passive_session_v1(PassiveSession* session) noexcept {
+    delete session;
+}
+
+DrawProbeStatus p6_rage_observe_draw_v1(const PassiveSession* session, const void* original_return_address,
+                                       const void* render_ctx, std::uint64_t dirty_mask,
+                                       DrawObservation* observation) noexcept {
+    if (!observation) return DrawProbeStatus::InvalidArgument;
+    *observation = {};
+    if (!session || !original_return_address || !render_ctx) return DrawProbeStatus::InvalidArgument;
+    const auto base = reinterpret_cast<std::uintptr_t>(session->image_base);
+    const auto address = reinterpret_cast<std::uintptr_t>(original_return_address);
+    if (address < base) return DrawProbeStatus::UnrecognizedReturnAddress;
+    for (const auto site : draw_calls) {
+        if (address - base != site.call + near_call_bytes) continue;
+        DrawObservation captured{};
+        captured.dirty_mask = dirty_mask;
+        captured.call_rva = site.call;
+        captured.target_rva = site.target;
+        if (!read_draw_context(render_ctx, captured)) return DrawProbeStatus::ContextUnavailable;
+        *observation = captured;
+        return DrawProbeStatus::Observed;
+    }
+    return DrawProbeStatus::UnrecognizedReturnAddress;
 }
 
 } // namespace project6::rage_runtime

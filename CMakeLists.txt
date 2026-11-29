@@ -112,6 +112,11 @@ if(WIN32)
 
         add_test(NAME rhi.rage_runtime_rejects_unrelated_image COMMAND p6_rage_probe --self-test)
 
+        add_executable(p6_rage_observation_test tests/rage_observation.cpp)
+        target_compile_definitions(p6_rage_observation_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+        target_link_libraries(p6_rage_observation_test PRIVATE project6_rage_runtime)
+        add_test(NAME rhi.rage_runtime_rejects_unregistered_host COMMAND p6_rage_observation_test)
+
         add_executable(p6_d3d12_priv_root_signature_test tests/d3d12_priv_root_signature.cpp)
         target_link_libraries(p6_d3d12_priv_root_signature_test PRIVATE project6_rhi d3d12)
         add_test(NAME rhi.d3d12.priv_root_signature COMMAND p6_d3d12_priv_root_signature_test)

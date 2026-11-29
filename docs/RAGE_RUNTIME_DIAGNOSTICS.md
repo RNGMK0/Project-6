@@ -19,8 +19,21 @@ ctest --test-dir build-strict -C Release --output-on-failure
 The CLI maps the file read-only with `SEC_IMAGE_NO_EXECUTE`. It runs no title
 entry point or TLS callbacks. `p6_rage_probe_current_process_v1` is for a host
 where the main process module is the verified title. A reference host that
-maps the title as a secondary image needs a cooperative module entry point.
+maps the title as a secondary image can pass its image base to the cooperative session API.
 [Windows image mapping](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-createfilemappingw)
+
+The host opens `p6_rage_open_passive_session_v1` with the explicit image base
+and pinned original file. Registration verifies the static `CALL` instructions,
+targets, and mapped bytes at the two draw sites. During a callback on the owning
+render thread, `p6_rage_observe_draw_v1` accepts the original return address
+and reports the dirty mask, topology, shading rates, and pointer presence.
+The observer reads the inline fields without following guest pointers. The
+host ends callbacks before closing the session or unmapping the title.
+
+Run `p6_rage_observation_test.exe <exact-title-image>` to test both return
+addresses with authored contexts and a non-executing image mapping. CTest also
+checks that an unrelated executable is denied. A live observation still needs
+a callback from an authorized offline session.
 
 ## Verified static call contracts
 
@@ -41,3 +54,18 @@ startup. Observational mode can verify code placement without asserting that
 Windows can initialize those imports. The first live milestone is one observed
 operation in an authorized offline host, with provenance, typed arguments, and
 observed return behavior before bridge replacement.
+
+## Resource creation checks
+
+The buffer and texture creation entries receive the object in RCX and the
+nullable initializer in RDX. The verified callers use AL. Buffer creation is
+the narrower pairing candidate. After original success, require backing at
+`+0x18` and a resource at `+0x20`. The flags can align the resource width to
+16 bytes while the allocation receives the unrounded count. A CBV can replace
+the value at `+0x38` with a descriptor handle. The destructor releases the
+resource, frees backing only when its ownership bit is set, and clears `+0x20`.
+
+Texture creation can return success while adopting a preexisting resource or
+publishing backing without a resource. Capture the branch, observed resource,
+and backing bounds before routing the event into the bridge. Use a single-layer,
+single-sampled 2D texture before adding more complex resource types.

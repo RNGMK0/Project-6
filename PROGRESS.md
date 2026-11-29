@@ -37,6 +37,11 @@ hardware.
   signature. Restoring the unread `SV_Position` input resolved the original
   vertex-to-pixel register alignment. The authored fixture read back three
   bit-exact FP32 values. All 19 strict CTest cases passed again.
+- Cooperative passive sessions verify mapped callers and snapshot selected
+  `RenderCtx` fields at the two observed draw sites. The exact non-executing
+  map and authored contexts passed positive and denial checks, and the strict
+  CTest suite passed 20/20. The buffer and texture creation contracts now
+  distinguish failed creation, borrowed backing and ownership before pairing.
 - Live acceptance still needs an authorized offline host event, a validated
   call path into `ScarlettRhiBridge`, shader execution and a native frame.
 

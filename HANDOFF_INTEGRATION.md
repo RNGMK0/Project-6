@@ -13,6 +13,9 @@ Review the latest shared backend branches before each integration round.
   exact SHA-256, 20 x64 entry ranges, eight writable renderer locations and all
   20 entry prefixes in a non-executing image map. The probe rejects unrelated
   processes. The verified command-list helper publishes through `RenderCtx`.
+- Cooperative session registration and both passive draw callbacks pass an
+  exact mapped image check with authored contexts. All 20 CTest cases passed.
+  A real callback still needs the authorized offline host.
 - `5ff50bf` decodes compact `PRIV` direct parameters and serializes desktop
   D3D12 root signatures. All ten original direct signatures round-tripped.
   Desktop DXC rejected their accompanying four-byte LLVM placeholders.
