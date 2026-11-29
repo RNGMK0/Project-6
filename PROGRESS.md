@@ -207,6 +207,12 @@ hardware.
     resource for a caller re-upload. Evicted-mip reads/uploads throw instead of touching freed memory.
     `stream_texture_mips` batches those re-uploads on the COPY queue (promoting first when needed)
     and returns a fence that `wait_copy_fence` observes without draining the direct queue.
+  - **RDNA2 decode**: `detile`/`tile` no longer call `element_offset()` per texel. Linear layouts copy
+    rows, tiled layouts use a separable per-mip x scatter table plus one y scatter per row and keep
+    the block column incremental, and element copies dispatch on a constant size. Measured with the
+    test's `--bench`: 15.7–16.6x on a 2048x2048 BC1 64KB_S layout, 6.9x on 1024x1024 RGBA8 4KB_S and
+    4.1–4.7x on 1280x720 BC3 4KB_D versus the previous per-texel loop, with byte-identical output
+    checked against a reference loop.
   - **Memory contracts**: `project6::memory::CpuOwnedMemory` (VirtualAlloc reservation, arbitrary
     power-of-two alignment, optional `PAGE_GUARD` overrun page) for engine memory that genuinely needs
     a dereferenceable CPU pointer, `DirtyRegionTracker`, and `Device::create_mapped_upload_buffer` /

@@ -18,7 +18,7 @@ through the shared GPU lease:
 - [x] **M3 — Production-grade GPU heap allocator**
 - [x] **M4 — Actual memory-reclaiming mip eviction**
 - [x] **M5 — Asynchronous texture streaming**
-- [ ] **M6 — RDNA2 texture decoding optimization**
+- [x] **M6 — RDNA2 texture decoding optimization**
 - [ ] **M7 — Advanced VRAM residency management**
 - [ ] **M8 — Native descriptor management**
 - [ ] **M9 — Persistent pipeline caching**
@@ -134,6 +134,35 @@ Code: `include/project6/rhi.hpp`, `src/d3d12_device.cpp`, `tests/memory_manager.
 Verified: clean `/W4 /WX /EHsc /GR` build, `ctest -C Release` 16/16 on WARP; on the RTX 3050 Laptop
 under the shared GPU lease `rhi_memory_manager_test`, `rhi_transfer_test` and `p6_scarlett_abi_test`
 all passed with `--hardware --validate`.
+
+### M6 — RDNA2 texture decoding optimization — DONE (measured)
+
+`PlaneLayoutResult::detile`/`tile` used to call `element_offset()` per texel: a block-index divide
+plus two `scatter_bits` loops plus a runtime-size `memcpy` per element. Now:
+
+- linear layouts copy one row per `memcpy`;
+- tiled layouts precompute the separable x scatter once per mip (`x_intra[block_width]`), the y
+  scatter once per row, and keep the block column incremental, so no division or scatter loop runs
+  per texel;
+- element copies dispatch on 1/2/4/8/16 bytes so the size is a compile-time constant and `memcpy`
+  inlines;
+- mip tails keep the generic per-element path, because their coordinates carry a per-mip offset.
+
+Measured on this machine with `p6_xbox_texture_layout_test --bench` (120 passes over a 4 MiB mip 0,
+MSVC Release `/W4 /WX`, three runs):
+
+| layout | per-texel reference | block/row path | speedup |
+| --- | --- | --- | --- |
+| BC1 2048x2048 64KB_S | 282–287 MiB/s | 4.4–4.7 GiB/s | 15.7–16.6x |
+| RGBA8 1024x1024 4KB_S | 308–315 MiB/s | 2.1–2.2 GiB/s | 6.9x |
+| BC3 1280x720 4KB_D | 1.33–1.51 GiB/s | 6.2–6.9 GiB/s | 4.1–4.7x |
+
+Correctness: the 21 addrlib FNV vectors, the truncation and dual-plane tests still pass, and the new
+`test_block_table_equivalence` compares the optimized path byte-for-byte against a reference loop
+that uses `element_offset()` per element for BC1/BC3/RGBA8 2D and a thick 3D layout, including
+retile round trips. `ctest -C Release` is 16/16 and `p6_scarlett_abi_test --hardware --validate`
+passed (it consumes the same detile path). The speedup is relative to this repository's previous
+algorithm on this CPU; it is not a claim about any reference workload.
 
 ## Conventions
 
