@@ -38,6 +38,10 @@ and constant reuse, including two draws that sample earlier outputs. The test
 also rejects invalid transfers and blit bindings. GitHub Actions runs these
 checks on Windows.
 
+With Windows Graphics Tools installed, add `--validate` to the hardware or
+WARP test to enable GPU-based validation and check the debug log after the queue
+finishes.
+
 ## Validate descriptor notifications
 
 The portable descriptor tracker merges overlapping writes into slot ranges.

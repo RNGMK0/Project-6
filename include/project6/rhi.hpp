@@ -74,6 +74,12 @@ public:
 
     [[nodiscard]] std::wstring adapter_name() const;
     [[nodiscard]] const AdapterInfo& adapter_info() const noexcept;
+
+    // Process-wide D3D12 diagnostic mode. Enable before creating any device.
+    static void enable_gpu_validation();
+    // Wait for this device's queue and fail if the debug layer recorded an error.
+    void check_gpu_validation() const;
+
     // Fresh buffers have unspecified contents until initialized by upload().
     [[nodiscard]] Buffer create_buffer(std::size_t bytes) const;
 

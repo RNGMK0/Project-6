@@ -22,6 +22,8 @@ and command allocator. WARP and RTX 3050 Laptop draws match every expected byte.
 The hardware run reported PCI `10DE:25A2`, subsystem `13B61462`, and 3962 MiB
 of dedicated memory through DXGI. The NVIDIA driver was `610.78`. DXGI displays
 the locally configured `NVIDIA GeForce RTX 4090` nickname.
+Append `--validate` to the WARP or hardware command to repeat the GPU-based
+validation run. Both adapters reported zero D3D12 errors.
 The blit now uses the host-neutral descriptor table translator. Its Windows
 test deserializes the layout and creates a native root signature on WARP.
 The PE import inventory found five graphics imports in the local x64 image.

@@ -19,6 +19,7 @@ hardware.
   The same pixel checks pass natively on the RTX 3050 Laptop GPU (PCI
   `10DE:25A2`, subsystem `13B61462`, NVIDIA driver `610.78`). The DXGI label
   `NVIDIA GeForce RTX 4090` is a local nickname.
+  D3D12 GPU-based validation recorded zero errors for both adapters.
 - Host descriptor tables serialize to D3D12 root signatures. The native WARP
   test checks range order, register spaces, offsets, visibility, and all four
   descriptor kinds. The blit binds the translated SRV/CBV table and matches

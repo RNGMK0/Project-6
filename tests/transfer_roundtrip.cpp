@@ -107,7 +107,7 @@ void verify_blits(const project6::rhi::Device& device, const project6::rhi::Devi
     device.wait_idle();
 }
 
-void verify(project6::rhi::Adapter adapter) {
+void verify(project6::rhi::Adapter adapter, bool validate) {
     using project6::rhi::Device;
 
     const Device device(adapter);
@@ -151,6 +151,11 @@ void verify(project6::rhi::Adapter adapter) {
     }
     verify_texture(device, other);
     verify_blits(device, other);
+    if (validate) {
+        device.check_gpu_validation();
+        other.check_gpu_validation();
+        std::cout << "D3D12 GPU-based validation reported no errors\n";
+    }
     const auto& info = device.adapter_info();
     std::wcout << L"Verified transfers and four textured draws with descriptor and constant reuse on "
                << info.name << L" (PCI " << std::hex << info.vendor_id << L':' << info.device_id
@@ -162,14 +167,19 @@ void verify(project6::rhi::Adapter adapter) {
 
 int main(int argc, char** argv) {
     using project6::rhi::Adapter;
+    using project6::rhi::Device;
 
-    const auto option = argc == 2 ? std::string_view(argv[1]) : std::string_view{};
-    if (argc != 2 || (option != "--hardware" && option != "--warp")) {
-        std::cerr << "Usage: rhi_transfer_test --hardware | --warp\n";
+    const auto option = argc >= 2 ? std::string_view(argv[1]) : std::string_view{};
+    const bool validate = argc == 3 && std::string_view(argv[2]) == "--validate";
+    if ((argc != 2 && !validate) || (option != "--hardware" && option != "--warp")) {
+        std::cerr << "Usage: rhi_transfer_test (--hardware | --warp) [--validate]\n";
         return 2;
     }
     try {
-        verify(option == "--warp" ? Adapter::Warp : Adapter::Hardware);
+        if (validate) {
+            Device::enable_gpu_validation();
+        }
+        verify(option == "--warp" ? Adapter::Warp : Adapter::Hardware, validate);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

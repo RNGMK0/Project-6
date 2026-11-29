@@ -4,6 +4,7 @@
 
 #include <windows.h>
 #include <d3d12.h>
+#include <d3d12sdklayers.h>
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
@@ -15,6 +16,7 @@
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace project6::rhi {
@@ -507,6 +509,42 @@ std::wstring Device::adapter_name() const {
 
 const AdapterInfo& Device::adapter_info() const noexcept {
     return state_->adapter_info;
+}
+
+void Device::enable_gpu_validation() {
+    ComPtr<ID3D12Debug> debug;
+    check(D3D12GetDebugInterface(IID_PPV_ARGS(debug.GetAddressOf())), "Get D3D12 Graphics Tools debug layer");
+    ComPtr<ID3D12Debug1> gpu_validation;
+    check(debug.As(&gpu_validation), "Get D3D12 GPU-based validation interface");
+    debug->EnableDebugLayer();
+    gpu_validation->SetEnableGPUBasedValidation(TRUE);
+}
+
+void Device::check_gpu_validation() const {
+    wait_idle();
+    ComPtr<ID3D12InfoQueue> queue;
+    check(state_->device.As(&queue), "Get D3D12 debug message queue");
+    if (queue->GetNumMessagesDiscardedByMessageCountLimit() != 0) {
+        throw std::runtime_error("D3D12 debug message queue overflowed");
+    }
+    const auto count = queue->GetNumStoredMessagesAllowedByRetrievalFilter();
+    std::vector<std::byte> storage;
+    for (UINT64 i = 0; i < count; ++i) {
+        SIZE_T size = 0;
+        check(queue->GetMessage(i, nullptr, &size), "Get D3D12 debug message size");
+        storage.resize(size);
+        auto* message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+        check(queue->GetMessage(i, message, &size), "Get D3D12 debug message");
+        if (message->Severity == D3D12_MESSAGE_SEVERITY_ERROR ||
+            message->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION) {
+            std::string_view detail(message->pDescription, message->DescriptionByteLength);
+            if (!detail.empty() && detail.back() == '\0') {
+                detail.remove_suffix(1);
+            }
+            throw std::runtime_error("D3D12 validation error " + std::to_string(message->ID) + ": " +
+                                     std::string(detail));
+        }
+    }
 }
 
 Device::Buffer Device::create_buffer(std::size_t bytes) const {
