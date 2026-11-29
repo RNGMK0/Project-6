@@ -30,6 +30,20 @@ tests verify partial buffer uploads and a 65×7 RGBA8 texture whose rows require
 staging padding. They also check that invalid requests preserve valid resource
 contents. GitHub Actions runs the WARP test on Windows.
 
+## Validate descriptor notifications
+
+The portable descriptor tracker merges overlapping writes into slot ranges.
+Its validation mode compares snapshots to find changed slots missing from
+those ranges. The synthetic test exercises duplicate writes, word boundaries,
+invalid ranges, and several unreported writes. Run it on any host with a
+C++20 compiler and CMake.
+
+```sh
+cmake -S . -B build
+cmake --build build
+ctest --test-dir build -R descriptor_writes --output-on-failure
+```
+
 ## Xbox renderer integration
 
 The renderer map and replacement plan at revision `974deee` guide the work.
@@ -41,9 +55,9 @@ Addresses and data layouts require verification against the exact executable.
 
 1. **Host buffer and texture transfers.** Verify synthetic round trips first,
    then use the Xbox XG layout evidence to map texture inputs to linear rows.
-2. **Descriptor notifications.** Track explicit slot writes and compare them
-   against a reference scan to catch unreported writers. Retire bound slots only
-   after the submitting fence completes.
+2. **Descriptor notifications.** The host tracker and reference scan are in
+   place. Next, connect verified guest writers, create host resource views, and
+   retire bound slots only after the submitting fence completes.
 3. **Transient constants and commands.** Track the lifetimes of constant-ring
    ranges before moving them into host upload memory. Handle command recording
    after the resource and descriptor paths are verified.
