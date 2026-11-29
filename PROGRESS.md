@@ -45,6 +45,11 @@ hardware.
 - Typed texture replay accepts ordered create, upload, draw, capture and release
   commands with explicit IDs. WARP and RTX GPU validation passed replay of three
   chained blits, byte-exact captures and recovery from invalid commands.
+- Five trace-derived linear copies pass on WARP and RTX with GPU validation.
+  They cover RGBA8 UNORM 64×128, sRGB RGBA8 64×150, R32 float 64×320, and
+  RGBA32 float 5×1 and 1×1. The two float readbacks return exactly 80 and 16
+  logical bytes. The original trace supplied format and shape. The tests use
+  authored bytes and select subresource zero.
 
 ## Backlog
 
@@ -71,3 +76,8 @@ memory samples, and render traces. The comparison run needs a repeatable
 frame times. The existing API trace reports texture updates after initial
 upload and a VRAM-pressure warning. Include internal render scale, mip settings,
 and streaming behavior in the matched route.
+
+The copy shapes come from the local VIctory `run-28dd71e7` frame 16000
+operation trace. Texture uploads report destination location kind, so the
+host test reduces them to one subresource. The logged float readbacks
+explicitly identify subresource zero and their tight guest row sizes.

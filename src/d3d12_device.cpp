@@ -28,6 +28,21 @@ using Microsoft::WRL::ComPtr;
 
 enum class CopyCompletion { Submitted, Completed };
 
+struct FormatInfo {
+    DXGI_FORMAT native;
+    std::uint32_t bytes_per_pixel;
+};
+
+FormatInfo describe_texture_format(TextureFormat format) {
+    switch (format) {
+    case TextureFormat::Rgba8Unorm: return {DXGI_FORMAT_R8G8B8A8_UNORM, 4};
+    case TextureFormat::Rgba8Srgb: return {DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 4};
+    case TextureFormat::R32Float: return {DXGI_FORMAT_R32_FLOAT, 4};
+    case TextureFormat::Rgba32Float: return {DXGI_FORMAT_R32G32B32A32_FLOAT, 16};
+    }
+    throw std::invalid_argument("Unsupported texture format");
+}
+
 void check(HRESULT status, const char* operation) {
     if (FAILED(status)) {
         std::ostringstream message;
@@ -574,6 +589,7 @@ struct Device::Texture2D::Resource {
     std::size_t row_bytes{};
     std::size_t staging_bytes{};
     TextureUsage usage{};
+    TextureFormat format{};
 };
 
 Device::Buffer::Buffer(std::unique_ptr<Resource> resource) : resource_(std::move(resource)) {}
@@ -709,17 +725,23 @@ std::vector<std::byte> Device::readback(const Buffer& source, std::size_t offset
 
 Device::Texture2D Device::create_rgba8_texture(
     std::uint32_t width, std::uint32_t height, TextureUsage usage) const {
+    return create_texture2d(width, height, TextureFormat::Rgba8Unorm, usage);
+}
+
+Device::Texture2D Device::create_texture2d(
+    std::uint32_t width, std::uint32_t height, TextureFormat format, TextureUsage usage) const {
     constexpr auto max_dimension = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
     if (width == 0 || height == 0 || width > max_dimension || height > max_dimension) {
-        throw std::invalid_argument("RGBA8 texture dimensions exceed the D3D12 limits");
+        throw std::invalid_argument("Texture dimensions exceed the D3D12 limits");
     }
+    const auto format_info = describe_texture_format(format);
     D3D12_RESOURCE_DESC desc{};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     desc.Width = width;
     desc.Height = height;
     desc.DepthOrArraySize = 1;
     desc.MipLevels = 1;
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.Format = format_info.native;
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     desc.Flags = usage == TextureUsage::RenderTarget ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
@@ -730,16 +752,18 @@ Device::Texture2D Device::create_rgba8_texture(
     UINT64 staging_bytes = 0;
     state_->device->GetCopyableFootprints(
         &desc, 0, 1, 0, &resource->footprint, &resource->rows, &row_bytes, &staging_bytes);
-    if (resource->rows != height || row_bytes != width * 4u ||
+    if (resource->rows != height || row_bytes != width * format_info.bytes_per_pixel ||
+        row_bytes > std::numeric_limits<std::size_t>::max() / height ||
         staging_bytes == 0 || staging_bytes == UINT64_MAX ||
         staging_bytes > std::numeric_limits<std::size_t>::max()) {
-        throw std::runtime_error("D3D12 returned an invalid RGBA8 texture footprint");
+        throw std::runtime_error("D3D12 returned an invalid texture footprint");
     }
     resource->owner = state_;
     resource->texture = state_->allocate(desc, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
     resource->row_bytes = static_cast<std::size_t>(row_bytes);
     resource->staging_bytes = static_cast<std::size_t>(staging_bytes);
     resource->usage = usage;
+    resource->format = format;
     return Texture2D(std::move(resource));
 }
 
@@ -753,10 +777,9 @@ const Device::Texture2D::Resource& Device::check_texture(const Texture2D& textur
 void Device::upload(const Texture2D& destination, std::span<const std::byte> pixels) const {
     const auto& texture = check_texture(destination);
     if (pixels.size() != texture.rows * texture.row_bytes) {
-        throw std::invalid_argument("RGBA8 upload requires exactly width * height * 4 bytes");
+        throw std::invalid_argument("Tightly packed texture upload size must match the dimensions and format");
     }
-    upload_texture(texture, LinearRgba8View(pixels, texture.footprint.Footprint.Width, texture.rows, 0,
-                                          texture.row_bytes), true);
+    upload_texture_rows(texture, pixels.data(), texture.row_bytes, true);
 }
 
 void Device::upload(const Texture2D& destination, const LinearRgba8View& pixels) const {
@@ -769,9 +792,17 @@ void Device::enqueue_upload(const Texture2D& destination, const LinearRgba8View&
 
 void Device::upload_texture(const Texture2D::Resource& texture, const LinearRgba8View& pixels,
                             bool synchronous) const {
+    if (texture.format != TextureFormat::Rgba8Unorm && texture.format != TextureFormat::Rgba8Srgb) {
+        throw std::invalid_argument("A linear RGBA8 view requires an RGBA8 destination format");
+    }
     if (pixels.width() != texture.footprint.Footprint.Width || pixels.height() != texture.rows) {
         throw std::invalid_argument("RGBA8 upload source dimensions must match the destination");
     }
+    upload_texture_rows(texture, pixels.row(0).data(), pixels.row_pitch(), synchronous);
+}
+
+void Device::upload_texture_rows(const Texture2D::Resource& texture, const std::byte* pixels,
+                                 std::size_t source_pitch, bool synchronous) const {
     const auto staging = state_->allocate_buffer(
         texture.staging_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
     const D3D12_RANGE no_reads{0, 0};
@@ -780,7 +811,7 @@ void Device::upload_texture(const Texture2D::Resource& texture, const LinearRgba
     auto* rows = static_cast<std::byte*>(mapped) + static_cast<std::size_t>(texture.footprint.Offset);
     const std::size_t pitch = texture.footprint.Footprint.RowPitch;
     for (UINT row = 0; row < texture.rows; ++row) {
-        std::memcpy(rows + row * pitch, pixels.row(row).data(), texture.row_bytes);
+        std::memcpy(rows + row * pitch, pixels + row * source_pitch, texture.row_bytes);
     }
     const D3D12_RANGE written{0, texture.staging_bytes};
     staging->Unmap(0, &written);
@@ -810,6 +841,9 @@ std::vector<std::byte> Device::readback(const Texture2D& source) const {
 void Device::blit(const Texture2D& source, const Texture2D& destination, const BlitOptions& options) const {
     const auto& input = check_texture(source);
     const auto& output = check_texture(destination);
+    if (input.format != TextureFormat::Rgba8Unorm || output.format != TextureFormat::Rgba8Unorm) {
+        throw std::invalid_argument("Blit requires RGBA8 UNORM textures");
+    }
     if (&input == &output || output.usage != TextureUsage::RenderTarget ||
         input.row_bytes != output.row_bytes || input.rows != output.rows) {
         throw std::invalid_argument("Blit requires distinct, equally sized textures and a render target destination");

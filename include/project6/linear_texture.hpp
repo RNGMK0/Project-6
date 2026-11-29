@@ -17,6 +17,7 @@ public:
     [[nodiscard]] std::uint32_t width() const noexcept { return width_; }
     [[nodiscard]] std::uint32_t height() const noexcept { return height_; }
     [[nodiscard]] std::size_t row_bytes() const noexcept { return row_bytes_; }
+    [[nodiscard]] std::size_t row_pitch() const noexcept { return row_pitch_; }
     [[nodiscard]] std::span<const std::byte> row(std::uint32_t index) const;
 
 private:

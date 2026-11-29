@@ -12,6 +12,9 @@ future queue and allocator changes a byte-for-byte reference. The texture path
 accepts tightly packed RGBA8 rows or a checked linear source with its own byte
 offset and row pitch. It copies the pixel rows into the device's staging
 footprint and returns tightly packed rows on readback.
+Tightly packed transfers also support sRGB RGBA8, R32 float, and RGBA32 float.
+The transfer test exercises five copy shapes from a local reference trace with
+authored payloads. [DXGI format definitions](https://learn.microsoft.com/en-us/windows/win32/api/dxgiformat/ne-dxgiformat-dxgi_format)
 `Device::enqueue_upload` copies the source bytes into staging and submits the
 transfer without waiting for that submission. Later graphics and readback
 operations on the device observe the upload in queue order. The copy allocator

@@ -62,6 +62,54 @@ void verify_texture(const project6::rhi::Device& device, const project6::rhi::De
     }
 }
 
+void verify_trace_copy_shapes(const project6::rhi::Device& device) {
+    using project6::rhi::LinearRgba8View;
+    using project6::rhi::TextureFormat;
+    using project6::rhi::TextureUsage;
+
+    struct CopyShape {
+        TextureFormat format;
+        std::uint32_t width;
+        std::uint32_t height;
+        std::size_t row_bytes;
+    };
+    // Full-surface uploads and one-row readbacks from the reference trace.
+    // Payloads are authored here. Uploads select subresource zero.
+    constexpr std::array shapes{
+        CopyShape{TextureFormat::Rgba8Unorm, 64, 128, 256},
+        CopyShape{TextureFormat::Rgba8Srgb, 64, 150, 256},
+        CopyShape{TextureFormat::R32Float, 64, 320, 256},
+        CopyShape{TextureFormat::Rgba32Float, 5, 1, 80},
+        CopyShape{TextureFormat::Rgba32Float, 1, 1, 16},
+    };
+    for (const auto& shape : shapes) {
+        const auto texture = device.create_texture2d(shape.width, shape.height, shape.format);
+        std::vector<std::byte> expected(shape.row_bytes * shape.height);
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            expected[i] = static_cast<std::byte>((i * 67 + shape.height + i / shape.row_bytes) % 256);
+        }
+        if (shape.format == TextureFormat::Rgba8Unorm || shape.format == TextureFormat::Rgba8Srgb) {
+            device.enqueue_upload(texture, LinearRgba8View(expected, shape.width, shape.height, 0, shape.row_bytes));
+        } else {
+            device.upload(texture, expected);
+        }
+        if (device.readback(texture) != expected) {
+            throw std::runtime_error("Trace-derived copy shape did not preserve all tightly packed row bytes");
+        }
+    }
+
+    const auto unsupported = static_cast<TextureFormat>(0xff);
+    expect_error<std::invalid_argument>([&] { (void)device.create_texture2d(1, 1, unsupported); },
+                                        "Accepted an unknown texture format");
+    const auto scalar = device.create_texture2d(1, 1, TextureFormat::R32Float);
+    const std::array<std::byte, 4> row{};
+    expect_error<std::invalid_argument>([&] { device.upload(scalar, LinearRgba8View(row, 1, 1, 0, 4)); },
+                                        "Accepted an RGBA8 view for a scalar float texture");
+    const auto rgba = device.create_rgba8_texture(1, 1, TextureUsage::RenderTarget);
+    expect_error<std::invalid_argument>([&] { device.blit(scalar, rgba); },
+                                        "Accepted a float texture in an RGBA8 blit");
+}
+
 void verify_blits(const project6::rhi::Device& device, const project6::rhi::Device& other) {
     using project6::rhi::BlitOptions;
     using project6::rhi::LinearRgba8View;
@@ -167,6 +215,7 @@ void verify(project6::rhi::Adapter adapter, bool validate) {
         throw std::runtime_error("Partial uploads failed to preserve untouched GPU bytes");
     }
     verify_texture(device, other);
+    verify_trace_copy_shapes(device);
     verify_blits(device, other);
     if (validate) {
         device.check_gpu_validation();
@@ -174,7 +223,7 @@ void verify(project6::rhi::Adapter adapter, bool validate) {
         std::cout << "D3D12 GPU-based validation reported no errors\n";
     }
     const auto& info = device.adapter_info();
-    std::wcout << L"Verified queued uploads, transfers, and four textured draws with descriptor and constant reuse on "
+    std::wcout << L"Verified queued uploads, five trace-derived copy shapes, and four textured draws on "
                << info.name << L" (PCI " << std::hex << info.vendor_id << L':' << info.device_id
                << L", subsystem " << info.subsystem_id << L", LUID 0x" << info.luid << std::dec
                << L", dedicated VRAM " << info.dedicated_video_memory / (1024 * 1024) << L" MiB)\n";

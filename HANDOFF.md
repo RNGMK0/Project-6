@@ -39,6 +39,8 @@ overwrites the CPU source after enqueue and checks the subsequent draws on both
 adapters. GPU validation and 20 repeated RTX runs passed.
 The typed texture replay test passes on WARP and RTX. It checks ordered
 captures, resource release before the fence, and recovery after a rejected command.
+Five trace-derived linear transfers pass on both adapters, including compact
+RGBA32 float readbacks. See `PROGRESS.md` for the fixture scope.
 The PE import inventory found five graphics imports in the local x64 image.
 Names and slot locations agree with `dumpbin`. The input hash was unchanged.
 Run `p6_pe_import_inventory <image.exe> --graphics` to repeat the inventory.
@@ -52,5 +54,5 @@ contracts independently. Keep console SDK
 material, game files, and extracts outside the repository.
 
 The active local checkout is `D:\Project 6\rhi` on `codex/rhi-continuation`,
-based on `rhi-constant-upload` at `7ded38c`. Continue with trace-derived copy
-fixtures and verified guest graphics contracts.
+based on `rhi-constant-upload` at `7ded38c`. Continue with native presentation
+and verified guest contracts for tiled resources and texture subregions.

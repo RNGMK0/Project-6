@@ -41,6 +41,13 @@ enum class TextureUsage {
     RenderTarget,
 };
 
+enum class TextureFormat {
+    Rgba8Unorm,
+    Rgba8Srgb,
+    R32Float,
+    Rgba32Float,
+};
+
 struct BlitOptions {
     std::array<float, 4> color_multiplier{1.0f, 1.0f, 1.0f, 1.0f};
 };
@@ -105,7 +112,9 @@ public:
     [[nodiscard]] std::vector<std::byte> readback(
         const Buffer& source, std::size_t offset, std::size_t bytes) const;
 
-    // One RGBA8 UNORM subresource. Readbacks return tightly packed CPU rows.
+    // One uncompressed 2D subresource. Readbacks return tightly packed CPU rows.
+    [[nodiscard]] Texture2D create_texture2d(std::uint32_t width, std::uint32_t height, TextureFormat format,
+                                             TextureUsage usage = TextureUsage::Sampled) const;
     [[nodiscard]] Texture2D create_rgba8_texture(
         std::uint32_t width, std::uint32_t height, TextureUsage usage = TextureUsage::Sampled) const;
     void upload(const Texture2D& destination, std::span<const std::byte> pixels) const;
@@ -125,6 +134,8 @@ private:
         const Buffer& buffer, std::size_t offset, std::size_t bytes) const;
     [[nodiscard]] const Texture2D::Resource& check_texture(const Texture2D& texture) const;
     void upload_texture(const Texture2D::Resource& texture, const LinearRgba8View& pixels, bool synchronous) const;
+    void upload_texture_rows(const Texture2D::Resource& texture, const std::byte* pixels,
+                             std::size_t pitch, bool synchronous) const;
 
     std::shared_ptr<State> state_;
 };
