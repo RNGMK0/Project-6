@@ -147,7 +147,7 @@ hardware.
   staging fallback, evicts cold heaps under a 2 MiB simulated budget, promotes on reuse with
   byte-exact contents, and checks placed-block reclamation on destruction.
 
-- **XMem UMA adaptation (`project6_scarlett_abi`)**: `ScarlettRhiBridge` gained a typed XMem layer
+- **`820f760` (`project6_scarlett_abi`)**: `ScarlettRhiBridge` gained a typed XMem layer
   (`xmem_virtual_alloc`/`free`, `xmem_allocate_physical_pages`/`free`, `xmem_map_physical_pages`/
   `unmap`, `xmem_write_mapped`/`read_mapped`, `xmem_lock_pages`/`unlock_pages`, `xmem_flush_pages`,
   `xmem_working_set_statistics`, `xmem_trim_to_budget`) in

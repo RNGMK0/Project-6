@@ -55,7 +55,7 @@ ctest --test-dir build-strict -C Release --output-on-failure
 8. `cc017aa` — `feat(rhi): add D32Float depth clear, R9G9B9E5/R32Uint reinterpret copies, and ID3D12PipelineLibrary cache`
 9. `16baf13` — `feat(scarlett_abi): add Depth+UAV twin sync, written_as=42 reinterpret bridge, and 0xDCE7 shader cache`
 10. `d3d1569` — `feat(rhi): add async copy queue, bounded staging ring, placed-heap residency, and VRAM budget trimming`
-11. XMem adaptation — `feat(scarlett_abi): back the XMem layer with the native staging ring, placed heaps, residency and budget trim`
+11. `820f760` — `feat(scarlett_abi): back the XMem layer with the native staging ring, placed heaps, residency and budget trim`
 
 ## Key reverse-engineering findings (target `game_scarlett_master.exe`)
 
