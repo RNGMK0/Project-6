@@ -179,6 +179,33 @@ hardware.
   path and the staged/capped transfer, and aligned CRT alloc/free with 2 MiB alignment, exact heap
   return, arena VA reuse and double-free rejection.
 
+- **Native memory workstream (`native-memory`, worktree `D:\Project 6\rhi-memory`)**: the memory
+  layer below Codex's integration boundary was audited and hardened, and the host memory contracts
+  were made explicit. See [HANDOFF_MEMORY.md](HANDOFF_MEMORY.md) and
+  [MEMORY_ARCHITECTURE.md](docs/MEMORY_ARCHITECTURE.md) §5–§6.
+  - **Correctness fixes with regression tests**: the destruction path no longer shares the auto-reset
+    fence event with a blocked submitting thread (and its wait gives up on device removal); a failed
+    `CreatePlacedResource` now returns its suballocated range instead of leaking it; heap chunks are
+    rounded to the 64 KiB placement alignment and an allocation larger than the default chunk gets a
+    dedicated chunk instead of escaping the pool; `HeapSuballocator::free` rejects double, overlapping,
+    out-of-chunk and unmapped frees instead of corrupting the free list; chunk index overflow is
+    guarded; the deferred-free list is reclaimed on release and on statistics; reported local usage
+    now covers the persistent staging ring; the mip-tail clamp no longer underflows for single-mip
+    entries.
+  - **Allocator**: address-ordered best fit over 64 KiB-aligned `ID3D12Heap` chunks with coalescing
+    free, per-chunk and aggregate free/largest-free-block statistics and an empty-chunk count, all
+    surfaced through `MemoryStats`.
+  - **Memory contracts**: `project6::memory::CpuOwnedMemory` (VirtualAlloc reservation, arbitrary
+    power-of-two alignment, optional `PAGE_GUARD` overrun page) for engine memory that genuinely needs
+    a dereferenceable CPU pointer, `DirtyRegionTracker`, and `Device::create_mapped_upload_buffer` /
+    `create_mapped_readback_buffer` / `readback(MappedBuffer)` for persistent CPU visibility. No CPU
+    mirror of GPU-local memory and no fabricated CPU-side GPU addresses.
+  - **Verification**: clean `/W4 /WX /EHsc /GR` Release build; `ctest -C Release` **15/15** on WARP
+    (2.76 s) with the extended `rhi.warp.memory_manager`; `rhi_memory_manager_test --hardware
+    --validate` and `p6_scarlett_abi_test --hardware --validate` passed on the RTX 3050 Laptop with
+    GPU-based validation. No new timing measurements were taken on this branch, so no speedup is
+    claimed.
+
 ### Latest clean strict verification (`/W4 /WX /EHsc /GR`)
 
 - Fresh configure + Release build from scratch in a clean directory with `/W4 /WX /EHsc /GR`: succeeded.

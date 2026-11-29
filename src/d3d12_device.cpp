@@ -1,6 +1,7 @@
 #include "project6/rhi.hpp"
 #include "project6/constant_ring.hpp"
 #include "project6/d3d12_root_signature.hpp"
+#include "project6/memory_contracts.hpp"
 #include "project6/vram_manager.hpp"
 #include "d3d12_descriptor_slots.hpp"
 
@@ -505,6 +506,11 @@ struct Device::State {
     ComPtr<ID3D12CommandQueue> copy_queue;
     ComPtr<ID3D12Fence> copy_queue_fence;
     FenceEvent copy_event;
+    // The destruction path runs outside queue_mutex. It must never share the auto-reset event that a
+    // submitting thread is blocked on, otherwise one signal wakes only one of the two waiters and
+    // the other waits forever.
+    FenceEvent retire_event;
+    FenceEvent retire_copy_event;
     mutable std::mutex copy_mutex;
     UINT64 copy_sequence = 0;
     HRESULT copy_error = S_OK;
@@ -716,19 +722,37 @@ struct Device::State {
 
     // Destructor path: the submitting queue may still reference this resource, and an evicted
     // resource has to be resident again before the last reference is released.
+    // Bounded wait that also gives up when the device is removed, so a destructor can never block
+    // forever on a fence that will never be signalled.
+    bool wait_for_retirement(ID3D12Fence& retire_fence, UINT64 value, HANDLE event_handle) noexcept {
+        if (FAILED(retire_fence.SetEventOnCompletion(value, event_handle))) {
+            return false;
+        }
+        for (;;) {
+            const auto status = WaitForSingleObject(event_handle, 1000);
+            if (status == WAIT_OBJECT_0) {
+                return true;
+            }
+            if (status != WAIT_TIMEOUT || retire_fence.GetCompletedValue() >= value) {
+                return status == WAIT_TIMEOUT;
+            }
+            if (FAILED(device->GetDeviceRemovedReason())) {
+                return false;
+            }
+        }
+    }
+
     void retire_resource(std::uint64_t vram_id, UINT64 direct_fence, UINT64 copy_fence) noexcept {
         if (!device || FAILED(device->GetDeviceRemovedReason())) {
             return;
         }
         if (copy_fence != 0ULL && copy_queue_fence && copy_queue_fence->GetCompletedValue() < copy_fence &&
-            SUCCEEDED(copy_error) && copy_event.handle) {
-            (void)copy_queue_fence->SetEventOnCompletion(copy_fence, copy_event.handle);
-            (void)WaitForSingleObject(copy_event.handle, INFINITE);
+            SUCCEEDED(copy_error) && retire_copy_event.handle) {
+            (void)wait_for_retirement(*copy_queue_fence.Get(), copy_fence, retire_copy_event.handle);
         }
         if (direct_fence != 0ULL && fence && fence->GetCompletedValue() < direct_fence &&
-            SUCCEEDED(queue_error) && event.handle) {
-            (void)fence->SetEventOnCompletion(direct_fence, event.handle);
-            (void)WaitForSingleObject(event.handle, INFINITE);
+            SUCCEEDED(queue_error) && retire_event.handle) {
+            (void)wait_for_retirement(*fence.Get(), direct_fence, retire_event.handle);
         }
         if (vram_id == 0ULL) {
             return;
@@ -793,16 +817,27 @@ struct Device::State {
         out_vram_id = next_vram_id++;
         reclaim_deferred_blocks_locked();
 
-        if (device_options.enable_heap_suballocation && alloc_info.SizeInBytes <= suballocator.default_chunk_bytes()) {
+        if (device_options.enable_heap_suballocation) {
             auto block = suballocator.try_allocate(kind, alloc_info.SizeInBytes, alignment);
             if (!block.has_value()) {
-                const UINT64 chunk_size = suballocator.default_chunk_bytes();
+                // A dedicated chunk serves an allocation larger than the default chunk just as well
+                // as a committed resource, and keeps it evictable with the rest of the pool. Heap
+                // SizeInBytes must be a multiple of the placement alignment.
+                constexpr std::uint64_t placement_alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+                const std::uint64_t requested = std::max(alloc_info.SizeInBytes, suballocator.default_chunk_bytes());
+                if (requested > (std::numeric_limits<std::uint64_t>::max)() - (placement_alignment - 1ULL)) {
+                    throw std::overflow_error("VRAM heap chunk size overflows the 64-bit heap range");
+                }
+                const std::uint64_t chunk_size = (requested + placement_alignment - 1ULL) & ~(placement_alignment - 1ULL);
+                if (chunk_size == 0ULL) {
+                    throw std::overflow_error("VRAM heap chunk size rounds to zero");
+                }
                 D3D12_HEAP_DESC hd{};
                 hd.SizeInBytes = chunk_size;
                 hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
                 hd.Properties.CreationNodeMask = 1;
                 hd.Properties.VisibleNodeMask = 1;
-                hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+                hd.Alignment = placement_alignment;
                 hd.Flags = heap_flags_for(kind, heap_tier);
                 ComPtr<ID3D12Heap> heap;
                 check(device->CreateHeap(&hd, IID_PPV_ARGS(heap.GetAddressOf())), "CreateHeap for VRAM suballocation");
@@ -813,10 +848,16 @@ struct Device::State {
             if (block.has_value()) {
                 out_block = *block;
                 ComPtr<ID3D12Resource> resource;
-                check(device->CreatePlacedResource(
-                          backing_heaps[block->heap_index].heap.Get(), block->offset, &desc,
-                          initial_state, clear_value, IID_PPV_ARGS(resource.GetAddressOf())),
-                      "CreatePlacedResource");
+                const auto placed = device->CreatePlacedResource(
+                    backing_heaps[block->heap_index].heap.Get(), block->offset, &desc,
+                    initial_state, clear_value, IID_PPV_ARGS(resource.GetAddressOf()));
+                if (FAILED(placed)) {
+                    // Partial allocation: return the range before reporting the failure, so a failed
+                    // placement cannot permanently consume heap space or leak the chunk.
+                    suballocator.free(*block);
+                    out_block = {};
+                    check(placed, "CreatePlacedResource");
+                }
                 residency.register_resource(ResidencyEntry{
                     out_vram_id, block->heap_index, kind, alloc_info.SizeInBytes,
                     frame_index.load(), mip_levels, 0U, (kind == HeapKind::RtDsTextures), true});
@@ -850,6 +891,8 @@ struct Device::State {
             } else {
                 deferred_block_frees.push_back(DeferredBlockFree{block, direct_dep_fence, copy_dep_fence});
             }
+            // Bound the deferred-free list: anything already complete goes back immediately.
+            reclaim_deferred_blocks_locked();
         }
     }
 
@@ -1470,6 +1513,33 @@ struct Device::WindowSurface::Resource {
     std::uint32_t height;
 };
 
+struct Device::MappedBuffer::Resource {
+    std::shared_ptr<State> owner;
+    ComPtr<ID3D12Resource> resource;
+    std::size_t size = 0;
+    bool upload = true;
+    std::byte* mapped = nullptr;
+    mutable std::mutex mutex;
+    mutable project6::memory::DirtyRegionTracker dirty;
+    mutable std::uint64_t flush_generation = 0;
+
+    ~Resource() {
+        if (!resource) {
+            return;
+        }
+        // A persistent map must be released before the resource; UPLOAD mappings declare that the
+        // CPU wrote the whole buffer, READBACK mappings declare that the CPU wrote nothing.
+        if (!upload) {
+            const D3D12_RANGE no_writes{0, 0};
+            (void)resource->Unmap(0, &no_writes);
+        } else {
+            (void)resource->Unmap(0, nullptr);
+        }
+        mapped = nullptr;
+        resource.Reset();
+    }
+};
+
 Device::Buffer::Buffer(std::unique_ptr<Resource> resource) : resource_(std::move(resource)) {}
 Device::Buffer::Buffer(Buffer&&) noexcept = default;
 Device::Buffer& Device::Buffer::operator=(Buffer&&) noexcept = default;
@@ -1488,6 +1558,93 @@ Device::WindowSurface::WindowSurface(std::unique_ptr<Resource> resource) : resou
 Device::WindowSurface::WindowSurface(WindowSurface&&) noexcept = default;
 Device::WindowSurface& Device::WindowSurface::operator=(WindowSurface&&) noexcept = default;
 Device::WindowSurface::~WindowSurface() = default;
+
+Device::MappedBuffer::MappedBuffer(std::unique_ptr<Resource> resource) : resource_(std::move(resource)) {}
+Device::MappedBuffer::MappedBuffer(MappedBuffer&&) noexcept = default;
+Device::MappedBuffer& Device::MappedBuffer::operator=(MappedBuffer&&) noexcept = default;
+Device::MappedBuffer::~MappedBuffer() = default;
+
+std::size_t Device::MappedBuffer::size() const noexcept {
+    return resource_ ? resource_->size : 0U;
+}
+
+std::byte* Device::MappedBuffer::data() const noexcept {
+    return resource_ ? resource_->mapped : nullptr;
+}
+
+std::span<std::byte> Device::MappedBuffer::bytes() const noexcept {
+    return {data(), size()};
+}
+
+bool Device::MappedBuffer::persistent_upload() const noexcept {
+    return resource_ != nullptr && resource_->upload;
+}
+
+void Device::MappedBuffer::mark_dirty(std::size_t offset, std::size_t bytes) const {
+    if (!resource_) {
+        throw std::logic_error("MappedBuffer is empty");
+    }
+    if (!resource_->upload) {
+        throw std::logic_error("A readback mapping has no CPU writes to track");
+    }
+    const std::lock_guard lock(resource_->mutex);
+    resource_->dirty.mark(offset, bytes, resource_->size);
+}
+
+void Device::MappedBuffer::mark_all_dirty() const {
+    if (!resource_) {
+        throw std::logic_error("MappedBuffer is empty");
+    }
+    if (!resource_->upload) {
+        throw std::logic_error("A readback mapping has no CPU writes to track");
+    }
+    const std::lock_guard lock(resource_->mutex);
+    resource_->dirty.mark_all(resource_->size);
+}
+
+std::size_t Device::MappedBuffer::pending_dirty_bytes() const noexcept {
+    if (!resource_) {
+        return 0U;
+    }
+    const std::lock_guard lock(resource_->mutex);
+    return resource_->dirty.dirty_bytes();
+}
+
+std::size_t Device::MappedBuffer::lowest_dirty_offset() const noexcept {
+    if (!resource_) {
+        return 0U;
+    }
+    const std::lock_guard lock(resource_->mutex);
+    return resource_->dirty.lowest_offset();
+}
+
+std::size_t Device::MappedBuffer::highest_dirty_offset() const noexcept {
+    if (!resource_) {
+        return 0U;
+    }
+    const std::lock_guard lock(resource_->mutex);
+    return resource_->dirty.highest_offset();
+}
+
+std::uint64_t Device::MappedBuffer::flush() const {
+    if (!resource_) {
+        throw std::logic_error("MappedBuffer is empty");
+    }
+    const std::lock_guard lock(resource_->mutex);
+    if (!resource_->dirty.empty()) {
+        resource_->dirty.clear();
+        ++resource_->flush_generation;
+    }
+    return resource_->flush_generation;
+}
+
+std::uint64_t Device::MappedBuffer::flush_generation() const noexcept {
+    if (!resource_) {
+        return 0U;
+    }
+    const std::lock_guard lock(resource_->mutex);
+    return resource_->flush_generation;
+}
 
 Device::Device(Adapter adapter) : state_(std::make_shared<State>(adapter)) {}
 Device::Device(Adapter adapter, std::span<const std::byte> initial_pipeline_cache)
@@ -1670,6 +1827,71 @@ std::vector<std::byte> Device::readback(const Buffer& source, std::size_t offset
     const D3D12_RANGE read{0, bytes};
     void* mapped = nullptr;
     check(staging->Map(0, &read, &mapped), "Map readback buffer");
+    std::memcpy(result.data(), mapped, bytes);
+    const D3D12_RANGE no_writes{0, 0};
+    staging->Unmap(0, &no_writes);
+    return result;
+}
+
+Device::MappedBuffer Device::create_mapped_upload_buffer(std::size_t bytes) const {
+    if (bytes == 0U) {
+        throw std::invalid_argument("A mapped upload buffer requires a nonzero size");
+    }
+    auto resource = std::make_unique<MappedBuffer::Resource>();
+    resource->owner = state_;
+    resource->size = bytes;
+    resource->upload = true;
+    resource->resource = state_->allocate_buffer(
+        bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    const D3D12_RANGE no_reads{0, 0};
+    void* mapped = nullptr;
+    check(resource->resource->Map(0, &no_reads, &mapped), "Map persistent upload buffer");
+    resource->mapped = static_cast<std::byte*>(mapped);
+    return MappedBuffer(std::move(resource));
+}
+
+Device::MappedBuffer Device::create_mapped_readback_buffer(std::size_t bytes) const {
+    if (bytes == 0U) {
+        throw std::invalid_argument("A mapped readback buffer requires a nonzero size");
+    }
+    auto resource = std::make_unique<MappedBuffer::Resource>();
+    resource->owner = state_;
+    resource->size = bytes;
+    resource->upload = false;
+    resource->resource = state_->allocate_buffer(
+        bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    const D3D12_RANGE read{0, bytes};
+    void* mapped = nullptr;
+    check(resource->resource->Map(0, &read, &mapped), "Map persistent readback buffer");
+    resource->mapped = static_cast<std::byte*>(mapped);
+    return MappedBuffer(std::move(resource));
+}
+
+std::vector<std::byte> Device::readback(const MappedBuffer& source, std::size_t offset, std::size_t bytes) const {
+    if (!source.resource_ || source.resource_->owner != state_) {
+        throw std::invalid_argument("MappedBuffer does not belong to this RHI device");
+    }
+    const auto& resource = *source.resource_;
+    if (bytes == 0U || offset > resource.size || bytes > resource.size - offset) {
+        throw std::out_of_range("Mapped buffer read range is empty or out of bounds");
+    }
+    std::vector<std::byte> result(bytes);
+    if (!resource.upload) {
+        // READBACK memory is CPU-visible only after the copy that produced it retired.
+        state_->wait_idle();
+        const std::lock_guard lock(resource.mutex);
+        std::memcpy(result.data(), resource.mapped + offset, bytes);
+        return result;
+    }
+    // Copy what the GPU reads through the COPY queue into READBACK memory, then read that.
+    const auto staging = state_->allocate_buffer(
+        bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    state_->submit_transfer(resource.resource, staging, [&](ID3D12GraphicsCommandList* list) {
+        list->CopyBufferRegion(staging.Get(), 0, resource.resource.Get(), offset, bytes);
+    });
+    const D3D12_RANGE read{0, bytes};
+    void* mapped = nullptr;
+    check(staging->Map(0, &read, &mapped), "Map mapped-buffer readback staging");
     std::memcpy(result.data(), mapped, bytes);
     const D3D12_RANGE no_writes{0, 0};
     staging->Unmap(0, &no_writes);
@@ -2281,9 +2503,14 @@ MemoryStats Device::memory_stats() const {
     if (state_->copy_queue_fence && state_->staging_ring) {
         state_->staging_ring->retire(state_->copy_queue_fence->GetCompletedValue());
     }
+    state_->reclaim_deferred_blocks_locked();
+    // The persistent UPLOAD staging ring is local video memory too; DXGI already counts it, but a
+    // WARP or freshly created device may not report it yet, so never report less than we hold.
+    const std::uint64_t ring_bytes = state_->staging_ring ? state_->staging_ring->capacity() : 0ULL;
     MemoryStats stats;
     stats.local_budget_bytes = state_->budget_override.load() > 0ULL ? state_->budget_override.load() : local.budget_bytes;
-    stats.local_usage_bytes = std::max(local.usage_bytes, state_->total_tracked_resident_bytes_locked());
+    stats.local_usage_bytes =
+        std::max(local.usage_bytes, state_->total_tracked_resident_bytes_locked() + ring_bytes);
     if (state_->staging_ring) {
         stats.staging_ring_capacity_bytes = state_->staging_ring->capacity();
         stats.staging_ring_used_bytes = state_->staging_ring->used_bytes();
@@ -2296,6 +2523,9 @@ MemoryStats Device::memory_stats() const {
     stats.heap_chunk_count = state_->suballocator.chunk_count();
     stats.heap_allocated_bytes = state_->suballocator.total_allocated_bytes();
     stats.heap_capacity_bytes = state_->suballocator.total_chunk_bytes();
+    stats.heap_free_bytes = state_->suballocator.total_free_bytes();
+    stats.heap_largest_free_block_bytes = state_->suballocator.largest_free_block_bytes();
+    stats.empty_heap_chunk_count = state_->suballocator.empty_chunk_count();
     stats.placed_resource_count = state_->suballocator.live_allocation_count();
     stats.resident_resource_count = state_->residency.resident_count();
     stats.evicted_resource_count = state_->residency.evicted_count();

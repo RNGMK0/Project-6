@@ -67,7 +67,8 @@ endif()
 
 if(WIN32)
     add_library(project6_rhi STATIC src/d3d12_device.cpp src/d3d12_descriptor_slots.cpp
-                                    src/d3d12_root_signature.cpp src/texture_replay.cpp)
+                                    src/d3d12_root_signature.cpp src/memory_contracts.cpp
+                                    src/texture_replay.cpp)
     target_include_directories(project6_rhi PUBLIC include)
     target_compile_features(project6_rhi PUBLIC cxx_std_20)
     target_compile_definitions(project6_rhi PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -111,6 +112,7 @@ if(WIN32)
         add_test(NAME rhi.warp.correctness COMMAND rhi_correctness_test --warp)
 
         add_executable(rhi_memory_manager_test tests/memory_manager.cpp)
+        target_compile_definitions(rhi_memory_manager_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
         target_link_libraries(rhi_memory_manager_test PRIVATE project6_rhi)
         add_test(NAME rhi.warp.memory_manager COMMAND rhi_memory_manager_test --warp)
 

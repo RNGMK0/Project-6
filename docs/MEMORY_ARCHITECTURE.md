@@ -137,3 +137,98 @@ a guest address space: tools memory requires `xmem_tools_working_set_bytes` and 
 require `xmem_arena_base`/`xmem_arena_span`. Unconfigured calls raise explicit `std::logic_error`s
 instead of fabricating addresses, zeroed statistics or fake success. See
 [RAGE_NON_RHI_DEPENDENCIES.md](RAGE_NON_RHI_DEPENDENCIES.md) §2.
+
+---
+
+## 5. Native memory contracts and the interfaces Codex should use (Milestone 1/2)
+
+The bridge and the device now classify every engine allocation before it reaches D3D12. The
+classification is deliberately small, and each entry is backed by exactly one mechanism:
+
+| Contract | Engine requirement | Interface | Backing |
+| --- | --- | --- | --- |
+| `MemoryContract::CpuOwned` | The engine dereferences the pointer directly; the GPU never reads it (CRT pools, engine metadata, devkit tools working set). | `project6::memory::CpuOwnedMemory` | One `VirtualAlloc` reservation with a committed window on the requested alignment (page granularity, 64 KiB default, arbitrary power-of-two up to the reservation), optional trailing `PAGE_GUARD` page. Real host addresses only; no GPU virtual address is invented. |
+| `MemoryContract::GpuLocal` | GPU-only storage: render targets, depth, sampled textures, vertex/index/constant data that is uploaded rather than written in place. | `Device::create_buffer`, `Device::create_texture2d`, `Device::create_rgba8_texture` | `D3D12_HEAP_TYPE_DEFAULT`, placed in budget-tracked 64 KiB-aligned heap chunks through the single `HeapSuballocator`. |
+| `MemoryContract::Upload` | Transient CPU-to-GPU bytes with a known size and lifetime. | `Device::upload`, `Device::enqueue_upload` | The one bounded persistent `UPLOAD` staging ring on the dedicated COPY queue; oversized single transfers fall back to one committed upload buffer and are counted in `MemoryStats::staging_fallback_allocations`. |
+| `MemoryContract::Readback` | GPU-to-CPU bytes that are only valid after an explicit wait. | `Device::readback`, `Device::wait_fence`, `Device::wait_idle` | Transient `READBACK` heap buffers, or a persistent `create_mapped_readback_buffer` mapping read in place after a drain. |
+| `MemoryContract::PersistentMapped` | A bounded GPU-visible buffer the engine rewrites across frames. | `Device::create_mapped_upload_buffer` -> `MappedBuffer` | One committed `UPLOAD` heap resource with one persistent map. `mark_dirty`/`flush` record which bytes changed; nothing is copied and no GPU-local shadow exists. |
+
+There is intentionally **no** contract for a permanent CPU mirror of GPU-local memory. Nothing
+verified in the title requires one, and providing it would double VRAM use on a 4 GB budget.
+
+### Rules for the runtime integration module
+
+1. **Guest CPU pointers must point at host pages.** A `GuestCpuAddress` handed back to the engine may
+   only be derived from `CpuOwnedMemory::data()`, or from the guest VA arena whose bytes are committed
+   through the suballocator (`xmem_*` in `ScarlettRhiBridge`). Never return a D3D12 resource GPU
+   virtual address as a CPU pointer.
+2. **Never write through a `DEFAULT` resource.** Dynamic constants, transient vertex/index data and
+   streamed texture payloads go through `upload`/`enqueue_upload` or a `MappedBuffer`.
+3. **Order writes before submissions.** For `MappedBuffer`: write through `data()`, call `mark_dirty`
+   for the written range, `flush()` (which observes and clears the ranges and returns a new
+   generation), then submit the queue work that reads it. The GPU sees upload-heap bytes directly;
+   the flush is bookkeeping, not a copy, so the submission is what makes the ordering true.
+4. **Read only after a fence.** `MappedBuffer` readback mappings and `Device::readback` are valid only
+   after `wait_fence(value)`/`wait_idle()` observed the producing copy. `readback(MappedBuffer)`
+   performs that wait for you.
+5. **Keep mapped lifetime explicit.** `MappedBuffer` is move-only and unmaps in its destructor. Do not
+   cache a `data()` pointer past the object's lifetime, and do not keep a persistent mapping for a
+   one-shot upload when the ring already has a slice.
+6. **Threading.** `Device` entry points and resource state fields are not internally locked against
+   concurrent callers; `ScarlettRhiBridge` serializes its own use under one mutex. The atomics in
+   `MemoryStats` are the only concurrently readable device state.
+7. **Budget.** Call `trim_vram_to_budget` (or `xmem_trim_to_budget`) on the same thread that submits
+   work. Pinned resources (`set_texture_pinned`/`set_buffer_pinned`, `xmem_lock_pages`) stay resident.
+
+### Correctness fixes landed with these interfaces (Milestone 1)
+
+Confirmed and fixed in this branch:
+
+- **Fence-event sharing across the destruction path.** A resource destructor waited on the same
+  auto-reset `HANDLE` that a submitting thread was blocked on, so one signal woke only one waiter and
+  the other could block forever. Retirement now uses dedicated events and a bounded wait that gives up
+  when the device is removed.
+- **Partial allocation failure leaked heap space.** `CreatePlacedResource` failing after a successful
+  suballocation left the range marked live forever. The range is now returned before the error
+  propagates.
+- **Heap chunk geometry.** Chunk size is rounded to `D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`
+  (64 KiB) instead of passing a user-specified, possibly unaligned `heap_chunk_bytes` straight to
+  `CreateHeap`, and an allocation larger than the default chunk now gets a dedicated chunk sized to it
+  instead of escaping the pool.
+- **Double free / overlapping free corrupted the free list.** `HeapSuballocator::free` now rejects a
+  bogus chunk index, a range outside its chunk, accounting that does not cover the block, and a range
+  that overlaps an already-free range. Previously a double free inserted a duplicate range and the
+  next two allocations could receive the same bytes.
+- **Chunk index overflow.** `add_chunk` throws instead of wrapping the 32-bit `heap_index`.
+- **Unbounded deferred-free list.** Completed deferred heap frees are reclaimed on release and when
+  statistics are read, not only on the next allocation.
+- **Budget under-reporting.** `MemoryStats::local_usage_bytes` now covers the persistent staging ring,
+  so a device whose DXGI counters have not caught up cannot report less local memory than it holds.
+- **Mip-tail clamp underflow.** `set_first_resident_mip` no longer wraps `mip_levels - 1` for
+  single-subresource entries.
+
+Audited and found already correct, so unchanged: copy-queue to direct-queue fence ordering
+(`Queue::Wait` on the exact copy value, only when the consuming resource needs it), copy-slot and
+descriptor-slot resource retention, the bounded shader LRU and transfer log, placed RT/DS
+initialization before first use, and the XMem G3 arena rollback. No performance claim is made here:
+the allocator change is a placement policy, and this branch records no new timing measurements.
+
+## 6. GPU heap allocator (Milestone 3, current state)
+
+`HeapSuballocator` is an address-ordered **best-fit** allocator over 64 KiB-aligned `ID3D12Heap`
+chunks, one chunk set per `HeapKind`:
+
+- placement chooses the free range with the least leftover, breaking ties by lowest address, so a
+  multi-megabyte texture does not split the only range large enough for a later streaming allocation;
+- free coalesces with both neighbours, and rejects anything that is not a live allocation;
+- chunk capacity, allocated, free and largest-free-block bytes are reported per chunk and in
+  aggregate, plus an empty-chunk count that identifies recyclable chunks;
+- `MemoryStats` exposes `heap_capacity_bytes`, `heap_allocated_bytes`, `heap_free_bytes`,
+  `heap_largest_free_block_bytes` and `empty_heap_chunk_count`, and
+  `heap_allocated_bytes + heap_free_bytes == heap_capacity_bytes` holds by construction (the device
+  test asserts it).
+
+Still open for this allocator: returning empty chunks to the driver once the backend can prove no
+resource references them, and growing a chunk set from a size class rather than the fixed default.
+Both need a retirement/quiescence proof for placed resources and are left explicit rather than
+approximated.

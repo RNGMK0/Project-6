@@ -67,6 +67,9 @@ struct MemoryStats {
     std::size_t heap_chunk_count = 0;
     std::uint64_t heap_allocated_bytes = 0;
     std::uint64_t heap_capacity_bytes = 0;
+    std::uint64_t heap_free_bytes = 0;
+    std::uint64_t heap_largest_free_block_bytes = 0;
+    std::size_t empty_heap_chunk_count = 0;
     std::size_t placed_resource_count = 0;
     std::size_t resident_resource_count = 0;
     std::size_t evicted_resource_count = 0;
@@ -173,6 +176,48 @@ public:
         std::unique_ptr<Resource> resource_;
     };
 
+    /// A bounded GPU-visible buffer with one persistent CPU pointer, for engine memory that is
+    /// rewritten every frame and cannot be re-staged through the ring on every write.
+    ///
+    /// An upload mapping is in the UPLOAD heap: the CPU writes through `data()` and the GPU reads
+    /// the same bytes after the queue that consumes them is submitted. There is no copy and no GPU
+    /// virtual address pretending to be a CPU pointer. Writes are recorded per range so a caller
+    /// can upload only what changed; `flush` reports the coalesced dirty extent and the generation
+    /// at which it was observed. A readback mapping is in the READBACK heap and is only valid to
+    /// read after `Device::wait_fence`/`wait_idle` observed the copy that produced it.
+    class MappedBuffer {
+    public:
+        MappedBuffer(MappedBuffer&&) noexcept;
+        MappedBuffer& operator=(MappedBuffer&&) noexcept;
+        ~MappedBuffer();
+
+        [[nodiscard]] std::size_t size() const noexcept;
+        /// The persistent CPU pointer. Never null for a live mapped buffer.
+        [[nodiscard]] std::byte* data() const noexcept;
+        [[nodiscard]] std::span<std::byte> bytes() const noexcept;
+        [[nodiscard]] bool persistent_upload() const noexcept;
+        /// Records that `[offset, offset + bytes)` was written by the CPU. Throws if the range
+        /// exceeds the buffer; a zero-length range is a no-op.
+        void mark_dirty(std::size_t offset, std::size_t bytes) const;
+        void mark_all_dirty() const;
+        /// Bytes whose writes are not yet reported as flushed.
+        [[nodiscard]] std::size_t pending_dirty_bytes() const noexcept;
+        [[nodiscard]] std::size_t lowest_dirty_offset() const noexcept;
+        [[nodiscard]] std::size_t highest_dirty_offset() const noexcept;
+        /// Observes the pending dirty ranges, clears them, and returns the new flush generation.
+        /// D3D12 upload memory is already GPU-visible, so this is a bookkeeping barrier, not a
+        /// copy; the caller must still order the write before the submission that reads it.
+        [[nodiscard]] std::uint64_t flush() const;
+        [[nodiscard]] std::uint64_t flush_generation() const noexcept;
+
+    private:
+        friend class Device;
+        struct Resource;
+
+        explicit MappedBuffer(std::unique_ptr<Resource> resource);
+        std::unique_ptr<Resource> resource_;
+    };
+
     explicit Device(Adapter adapter = Adapter::Hardware);
     Device(Adapter adapter, std::span<const std::byte> initial_pipeline_cache);
     Device(Adapter adapter, const DeviceOptions& options,
@@ -200,6 +245,15 @@ public:
 
     // Fresh buffers have unspecified contents until initialized by upload().
     [[nodiscard]] Buffer create_buffer(std::size_t bytes) const;
+
+    // Persistent CPU visibility (engine dynamic buffers). One committed upload/readback resource,
+    // one persistent map, no CPU shadow of GPU-local memory.
+    [[nodiscard]] MappedBuffer create_mapped_upload_buffer(std::size_t bytes) const;
+    [[nodiscard]] MappedBuffer create_mapped_readback_buffer(std::size_t bytes) const;
+    // Reads a mapped upload buffer the way the GPU sees it: staged through a READBACK copy on the
+    // dedicated COPY queue and waited on. A mapped readback buffer is read in place after a drain.
+    [[nodiscard]] std::vector<std::byte> readback(
+        const MappedBuffer& source, std::size_t offset, std::size_t bytes) const;
 
     // Synchronous transfers block the caller only for their own copy fence;
     // enqueue_upload submits asynchronously on the dedicated D3D12 COPY queue using the staging ring.

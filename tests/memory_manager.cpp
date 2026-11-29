@@ -1,13 +1,18 @@
+#include "project6/memory_contracts.hpp"
 #include "project6/rhi.hpp"
 #include "project6/vram_manager.hpp"
+
+#include <windows.h>
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -18,6 +23,16 @@ void require(bool cond, const char* msg) {
     if (!cond) {
         throw std::runtime_error(msg);
     }
+}
+
+template <typename Fn>
+void require_throws(const char* msg, Fn&& fn) {
+    try {
+        fn();
+    } catch (const std::exception&) {
+        return;
+    }
+    throw std::runtime_error(msg);
 }
 
 void test_portable_vram_structures() {
@@ -57,6 +72,176 @@ void test_portable_vram_structures() {
     auto full = sub.try_allocate(HeapKind::NonRtDsTextures, 1024ULL * 1024ULL, 65536ULL);
     require(full.has_value() && full->offset == 0ULL,
             "Coalescing free-list failed to merge adjacent freed blocks");
+}
+
+void test_heap_allocator_hardening() {
+    // 1. Best fit preserves an exactly-sized range instead of eating the first larger one.
+    HeapSuballocator fit(5ULL * 1024ULL * 1024ULL);
+    (void)fit.add_chunk(HeapKind::Buffers, 5ULL * 1024ULL * 1024ULL);
+    const auto a = fit.try_allocate(HeapKind::Buffers, 2ULL * 1024ULL * 1024ULL, 65536ULL);
+    const auto b = fit.try_allocate(HeapKind::Buffers, 2ULL * 1024ULL * 1024ULL, 65536ULL);
+    const auto c = fit.try_allocate(HeapKind::Buffers, 1ULL * 1024ULL * 1024ULL, 65536ULL);
+    require(a && b && c, "Best-fit setup allocations failed");
+    require(c->offset == 4ULL * 1024ULL * 1024ULL, "Best-fit setup offsets mismatch");
+    fit.free(*a);  // frees [0, 2 MiB)
+    fit.free(*c);  // frees [4 MiB, 5 MiB)
+    const auto pick = fit.try_allocate(HeapKind::Buffers, 1ULL * 1024ULL * 1024ULL, 65536ULL);
+    require(pick.has_value() && pick->offset == 4ULL * 1024ULL * 1024ULL,
+            "Address-ordered best fit must choose the exactly-sized range, not the first larger one");
+    require(fit.chunk_free_bytes(0U) == 2ULL * 1024ULL * 1024ULL &&
+                fit.chunk_largest_free_bytes(0U) == 2ULL * 1024ULL * 1024ULL,
+            "Per-chunk free statistics mismatch after best-fit placement");
+    require(fit.total_free_bytes() == 2ULL * 1024ULL * 1024ULL &&
+                fit.largest_free_block_bytes() == 2ULL * 1024ULL * 1024ULL &&
+                fit.empty_chunk_count() == 0U,
+            "Aggregate free statistics mismatch");
+
+    // 2. Double free, overlapping free, out-of-chunk free and a bogus heap index are all rejected
+    //    instead of corrupting the free list (which would hand live bytes to two resources).
+    HeapSuballocator sub(1024ULL * 1024ULL);
+    (void)sub.add_chunk(HeapKind::Buffers, 1024ULL * 1024ULL);
+    const auto first = sub.try_allocate(HeapKind::Buffers, 65536ULL, 65536ULL);
+    const auto second = sub.try_allocate(HeapKind::Buffers, 65536ULL, 65536ULL);
+    require(first && second, "Hardening setup allocations failed");
+    const auto free_before = sub.total_free_bytes();
+    const auto allocated_before = sub.total_allocated_bytes();
+    sub.free(*first);
+    require_throws("HeapSuballocator accepted a double free", [&] { sub.free(*first); });
+    require_throws("HeapSuballocator accepted a partially overlapping free", [&] {
+        sub.free(SuballocationBlock{first->heap_index, first->offset + 32768ULL, 65536ULL});
+    });
+    require_throws("HeapSuballocator accepted a free past the chunk end", [&] {
+        sub.free(SuballocationBlock{first->heap_index, 1024ULL * 1024ULL - 4096ULL, 8192ULL});
+    });
+    require_throws("HeapSuballocator accepted an unknown heap chunk index", [&] {
+        sub.free(SuballocationBlock{first->heap_index + 7U, 0ULL, 4096ULL});
+    });
+    require(sub.total_free_bytes() == free_before + 65536ULL &&
+                sub.total_allocated_bytes() == allocated_before - 65536ULL &&
+                sub.live_allocation_count() == 1U,
+            "Rejected frees must leave the allocator accounting untouched");
+    sub.free(*second);
+    require(sub.live_allocation_count() == 0U && sub.empty_chunk_count() == 1U &&
+                sub.total_free_bytes() == 1024ULL * 1024ULL,
+            "Fully returned chunk must coalesce back to one free range");
+    require(sub.try_allocate(HeapKind::Buffers, 1024ULL * 1024ULL, 65536ULL).has_value(),
+            "Coalesced chunk must accept a full-size allocation again");
+}
+
+void test_dirty_region_tracker() {
+    project6::memory::DirtyRegionTracker dirty;
+    dirty.mark(64U, 16U, 1024U);
+    dirty.mark(0U, 32U, 1024U);
+    require(dirty.ranges().size() == 2U && dirty.dirty_bytes() == 48U,
+            "Disjoint dirty ranges must stay separate");
+    dirty.mark(32U, 16U, 1024U);
+    require(dirty.ranges().size() == 2U && dirty.dirty_bytes() == 64U,
+            "Adjacent dirty range must not merge across a gap");
+    dirty.mark(48U, 16U, 1024U);
+    require(dirty.ranges().size() == 1U && dirty.dirty_bytes() == 80U &&
+                dirty.lowest_offset() == 0U && dirty.highest_offset() == 80U,
+            "Contiguous writes must coalesce into a single dirty range");
+    dirty.mark(1000U, 24U, 1024U);
+    require(dirty.highest_offset() == 1024U && dirty.dirty_bytes() == 104U,
+            "Dirty range touching the buffer end must clamp exactly");
+    require_throws("DirtyRegionTracker accepted a range past the buffer", [&] {
+        dirty.mark(1020U, 8U, 1024U);
+    });
+    dirty.mark(0U, 0U, 1024U);
+    require(dirty.dirty_bytes() == 104U, "Zero-length dirty mark must be a no-op");
+    dirty.clear();
+    require(dirty.empty() && dirty.clear_count() == 1U, "Dirty clear must reset the ranges");
+    dirty.clear();
+    require(dirty.clear_count() == 1U, "A second clear without writes must not advance the count");
+    dirty.mark_all(64U);
+    require(dirty.dirty_bytes() == 64U, "mark_all must cover exactly the buffer");
+}
+
+void test_cpu_owned_memory() {
+    project6::memory::CpuOwnedMemory memory(100000U, 2ULL * 1024ULL * 1024ULL, true);
+    require(!memory.empty() && memory.size() == 100000U && memory.data() != nullptr,
+            "CpuOwnedMemory did not expose the requested bytes");
+    require(reinterpret_cast<std::uintptr_t>(memory.data()) % (2ULL * 1024ULL * 1024ULL) == 0ULL,
+            "CpuOwnedMemory did not honour the requested alignment");
+    require(memory.guarded() && memory.alignment() == 2ULL * 1024ULL * 1024ULL,
+            "CpuOwnedMemory did not report its guard page and alignment");
+    std::memset(memory.data(), 0x5A, memory.size());
+    require(memory.span().size() == memory.size() &&
+                memory.span().front() == std::byte{0x5A} &&
+                memory.span().back() == std::byte{0x5A},
+            "CpuOwnedMemory bytes are not directly dereferenceable");
+
+    // The page after the committed window must be a guard/no-access page, not more writable memory.
+    MEMORY_BASIC_INFORMATION info{};
+    const auto committed = (memory.size() + 4095U) & ~static_cast<std::size_t>(4095U);
+    require(VirtualQuery(memory.data() + committed, &info, sizeof(info)) == sizeof(info),
+            "VirtualQuery failed for the CpuOwnedMemory guard page");
+    require((info.Protect & PAGE_GUARD) != 0U || info.Protect == PAGE_NOACCESS,
+            "CpuOwnedMemory overrun guard page is missing");
+
+    project6::memory::CpuOwnedMemory moved(std::move(memory));
+    require(memory.empty() && !moved.empty() && moved.size() == 100000U,
+            "CpuOwnedMemory move must transfer ownership cleanly");
+    moved.reset();
+    require(moved.empty() && moved.data() == nullptr, "CpuOwnedMemory reset must release the reservation");
+    require_throws("CpuOwnedMemory accepted a zero size", [] {
+        project6::memory::CpuOwnedMemory bad(0U);
+    });
+    require_throws("CpuOwnedMemory accepted a non-power-of-two alignment", [] {
+        project6::memory::CpuOwnedMemory bad(4096U, 3000U);
+    });
+}
+
+void test_mapped_memory_contract(Adapter adapter) {
+    DeviceOptions opts;
+    opts.staging_ring_bytes = 256ULL * 1024ULL;
+    Device dev(adapter, opts);
+
+    auto mapped = dev.create_mapped_upload_buffer(4096U);
+    require(mapped.persistent_upload() && mapped.size() == 4096U && mapped.data() != nullptr,
+            "A mapped upload buffer must expose one persistent CPU pointer");
+    require(mapped.flush_generation() == 0ULL && mapped.pending_dirty_bytes() == 0U,
+            "A fresh mapped buffer must have no pending dirty bytes");
+    for (std::size_t base = 0; base < mapped.size(); base += 64U) {
+        for (std::size_t i = 0; i < 64U; ++i) {
+            mapped.data()[base + i] = static_cast<std::byte>((base + i) & 0xFFU);
+        }
+        mapped.mark_dirty(base, 64U);
+    }
+    require(mapped.pending_dirty_bytes() == 4096U && mapped.lowest_dirty_offset() == 0U &&
+                mapped.highest_dirty_offset() == 4096U,
+            "Per-field dirty writes must coalesce to the whole buffer");
+    require(mapped.flush() == 1ULL && mapped.pending_dirty_bytes() == 0U &&
+                mapped.flush_generation() == 1ULL,
+            "Flushing must clear the dirty ranges and advance the generation exactly once");
+    require(mapped.flush() == 1ULL, "Flushing without new writes must not advance the generation");
+
+    // The GPU must see exactly the bytes the CPU wrote through the persistent pointer.
+    const auto seen = dev.readback(mapped, 0U, 4096U);
+    require(seen.size() == 4096U, "Mapped buffer readback size mismatch");
+    for (std::size_t i = 0; i < seen.size(); ++i) {
+        require(seen[i] == static_cast<std::byte>(i & 0xFFU), "GPU did not observe the CPU-written mapped bytes");
+    }
+
+    auto readback_mapping = dev.create_mapped_readback_buffer(256U);
+    require(!readback_mapping.persistent_upload() && readback_mapping.size() == 256U &&
+                readback_mapping.data() != nullptr,
+            "A mapped readback buffer must be CPU-readable in place");
+    require_throws("A readback mapping must not track CPU writes", [&] {
+        readback_mapping.mark_dirty(0U, 4U);
+    });
+    require_throws("A mapped buffer must reject an out-of-range dirty mark", [&] {
+        mapped.mark_dirty(4092U, 8U);
+    });
+    require_throws("A zero-byte mapped buffer must be rejected", [&] {
+        (void)dev.create_mapped_upload_buffer(0U);
+    });
+
+    // The persistent staging ring is real local memory and must be part of the reported usage even
+    // when DXGI has not accounted for it yet.
+    const auto stats = dev.memory_stats();
+    require(stats.local_usage_bytes >= stats.staging_ring_capacity_bytes,
+            "Reported local usage must cover at least the persistent staging ring");
 }
 
 void test_async_copy_ring_and_eviction(Adapter adapter) {
@@ -108,6 +293,10 @@ void test_async_copy_ring_and_eviction(Adapter adapter) {
             "Expected dedicated COPY queue submissions");
     require(mid_stats.placed_resource_count >= 25U && mid_stats.heap_chunk_count >= 2U,
             "Expected placed suballocated ID3D12Heap resources across multiple chunks");
+    require(mid_stats.heap_allocated_bytes + mid_stats.heap_free_bytes == mid_stats.heap_capacity_bytes &&
+                mid_stats.heap_largest_free_block_bytes <= mid_stats.heap_free_bytes &&
+                mid_stats.empty_heap_chunk_count <= mid_stats.heap_chunk_count,
+            "Reported heap accounting must reconcile against the reserved chunk capacity");
 
     // 2. Simulate 4 GB VRAM budget pressure -> cold heap Evict + mip-tail clamping + hot MakeResident promotion.
     dev.advance_frame();
@@ -174,7 +363,11 @@ int main(int argc, char** argv) {
             Device::enable_gpu_validation();
         }
         test_portable_vram_structures();
+        test_heap_allocator_hardening();
+        test_dirty_region_tracker();
+        test_cpu_owned_memory();
         test_async_copy_ring_and_eviction(adapter);
+        test_mapped_memory_contract(adapter);
         if (validate) {
             // Device inside test_async_copy_ring_and_eviction destructs after GPU work, also verify fresh device validation:
             Device check_dev(adapter);

@@ -58,17 +58,27 @@ struct SuballocationBlock {
 };
 
 /// Coalescing free-list suballocator over fixed/dynamic VRAM heap chunks per HeapKind.
+///
+/// Placement is address-ordered best-fit: the smallest free range that can hold the aligned
+/// request wins, with the lowest address breaking ties. That keeps large free ranges intact for
+/// the multi-megabyte textures RAGE streams, instead of fragmenting them with first-fit.
 class HeapSuballocator {
 public:
     explicit HeapSuballocator(std::uint64_t default_chunk_bytes = 16ULL * 1024ULL * 1024ULL);
 
     /// Registers a newly created backend heap chunk of size `bytes` and returns its `heap_index`.
+    /// Throws when the chunk index space is exhausted instead of silently wrapping.
     std::uint32_t add_chunk(HeapKind kind, std::uint64_t bytes);
 
     /// Tries to allocate an aligned block from an existing resident chunk of matching `kind`.
     [[nodiscard]] std::optional<SuballocationBlock> try_allocate(
         HeapKind kind, std::uint64_t size, std::uint64_t alignment);
 
+    /// Returns a block to its chunk and coalesces it with its neighbours.
+    /// `std::logic_error` is thrown for a heap index or range that cannot belong to a live
+    /// allocation, for accounting that does not cover the block, and for a range that overlaps an
+    /// already-free range (a double free or use-after-free). Silent acceptance of those would
+    /// hand the same bytes to two live resources.
     void free(const SuballocationBlock& block);
     void set_chunk_resident(std::uint32_t heap_index, bool resident);
 
@@ -79,6 +89,13 @@ public:
     [[nodiscard]] std::size_t live_allocation_count() const noexcept;
     [[nodiscard]] std::uint64_t total_allocated_bytes() const noexcept;
     [[nodiscard]] std::uint64_t total_chunk_bytes() const noexcept;
+    [[nodiscard]] std::uint64_t chunk_free_bytes(std::uint32_t heap_index) const noexcept;
+    [[nodiscard]] std::uint64_t chunk_largest_free_bytes(std::uint32_t heap_index) const noexcept;
+    [[nodiscard]] std::uint64_t total_free_bytes() const noexcept;
+    [[nodiscard]] std::uint64_t largest_free_block_bytes() const noexcept;
+    /// Chunks with no live allocation. They stay reserved, but they are the first candidates for
+    /// recycling once the backend can prove that no resource still points into them.
+    [[nodiscard]] std::size_t empty_chunk_count() const noexcept;
 
 private:
     struct FreeRange {

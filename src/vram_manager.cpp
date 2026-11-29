@@ -142,6 +142,9 @@ std::uint32_t HeapSuballocator::add_chunk(HeapKind kind, std::uint64_t bytes) {
         throw std::invalid_argument("Heap chunk must have nonzero byte size");
     }
     std::lock_guard lock(mutex_);
+    if (chunks_.size() >= static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())) {
+        throw std::length_error("HeapSuballocator exhausted the 32-bit heap chunk index space");
+    }
     const auto idx = static_cast<std::uint32_t>(chunks_.size());
     Chunk c;
     c.kind = kind;
@@ -157,8 +160,14 @@ std::optional<SuballocationBlock> HeapSuballocator::try_allocate(
         throw std::invalid_argument("Heap suballocation requires nonzero size and power-of-two alignment");
     }
     std::lock_guard lock(mutex_);
+
+    // Address-ordered best fit: least leftover inside the chosen range, lowest offer otherwise.
+    bool found = false;
+    std::uint32_t best_chunk = 0;
+    std::size_t best_range = 0;
+    std::uint64_t best_waste = 0;
     for (std::uint32_t i = 0; i < chunks_.size(); ++i) {
-        auto& chunk = chunks_[i];
+        const auto& chunk = chunks_[i];
         if (chunk.kind != kind || !chunk.resident) {
             continue;
         }
@@ -172,23 +181,38 @@ std::optional<SuballocationBlock> HeapSuballocator::try_allocate(
             if (range.size < pad || range.size - pad < size) {
                 continue;
             }
-            const std::uint64_t end = range.offset + range.size;
-            const std::uint64_t alloc_end = aligned + size;
-            chunk.free_list.erase(chunk.free_list.begin() + static_cast<std::ptrdiff_t>(r));
-            if (pad > 0ULL) {
-                chunk.free_list.insert(
-                    chunk.free_list.begin() + static_cast<std::ptrdiff_t>(r++), FreeRange{range.offset, pad});
+            const std::uint64_t waste = range.size - pad - size;
+            if (!found || waste < best_waste) {
+                found = true;
+                best_chunk = i;
+                best_range = r;
+                best_waste = waste;
             }
-            if (alloc_end < end) {
-                chunk.free_list.insert(
-                    chunk.free_list.begin() + static_cast<std::ptrdiff_t>(r), FreeRange{alloc_end, end - alloc_end});
-            }
-            chunk.allocated_bytes += size;
-            ++chunk.live_allocations;
-            return SuballocationBlock{i, aligned, size};
         }
     }
-    return std::nullopt;
+    if (!found) {
+        return std::nullopt;
+    }
+
+    auto& chunk = chunks_[best_chunk];
+    const auto range = chunk.free_list[best_range];
+    const std::uint64_t aligned = align_up_u64(range.offset, alignment);
+    const std::uint64_t pad = aligned - range.offset;
+    const std::uint64_t end = range.offset + range.size;
+    const std::uint64_t alloc_end = aligned + size;
+    chunk.free_list.erase(chunk.free_list.begin() + static_cast<std::ptrdiff_t>(best_range));
+    if (pad > 0ULL) {
+        chunk.free_list.insert(chunk.free_list.begin() + static_cast<std::ptrdiff_t>(best_range),
+                               FreeRange{range.offset, pad});
+        ++best_range;
+    }
+    if (alloc_end < end) {
+        chunk.free_list.insert(chunk.free_list.begin() + static_cast<std::ptrdiff_t>(best_range),
+                               FreeRange{alloc_end, end - alloc_end});
+    }
+    chunk.allocated_bytes += size;
+    ++chunk.live_allocations;
+    return SuballocationBlock{best_chunk, aligned, size};
 }
 
 void HeapSuballocator::free(const SuballocationBlock& block) {
@@ -200,13 +224,26 @@ void HeapSuballocator::free(const SuballocationBlock& block) {
         throw std::out_of_range("HeapSuballocator::free invalid heap chunk index");
     }
     auto& chunk = chunks_[block.heap_index];
-    chunk.allocated_bytes = chunk.allocated_bytes >= block.size ? (chunk.allocated_bytes - block.size) : 0ULL;
-    if (chunk.live_allocations > 0U) {
-        --chunk.live_allocations;
+    if (block.offset > chunk.capacity || block.size > chunk.capacity - block.offset) {
+        throw std::logic_error("HeapSuballocator::free range lies outside its heap chunk");
+    }
+    if (chunk.live_allocations == 0U || chunk.allocated_bytes < block.size) {
+        throw std::logic_error("HeapSuballocator::free has no matching live allocation");
     }
     const FreeRange returning{block.offset, block.size};
     auto pos = std::lower_bound(chunk.free_list.begin(), chunk.free_list.end(), returning,
                                 [](const FreeRange& a, const FreeRange& b) { return a.offset < b.offset; });
+    if (pos != chunk.free_list.end() && block.offset + block.size > pos->offset) {
+        throw std::logic_error("HeapSuballocator::free overlaps a free block (double free)");
+    }
+    if (pos != chunk.free_list.begin()) {
+        const auto prev = pos - 1;
+        if (prev->offset + prev->size > block.offset) {
+            throw std::logic_error("HeapSuballocator::free overlaps a free block (double free)");
+        }
+    }
+    chunk.allocated_bytes -= block.size;
+    --chunk.live_allocations;
     auto inserted = chunk.free_list.insert(pos, returning);
     if (inserted + 1 != chunk.free_list.end() && inserted->offset + inserted->size == (inserted + 1)->offset) {
         inserted->size += (inserted + 1)->size;
@@ -270,6 +307,63 @@ std::uint64_t HeapSuballocator::total_chunk_bytes() const noexcept {
     return total;
 }
 
+std::uint64_t HeapSuballocator::chunk_free_bytes(std::uint32_t heap_index) const noexcept {
+    std::lock_guard lock(mutex_);
+    if (heap_index >= chunks_.size()) {
+        return 0ULL;
+    }
+    std::uint64_t total = 0ULL;
+    for (const auto& range : chunks_[heap_index].free_list) {
+        total += range.size;
+    }
+    return total;
+}
+
+std::uint64_t HeapSuballocator::chunk_largest_free_bytes(std::uint32_t heap_index) const noexcept {
+    std::lock_guard lock(mutex_);
+    if (heap_index >= chunks_.size()) {
+        return 0ULL;
+    }
+    std::uint64_t largest = 0ULL;
+    for (const auto& range : chunks_[heap_index].free_list) {
+        largest = std::max(largest, range.size);
+    }
+    return largest;
+}
+
+std::uint64_t HeapSuballocator::total_free_bytes() const noexcept {
+    std::lock_guard lock(mutex_);
+    std::uint64_t total = 0ULL;
+    for (const auto& c : chunks_) {
+        for (const auto& range : c.free_list) {
+            total += range.size;
+        }
+    }
+    return total;
+}
+
+std::uint64_t HeapSuballocator::largest_free_block_bytes() const noexcept {
+    std::lock_guard lock(mutex_);
+    std::uint64_t largest = 0ULL;
+    for (const auto& c : chunks_) {
+        for (const auto& range : c.free_list) {
+            largest = std::max(largest, range.size);
+        }
+    }
+    return largest;
+}
+
+std::size_t HeapSuballocator::empty_chunk_count() const noexcept {
+    std::lock_guard lock(mutex_);
+    std::size_t empty = 0U;
+    for (const auto& c : chunks_) {
+        if (c.live_allocations == 0U) {
+            ++empty;
+        }
+    }
+    return empty;
+}
+
 void ResidencyController::register_resource(const ResidencyEntry& entry) {
     std::lock_guard lock(mutex_);
     entries_[entry.handle] = entry;
@@ -313,7 +407,9 @@ void ResidencyController::mark_heap_resident(std::uint32_t heap_index, bool resi
 void ResidencyController::set_first_resident_mip(std::uint64_t handle, std::uint32_t mip) {
     std::lock_guard lock(mutex_);
     if (const auto it = entries_.find(handle); it != entries_.end()) {
-        it->second.first_resident_mip = std::min(mip, it->second.mip_levels - 1U);
+        // A single-subresource resource has no mip tail to drop: mip_levels - 1 must not wrap.
+        it->second.first_resident_mip =
+            it->second.mip_levels <= 1U ? 0U : std::min(mip, it->second.mip_levels - 1U);
     }
 }
 
