@@ -30,7 +30,8 @@ enum class CopyCompletion { Submitted, Completed };
 
 struct FormatInfo {
     DXGI_FORMAT native;
-    std::uint32_t bytes_per_pixel;
+    std::uint32_t bytes_per_block;
+    std::uint32_t block_extent = 1;
 };
 
 FormatInfo describe_texture_format(TextureFormat format) {
@@ -39,8 +40,14 @@ FormatInfo describe_texture_format(TextureFormat format) {
     case TextureFormat::Rgba8Srgb: return {DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 4};
     case TextureFormat::R32Float: return {DXGI_FORMAT_R32_FLOAT, 4};
     case TextureFormat::Rgba32Float: return {DXGI_FORMAT_R32G32B32A32_FLOAT, 16};
+    case TextureFormat::Bc1Unorm: return {DXGI_FORMAT_BC1_UNORM, 8, 4};
     }
     throw std::invalid_argument("Unsupported texture format");
+}
+
+bool fits(TextureRegion2D region, std::uint32_t width, std::uint32_t height) {
+    return region.width && region.height && region.x <= width && region.y <= height &&
+        region.width <= width - region.x && region.height <= height - region.y;
 }
 
 void check(HRESULT status, const char* operation) {
@@ -357,7 +364,7 @@ struct Device::State {
     std::unique_ptr<BlitTimestamps> blit_timestamps;
     // Keep both resources alive until completion, including on a failed wait.
     ComPtr<ID3D12Resource> pending_resource;
-    ComPtr<ID3D12Resource> pending_staging;
+    ComPtr<ID3D12Resource> pending_copy_peer;
     UINT64 copy_fence = 0;
 
     explicit State(Adapter kind) : dxgi_adapter(select_adapter(kind)) {
@@ -453,7 +460,7 @@ struct Device::State {
             throw std::runtime_error("D3D12 queue fence did not report a valid completion");
         }
         if (copy_fence != 0 && copy_fence <= completed) {
-            pending_staging.Reset();
+            pending_copy_peer.Reset();
             pending_resource.Reset();
             copy_fence = 0;
         }
@@ -477,9 +484,8 @@ struct Device::State {
     }
 
     template <typename Record>
-    void submit_copy(const ComPtr<ID3D12Resource>& resource, const ComPtr<ID3D12Resource>& staging,
-                     D3D12_RESOURCE_STATES copy_state, Record record,
-                     CopyCompletion completion = CopyCompletion::Completed) {
+    void submit_transfer(const ComPtr<ID3D12Resource>& resource, const ComPtr<ID3D12Resource>& peer,
+                         Record record, CopyCompletion completion = CopyCompletion::Completed) {
         const std::lock_guard lock(queue_mutex);
         const auto complete = next_completion();
 
@@ -488,21 +494,30 @@ struct Device::State {
         }
         check(allocator->Reset(), "Reset command allocator");
         check(commands->Reset(allocator.Get(), nullptr), "Reset command list");
-        auto barrier = transition(resource.Get(), D3D12_RESOURCE_STATE_COMMON, copy_state);
-        commands->ResourceBarrier(1, &barrier);
         record(commands.Get());
-        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-        commands->ResourceBarrier(1, &barrier);
         check(commands->Close(), "Close transfer command list");
 
         pending_resource = resource;
-        pending_staging = staging;
+        pending_copy_peer = peer;
         copy_fence = complete;
         execute(commands.Get());
         signal(complete);
         if (completion == CopyCompletion::Completed) {
             wait_for(complete);
         }
+    }
+
+    template <typename Record>
+    void submit_copy(const ComPtr<ID3D12Resource>& resource, const ComPtr<ID3D12Resource>& staging,
+                     D3D12_RESOURCE_STATES copy_state, Record record,
+                     CopyCompletion completion = CopyCompletion::Completed) {
+        submit_transfer(resource, staging, [&](ID3D12GraphicsCommandList* list) {
+            auto barrier = transition(resource.Get(), D3D12_RESOURCE_STATE_COMMON, copy_state);
+            list->ResourceBarrier(1, &barrier);
+            record(list);
+            std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+            list->ResourceBarrier(1, &barrier);
+        }, completion);
     }
 
     HRESULT blit(const ComPtr<ID3D12Resource>& source, const ComPtr<ID3D12Resource>& target, UINT width, UINT height,
@@ -579,6 +594,30 @@ struct Device::State {
         submit_copy(texture, staging, copy_state, [&](ID3D12GraphicsCommandList* list) {
             list->CopyTextureRegion(upload ? &image : &linear, 0, 0, 0, upload ? &linear : &image, nullptr);
         }, completion);
+    }
+
+    void copy_texture_region(
+        const ComPtr<ID3D12Resource>& source, TextureRegion2D region,
+        const ComPtr<ID3D12Resource>& destination, UINT destination_x, UINT destination_y) {
+        submit_transfer(source, destination, [&](ID3D12GraphicsCommandList* list) {
+            std::array barriers{
+                transition(source.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(destination.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+            };
+            D3D12_TEXTURE_COPY_LOCATION from{};
+            from.pResource = source.Get();
+            from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            D3D12_TEXTURE_COPY_LOCATION to{};
+            to.pResource = destination.Get();
+            to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            const D3D12_BOX box{region.x, region.y, 0, region.x + region.width, region.y + region.height, 1};
+            list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+            list->CopyTextureRegion(&to, destination_x, destination_y, 0, &from, &box);
+            for (auto& barrier : barriers) {
+                std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+            }
+            list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+        });
     }
 };
 
@@ -756,6 +795,11 @@ Device::Texture2D Device::create_texture2d(
         throw std::invalid_argument("Texture dimensions exceed the D3D12 limits");
     }
     const auto format_info = describe_texture_format(format);
+    const auto block = format_info.block_extent;
+    if (width % block || height % block || (block > 1 && usage != TextureUsage::Sampled)) {
+        throw std::invalid_argument("BC1 textures require block-aligned dimensions and sampled usage");
+    }
+    const auto block_rows = height / block;
     D3D12_RESOURCE_DESC desc{};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     desc.Width = width;
@@ -773,8 +817,8 @@ Device::Texture2D Device::create_texture2d(
     UINT64 staging_bytes = 0;
     state_->device->GetCopyableFootprints(
         &desc, 0, 1, 0, &resource->footprint, &resource->rows, &row_bytes, &staging_bytes);
-    if (resource->rows != height || row_bytes != width * format_info.bytes_per_pixel ||
-        row_bytes > std::numeric_limits<std::size_t>::max() / height ||
+    if (resource->rows != block_rows || row_bytes != width / block * format_info.bytes_per_block ||
+        row_bytes > std::numeric_limits<std::size_t>::max() / block_rows ||
         staging_bytes == 0 || staging_bytes == UINT64_MAX ||
         staging_bytes > std::numeric_limits<std::size_t>::max()) {
         throw std::runtime_error("D3D12 returned an invalid texture footprint");
@@ -857,6 +901,28 @@ std::vector<std::byte> Device::readback(const Texture2D& source) const {
     const D3D12_RANGE no_writes{0, 0};
     staging->Unmap(0, &no_writes);
     return pixels;
+}
+
+void Device::copy_texture_region(const Texture2D& source, TextureRegion2D region,
+                                 const Texture2D& destination, std::uint32_t destination_x,
+                                 std::uint32_t destination_y) const {
+    const auto& input = check_texture(source);
+    const auto& output = check_texture(destination);
+    if (&input == &output || input.format != output.format) {
+        throw std::invalid_argument("Texture region copy requires distinct textures of the same format");
+    }
+    const auto& from = input.footprint.Footprint;
+    const auto& to = output.footprint.Footprint;
+    const TextureRegion2D target{destination_x, destination_y, region.width, region.height};
+    if (!fits(region, from.Width, from.Height) || !fits(target, to.Width, to.Height)) {
+        throw std::out_of_range("Texture copy region lies outside its source or destination");
+    }
+    const auto block = describe_texture_format(input.format).block_extent;
+    if (region.x % block || region.y % block || region.width % block || region.height % block ||
+        destination_x % block || destination_y % block) {
+        throw std::invalid_argument("BC1 copy coordinates and extents must be block aligned");
+    }
+    state_->copy_texture_region(input.texture, region, output.texture, destination_x, destination_y);
 }
 
 void Device::blit(const Texture2D& source, const Texture2D& destination, const BlitOptions& options) const {

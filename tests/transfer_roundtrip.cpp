@@ -110,6 +110,72 @@ void verify_trace_copy_shapes(const project6::rhi::Device& device) {
                                         "Accepted a float texture in an RGBA8 blit");
 }
 
+void verify_bc1_atlas(const project6::rhi::Device& device, const project6::rhi::Device& other) {
+    using project6::rhi::TextureFormat;
+    using project6::rhi::TextureUsage;
+    constexpr std::size_t block_bytes = 8;
+    constexpr std::uint32_t source_columns = 4;
+    constexpr std::uint32_t atlas_columns = 8;
+    const auto source = device.create_texture2d(16, 12, TextureFormat::Bc1Unorm);
+    const auto atlas = device.create_texture2d(32, 20, TextureFormat::Bc1Unorm);
+    const auto make_blocks = [](std::size_t count, std::uint16_t first_color) {
+        std::vector<std::byte> bytes(count * block_bytes);
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto color = static_cast<std::uint16_t>(first_color + i);
+            bytes[i * block_bytes] = static_cast<std::byte>(color & 0xffu);
+            bytes[i * block_bytes + 1] = static_cast<std::byte>(color >> 8);
+        }
+        return bytes;
+    };
+    const auto tile = make_blocks(source_columns * 3, 0x7c00);
+    auto expected = make_blocks(atlas_columns * 5, 0x03e0);
+    device.upload(source, tile);
+    device.upload(atlas, expected);
+    const auto copy_expected_block = [&](std::uint32_t from_x, std::uint32_t from_y,
+                                         std::uint32_t to_x, std::uint32_t to_y) {
+        const auto input = (from_y * source_columns + from_x) * block_bytes;
+        const auto output = (to_y * atlas_columns + to_x) * block_bytes;
+        std::copy_n(tile.data() + input, block_bytes, expected.data() + output);
+    };
+    device.copy_texture_region(source, {4, 4, 8, 8}, atlas, 12, 4);
+    for (std::uint32_t y = 0; y < 2; ++y) {
+        for (std::uint32_t x = 0; x < 2; ++x) {
+            copy_expected_block(1 + x, 1 + y, 3 + x, 1 + y);
+        }
+    }
+    device.copy_texture_region(source, {12, 8, 4, 4}, atlas, 28, 16);
+    copy_expected_block(3, 2, 7, 4);
+
+    expect_error<std::invalid_argument>([&] { device.copy_texture_region(source, {1, 4, 4, 4}, atlas, 0, 0); },
+                                        "Accepted a misaligned BC1 source origin");
+    expect_error<std::invalid_argument>([&] { device.copy_texture_region(source, {0, 0, 6, 4}, atlas, 0, 0); },
+                                        "Accepted a fractional BC1 block");
+    expect_error<std::invalid_argument>([&] { device.copy_texture_region(source, {0, 0, 4, 4}, atlas, 2, 0); },
+                                        "Accepted a misaligned BC1 destination");
+    expect_error<std::out_of_range>([&] { device.copy_texture_region(source, {0, 8, 4, 8}, atlas, 0, 0); },
+                                   "Accepted an out-of-bounds BC1 source box");
+    expect_error<std::out_of_range>([&] { device.copy_texture_region(source, {0, 0, 8, 4}, atlas, 28, 0); },
+                                   "Accepted an out-of-bounds BC1 destination box");
+    expect_error<std::out_of_range>([&] {
+        device.copy_texture_region(source, {std::numeric_limits<std::uint32_t>::max(), 0, 4, 4}, atlas, 0, 0);
+    }, "Accepted a BC1 source origin that would overflow a box");
+    expect_error<std::invalid_argument>([&] { device.copy_texture_region(atlas, {0, 0, 4, 4}, atlas, 4, 0); },
+                                        "Accepted copies within one BC1 subresource");
+    expect_error<std::invalid_argument>([&] { other.copy_texture_region(source, {0, 0, 4, 4}, atlas, 0, 0); },
+                                        "Accepted a BC1 texture from another device");
+    const auto rgba = device.create_rgba8_texture(16, 12);
+    expect_error<std::invalid_argument>([&] { device.copy_texture_region(source, {0, 0, 4, 4}, rgba, 0, 0); },
+                                        "Accepted a copy between incompatible texture formats");
+    expect_error<std::invalid_argument>([&] { (void)device.create_texture2d(6, 4, TextureFormat::Bc1Unorm); },
+                                        "Accepted a BC1 base extent with partial blocks");
+    expect_error<std::invalid_argument>([&] {
+        (void)device.create_texture2d(4, 4, TextureFormat::Bc1Unorm, TextureUsage::RenderTarget);
+    }, "Accepted a BC1 render target");
+    if (device.readback(atlas) != expected || device.readback(source) != tile) {
+        throw std::runtime_error("BC1 atlas copy changed the source, region, or untouched atlas blocks");
+    }
+}
+
 void verify_blits(const project6::rhi::Device& device, const project6::rhi::Device& other) {
     using project6::rhi::BlitOptions;
     using project6::rhi::LinearRgba8View;
@@ -216,6 +282,7 @@ void verify(project6::rhi::Adapter adapter, bool validate) {
     }
     verify_texture(device, other);
     verify_trace_copy_shapes(device);
+    verify_bc1_atlas(device, other);
     verify_blits(device, other);
     if (validate) {
         device.check_gpu_validation();
@@ -223,7 +290,7 @@ void verify(project6::rhi::Adapter adapter, bool validate) {
         std::cout << "D3D12 GPU-based validation reported no errors\n";
     }
     const auto& info = device.adapter_info();
-    std::wcout << L"Verified queued uploads, five trace-derived copy shapes, and four textured draws on "
+    std::wcout << L"Verified queued uploads, five trace-derived copy shapes, a BC1 atlas, and four textured draws on "
                << info.name << L" (PCI " << std::hex << info.vendor_id << L':' << info.device_id
                << L", subsystem " << info.subsystem_id << L", LUID 0x" << info.luid << std::dec
                << L", dedicated VRAM " << info.dedicated_video_memory / (1024 * 1024) << L" MiB)\n";

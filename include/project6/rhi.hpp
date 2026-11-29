@@ -46,6 +46,14 @@ enum class TextureFormat {
     Rgba8Srgb,
     R32Float,
     Rgba32Float,
+    Bc1Unorm,
+};
+
+struct TextureRegion2D {
+    std::uint32_t x;
+    std::uint32_t y;
+    std::uint32_t width;
+    std::uint32_t height;
 };
 
 enum class PresentStatus { Submitted, Occluded };
@@ -128,7 +136,8 @@ public:
     [[nodiscard]] std::vector<std::byte> readback(
         const Buffer& source, std::size_t offset, std::size_t bytes) const;
 
-    // One uncompressed 2D subresource. Readbacks return tightly packed CPU rows.
+    // One 2D subresource. BC1 needs block-aligned dimensions and sampled usage.
+    // Packed uploads and readbacks use texel rows or BC1 block rows, respectively.
     [[nodiscard]] Texture2D create_texture2d(std::uint32_t width, std::uint32_t height, TextureFormat format,
                                              TextureUsage usage = TextureUsage::Sampled) const;
     [[nodiscard]] Texture2D create_rgba8_texture(
@@ -139,6 +148,11 @@ public:
     // Later draws and readbacks on this device observe the upload in queue order.
     void enqueue_upload(const Texture2D& destination, const LinearRgba8View& pixels) const;
     [[nodiscard]] std::vector<std::byte> readback(const Texture2D& source) const;
+
+    // Copy a region synchronously between separate textures of the same format.
+    // Coordinates are in texels. BC1 origins and extents are aligned to 4x4 blocks.
+    void copy_texture_region(const Texture2D& source, TextureRegion2D region, const Texture2D& destination,
+                             std::uint32_t destination_x, std::uint32_t destination_y) const;
 
     // Enqueue a shader blit between distinct, equally sized textures. Destination requires
     // RenderTarget usage. Transfers submitted afterward on this device observe the result.

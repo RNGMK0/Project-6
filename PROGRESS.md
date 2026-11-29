@@ -53,12 +53,18 @@ hardware.
 - The two-buffer DXGI surface submitted five 160×96 frames on hidden WARP and
   five on a visible RTX window. Both runs used GPU-based validation. This
   checks presentation submission and HWND/resource validation.
+- The synthetic BC1 atlas passed strict MSVC Release and GPU-based validation
+  on WARP and RTX 3050 Laptop (PCI `10DE:25A2`). A 16×12 source copies five
+  blocks into a 32×20 atlas through an interior box and an aligned edge box.
+  Packed readback verifies the source and every atlas byte, including the
+  untouched blocks. Invalid bounds, alignment, resources, and formats are
+  rejected before D3D12 command recording. All ten CTest cases passed.
 
 ## Backlog
 
 | Priority | Work | Acceptance evidence |
 | --- | --- | --- |
-| 3 | Verify block-compressed texture region copies. | Start with an aligned, synthetic BC1 atlas copy. Check edge rules and unchanged blocks before replaying the observed 66×66 case. Its source mip extent remains unknown. |
+| 3 | Replay verified texture region copies and capture the remaining BC1 parameters. | Verify the aligned atlas through typed replay. Resolve the observed 66×66 copy’s source mip extent and layout before reproducing it. |
 | 3 | Decode the verified title's tiled texture and graphics command contracts. | Record the exact resource layout, subresource data and command lifetimes, then compare a decoded texture with a linear reference. |
 | 3 | Build the guest-facing graphics adapter and shader translation path. | Run an original fixture through guest input, host command recording, and pixel readback. |
 | 4 | Exercise target-title rendering, streaming and presentation. | Compare frame captures, including streets, shadows, and textures under streaming pressure. |

@@ -41,6 +41,11 @@ The typed texture replay test passes on WARP and RTX. It checks ordered
 captures, resource release before the fence, and recovery after a rejected command.
 Five trace-derived linear transfers pass on both adapters, including compact
 RGBA32 float readbacks. See `PROGRESS.md` for the fixture scope.
+The synthetic BC1 atlas region copy also passes on both adapters with GPU
+validation. Reproduce either transfer run with
+`rhi_transfer_test.exe --warp --validate` or the `--hardware` equivalent.
+This path uses aligned base-level blocks. The observed 66×66 case still needs
+its source mip extent and layout before replay.
 The native window smoke test submitted five frames on hidden WARP and five on
 the visible RTX window. Repeat with
 `rhi_presentation_test --hardware --require-visible --validate`.
