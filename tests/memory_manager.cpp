@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -830,6 +831,92 @@ void test_budget_driven_mip_eviction(Adapter adapter) {
     dev.set_vram_budget_override(0ULL);
 }
 
+// Bounded soak: repeats the streaming lifecycle end to end and checks the accounting identity every
+// cycle, so a leak, a stale proof or a lost tail shows up as a failure rather than a slow drift.
+void stress_soak(Adapter adapter, double seconds) {
+    DeviceOptions opts;
+    opts.staging_ring_bytes = 256ULL * 1024ULL;
+    opts.heap_chunk_bytes = 2ULL * 1024ULL * 1024ULL;
+    opts.enable_heap_suballocation = true;
+    Device dev(adapter, opts);
+
+    const auto fill = [](std::uint32_t value, std::uint32_t mip) {
+        const std::uint32_t w = std::max(1U, 256U >> mip);
+        const std::uint32_t h = std::max(1U, 256U >> mip);
+        std::vector<std::byte> pixels(static_cast<std::size_t>(w) * h * 4U);
+        for (std::size_t p = 0; p < pixels.size(); p += 4U) {
+            pixels[p + 0] = static_cast<std::byte>(value);
+            pixels[p + 1] = static_cast<std::byte>(value);
+            pixels[p + 2] = static_cast<std::byte>(value);
+            pixels[p + 3] = static_cast<std::byte>(255U);
+        }
+        return pixels;
+    };
+
+    auto full_target = dev.create_texture2d(256U, 256U, TextureFormat::Rgba8Unorm,
+                                            TextureUsage::RenderTarget, 1U);
+    auto tail_target = dev.create_texture2d(32U, 32U, TextureFormat::Rgba8Unorm,
+                                            TextureUsage::RenderTarget, 1U);
+    const auto start = std::chrono::steady_clock::now();
+    std::uint64_t iterations = 0;
+    std::uint32_t counter = 1U;
+    BlitOptions options;
+    options.source_mip = 0U;
+    while (std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() < seconds) {
+        const auto base = counter & 0xFFU;
+        auto texture = dev.create_streaming_texture2d(256U, 256U, TextureFormat::Rgba8Unorm, 3U, 9U);
+        for (std::uint32_t mip = 0U; mip <= 3U; ++mip) {
+            dev.enqueue_upload(texture, fill((base + mip) & 0xFFU, mip), mip);
+        }
+        dev.blit(texture, full_target, options);
+        auto pixels = dev.readback(full_target, 0U);
+        require(!pixels.empty() && pixels[0] == static_cast<std::byte>(base),
+                "Soak: staged upload before eviction did not reach the target");
+
+        require(dev.evict_texture_mips(texture) > 0ULL, "Soak: eviction reclaimed nothing");
+        dev.blit(texture, tail_target, options);  // clamps to mip 3, the first resident mip
+        pixels = dev.readback(tail_target, 0U);
+        require(!pixels.empty() && pixels[0] == static_cast<std::byte>((base + 3U) & 0xFFU),
+                "Soak: clamped sampling did not read the resident tail");
+
+        (void)dev.promote_texture_mips(texture);
+        std::vector<std::vector<std::byte>> payloads;
+        std::vector<TextureMipUpload> uploads;
+        for (std::uint32_t mip = 0U; mip < 3U; ++mip) {
+            payloads.push_back(fill((base + 40U + mip) & 0xFFU, mip));
+            uploads.push_back(TextureMipUpload{mip, payloads.back()});
+        }
+        require(dev.stream_texture_mips(texture, uploads) > 0ULL,
+                "Soak: streaming batch submitted no work");
+        dev.blit(texture, full_target, options);
+        pixels = dev.readback(full_target, 0U);
+        require(!pixels.empty() && pixels[0] == static_cast<std::byte>((base + 40U) & 0xFFU),
+                "Soak: streamed promotion did not reach the target");
+
+        const auto stats = dev.memory_stats();
+        require(stats.heap_allocated_bytes + stats.heap_free_bytes == stats.heap_capacity_bytes,
+                "Soak: heap accounting drifted");
+        require(stats.mip_streaming_texture_count >= 1U && stats.mip_reclaimed_bytes > 0ULL,
+                "Soak: streaming statistics did not track the cycle");
+
+        ++iterations;
+        counter += 32U;
+        if ((iterations % 8U) == 0U) {
+            (void)dev.reclaim_empty_heap_chunks();
+            dev.advance_frame();
+        }
+    }
+    dev.wait_idle();
+    const auto final_stats = dev.memory_stats();
+    require(final_stats.heap_allocated_bytes + final_stats.heap_free_bytes ==
+                final_stats.heap_capacity_bytes,
+            "Soak: heap accounting drifted at shutdown");
+    std::cout << "rhi_memory_manager_test soak: " << iterations << " streaming cycles in " << seconds
+              << " s on " << (adapter == Adapter::Hardware ? "hardware" : "warp")
+              << " (reclaimed " << final_stats.mip_reclaimed_bytes << " bytes, promoted "
+              << final_stats.mip_promotion_count << " head resources)\n";
+}
+
 void test_performance_monitoring(Adapter adapter) {
     DeviceOptions opts;
     opts.staging_ring_bytes = 256ULL * 1024ULL;
@@ -888,6 +975,7 @@ int main(int argc, char** argv) {
     Adapter adapter = Adapter::Warp;
     bool validate = false;
     bool allocator_only = false;
+    double soak_seconds = 0.0;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--hardware") {
@@ -896,6 +984,12 @@ int main(int argc, char** argv) {
             adapter = Adapter::Warp;
         } else if (arg == "--validate") {
             validate = true;
+        } else if (arg == "--soak" && i + 1 < argc) {
+            soak_seconds = std::stod(argv[++i]);
+            if (!(soak_seconds > 0.0) || soak_seconds > 3600.0) {
+                std::cerr << "--soak takes seconds in (0, 3600]\n";
+                return 2;
+            }
         } else if (arg == "--allocator-only") {
             // Portable allocator coverage (size classes, quiescence matrix, hardening): no device.
             allocator_only = true;
@@ -935,6 +1029,9 @@ int main(int argc, char** argv) {
             // Device inside test_async_copy_ring_and_eviction destructs after GPU work, also verify fresh device validation:
             Device check_dev(adapter);
             check_dev.check_gpu_validation();
+        }
+        if (soak_seconds > 0.0) {
+            stress_soak(adapter, soak_seconds);
         }
         std::wcout << L"rhi_memory_manager_test passed\n";
         return 0;

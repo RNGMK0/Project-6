@@ -28,7 +28,7 @@ through the shared GPU lease:
 - [ ] **M13 — DLSS and upscaler infrastructure**
 - [x] **M14 — Performance monitoring**
 - [ ] **M15 — VIctory comparison framework — BLOCKED**
-- [ ] **M16 — Extended stress testing**
+- [x] **M16 — Extended stress testing**
 - [ ] **M17 — Memory footprint reduction**
 - [ ] **M18 — Integration readiness package for Codex**
 
@@ -223,6 +223,20 @@ Building the harness without a matched route would produce numbers nothing can b
 which is exactly what this mission forbids. Unblock requires the authorised reference run and its
 logs; the memory side already exposes what such a comparison would consume (`MemoryStats`,
 `PerformanceSnapshot`, `BlitGpuTiming`, `--xmem-throughput`).
+
+### M16 — Extended stress testing — DONE (verified)
+
+`rhi_memory_manager_test --soak <seconds>` repeats the full streaming lifecycle: create a 9-mip
+streaming texture, stage uploads, blit and read back, evict the high-resolution resource, sample the
+clamped tail, promote, stream a batch with new contents, blit and read back again, destroy it, and
+periodically retire chunks and advance frames. Every cycle asserts the samples, the heap accounting
+identity, the live streaming count and the reclaimed-byte counter; shutdown re-checks the identity.
+Any leak, stale quiescence proof or lost tail fails the run instead of showing up as slow drift.
+
+Observed: WARP 4,780 cycles in 5 s; RTX 3050 Laptop `--hardware --validate --soak 30` 6,824 cycles
+in 30 s, exit 0, so GPU-based validation recorded no errors. Reclaimed bytes and promotions match the
+cycle count in both runs. This is a bounded soak, not a multi-hour burn-in: the mode takes any
+duration up to 3600 s so a longer run is a flag, not new code.
 
 ## Conventions
 
