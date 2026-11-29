@@ -39,14 +39,31 @@ struct BlitGpuTiming {
 enum class TextureUsage {
     Sampled,
     RenderTarget,
+    DepthStencil,
 };
 
 enum class TextureFormat {
     Rgba8Unorm,
     Rgba8Srgb,
+    Bgra8Unorm,
+    Bgra8Srgb,
     R32Float,
+    R32Uint,
+    R9G9B9E5SharedExp,
+    D32Float,
+    Rgba16Float,
     Rgba32Float,
     Bc1Unorm,
+    Bc3Unorm,
+    Bc5Unorm,
+    Bc7Unorm,
+};
+
+struct FormatSupport {
+    bool sampled = false;
+    bool render_target = false;
+    bool depth_stencil = false;
+    bool typed_uav = false;
 };
 
 struct TextureRegion2D {
@@ -60,6 +77,7 @@ enum class PresentStatus { Submitted, Occluded };
 
 struct BlitOptions {
     std::array<float, 4> color_multiplier{1.0f, 1.0f, 1.0f, 1.0f};
+    std::uint32_t source_mip = 0;
 };
 
 class Device {
@@ -111,9 +129,13 @@ public:
     };
 
     explicit Device(Adapter adapter = Adapter::Hardware);
+    Device(Adapter adapter, std::span<const std::byte> initial_pipeline_cache);
     ~Device();
     Device(const Device&) = delete;
     Device& operator=(const Device&) = delete;
+
+    [[nodiscard]] std::vector<std::byte> export_blit_pipeline_cache() const;
+    [[nodiscard]] bool used_cached_blit_pipeline() const noexcept;
 
     [[nodiscard]] std::wstring adapter_name() const;
     [[nodiscard]] const AdapterInfo& adapter_info() const noexcept;
@@ -127,6 +149,7 @@ public:
     static void enable_gpu_validation();
     // Wait for this device's queue and fail if the debug layer recorded an error.
     void check_gpu_validation() const;
+    [[nodiscard]] FormatSupport format_support(TextureFormat format) const;
 
     // Fresh buffers have unspecified contents until initialized by upload().
     [[nodiscard]] Buffer create_buffer(std::size_t bytes) const;
@@ -155,6 +178,10 @@ public:
     void copy_texture_region(const Texture2D& source, TextureRegion2D region, const Texture2D& destination,
                              std::uint32_t destination_x, std::uint32_t destination_y,
                              std::uint32_t source_mip = 0, std::uint32_t destination_mip = 0) const;
+    // GPU-buffer-mediated bitcast copy between distinct single-block textures of matching byte size per texel.
+    void copy_reinterpret(const Texture2D& source, const Texture2D& destination,
+                          std::uint32_t source_mip = 0, std::uint32_t destination_mip = 0) const;
+    void clear_depth(const Texture2D& depth_target, float depth = 1.0f) const;
 
     // Enqueue a shader blit from RGBA8 or BC1 UNORM to a distinct, equally sized RGBA8
     // UNORM render target. Later transfers on this device observe the result.

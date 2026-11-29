@@ -26,6 +26,10 @@ add_library(project6_shader_container STATIC src/shader_container.cpp)
 target_include_directories(project6_shader_container PUBLIC include)
 target_compile_features(project6_shader_container PUBLIC cxx_std_20)
 
+add_library(project6_xbox_texture_layout STATIC src/xbox_texture_layout.cpp)
+target_include_directories(project6_xbox_texture_layout PUBLIC include)
+target_compile_features(project6_xbox_texture_layout PUBLIC cxx_std_20)
+
 add_executable(p6_shader_inventory tools/shader_inventory.cpp)
 target_link_libraries(p6_shader_inventory PRIVATE project6_shader_container)
 
@@ -50,6 +54,10 @@ if(BUILD_TESTING)
     add_executable(rhi_linear_texture_test tests/linear_texture.cpp)
     target_link_libraries(rhi_linear_texture_test PRIVATE project6_linear_texture)
     add_test(NAME rhi.linear_texture COMMAND rhi_linear_texture_test)
+
+    add_executable(p6_xbox_texture_layout_test tests/xbox_texture_layout.cpp)
+    target_link_libraries(p6_xbox_texture_layout_test PRIVATE project6_xbox_texture_layout)
+    add_test(NAME rhi.xbox_texture_layout COMMAND p6_xbox_texture_layout_test)
 endif()
 
 if(WIN32)
@@ -60,6 +68,12 @@ if(WIN32)
     target_compile_definitions(project6_rhi PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_link_libraries(project6_rhi PUBLIC project6_descriptors project6_linear_texture
                           PRIVATE project6_constants d3d12 dxgi d3dcompiler user32)
+
+    add_library(project6_scarlett_abi STATIC src/scarlett_rhi_adapter.cpp)
+    target_include_directories(project6_scarlett_abi PUBLIC include)
+    target_compile_features(project6_scarlett_abi PUBLIC cxx_std_20)
+    target_link_libraries(project6_scarlett_abi PUBLIC project6_rhi project6_xbox_texture_layout
+                          project6_shader_container)
 
     if(BUILD_TESTING)
         add_executable(rhi_root_signature_test tests/d3d12_root_signature.cpp)
@@ -87,8 +101,17 @@ if(WIN32)
         target_link_libraries(rhi_blit_stress PRIVATE project6_rhi)
         add_test(NAME rhi.warp.blit_stress COMMAND rhi_blit_stress --warp 3 4 --gpu-timing)
 
+        add_executable(rhi_correctness_test tests/correctness.cpp)
+        target_link_libraries(rhi_correctness_test PRIVATE project6_rhi project6_xbox_texture_layout)
+        add_test(NAME rhi.warp.correctness COMMAND rhi_correctness_test --warp)
+
+        add_executable(p6_scarlett_abi_test tests/scarlett_abi_adapter.cpp)
+        target_link_libraries(p6_scarlett_abi_test PRIVATE project6_scarlett_abi)
+        add_test(NAME rhi.warp.scarlett_abi_adapter COMMAND p6_scarlett_abi_test --warp)
+
         set_tests_properties(rhi.warp.root_signature rhi.warp.descriptor_dispatch
                              rhi.warp.transfer_roundtrip rhi.warp.texture_replay rhi.warp.presentation rhi.warp.blit_stress
+                             rhi.warp.correctness rhi.warp.scarlett_abi_adapter
                              PROPERTIES TIMEOUT 60)
     endif()
 endif()
