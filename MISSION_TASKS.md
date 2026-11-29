@@ -16,7 +16,7 @@ through the shared GPU lease:
 - [x] **M1 — Comprehensive correctness audit**
 - [x] **M2 — Unified memory dependency adaptation**
 - [x] **M3 — Production-grade GPU heap allocator**
-- [ ] **M4 — Actual memory-reclaiming mip eviction**
+- [x] **M4 — Actual memory-reclaiming mip eviction**
 - [ ] **M5 — Asynchronous texture streaming**
 - [ ] **M6 — RDNA2 texture decoding optimization**
 - [ ] **M7 — Advanced VRAM residency management**
@@ -85,12 +85,35 @@ hardening) and `rhi.warp.memory_manager` (device-level 32 MiB in-flight upload w
 `wait_idle` releases it, accounting identity holds). `ctest -C Release`: 16/16 on WARP; hardware
 `--validate` passed.
 
-### M4 — Actual memory-reclaiming mip eviction — IN PROGRESS
+### M4 — Actual memory-reclaiming mip eviction — DONE (verified)
 
-Current state: `trim_vram_to_budget` "demotes" mips by calling `set_first_resident_mip(h, 1)`, which
-only clamps the SRV and increments `mip_clamped_texture_count` — **no VRAM is released**. Whole-
-texture `Evict` also keeps the allocation. The gap is real reclamation: dropping high-resolution mips
-must return their bytes to the suballocator and be reversible by promotion.
+`create_streaming_texture2d(w, h, format, resident_mips[, mip_levels])` splits the chain into a
+high-resolution placed resource (mips `[0, resident_mips)`) and a small always-resident tail
+resource (the remaining mips). `evict_texture_mips` drains both queues, destroys the
+high-resolution resource and returns its block to the suballocator — the bytes leave
+`heap_allocated_bytes` — while the tail stays sampleable, so a blit at an evicted mip clamps to the
+first resident mip instead of dereferencing freed memory. `promote_texture_mips` reallocates the
+resource with undefined contents for the caller to re-upload (the streaming contract), and
+`set_texture_first_resident_mip` performs a real eviction for a streaming texture.
+
+Stats: `mip_streaming_texture_count`, `mip_evicted_texture_count`, `mip_reclaimed_bytes`,
+`mip_promotion_count`, `mip_clamped_blit_count`. Reads/uploads/copies/barriers of an evicted mip
+raise `std::logic_error` rather than touching a released resource.
+
+Test `test_mip_eviction_reclaims_memory` (inside `rhi.warp.memory_manager`): 9-mip texture with a
+3-mip head; byte-exact head and tail reads; eviction issued with a COPY upload still in flight
+reclaims exactly `high_mip_bytes()`, the identity holds, tail reads survive, evicted-mip reads
+throw; clamped blit samples the tail; promotion restores the head and re-upload is byte-exact;
+residency-API demotion to mip 5 evicts and clamps to mip 5.
+
+Code: `include/project6/rhi.hpp`, `src/d3d12_device.cpp`, `tests/memory_manager.cpp`.
+Verified: clean `/W4 /WX /EHsc /GR` build, `ctest -C Release` 16/16 on WARP, and on RTX 3050 Laptop
+under the shared GPU lease `rhi_memory_manager_test --hardware --validate`,
+`rhi_correctness_test --hardware --validate` and `p6_scarlett_abi_test --hardware --validate` all
+passed.
+
+Still open (next milestones): budget trimming does not yet evict mips automatically (M7), and
+promotion does not re-supply contents itself (streaming belongs to M5).
 
 ## Conventions
 

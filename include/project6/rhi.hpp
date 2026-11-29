@@ -81,6 +81,12 @@ struct MemoryStats {
     std::size_t resident_resource_count = 0;
     std::size_t evicted_resource_count = 0;
     std::size_t mip_clamped_texture_count = 0;
+    // Mip streaming: textures whose high-resolution mips live in an evictable resource.
+    std::size_t mip_streaming_texture_count = 0;
+    std::size_t mip_evicted_texture_count = 0;
+    std::uint64_t mip_reclaimed_bytes = 0;
+    std::uint64_t mip_promotion_count = 0;
+    std::uint64_t mip_clamped_blit_count = 0;
     std::uint64_t eviction_count = 0;
     std::uint64_t promotion_count = 0;
     std::uint64_t direct_committed_allocations = 0;
@@ -160,6 +166,13 @@ public:
         Texture2D(Texture2D&&) noexcept;
         Texture2D& operator=(Texture2D&&) noexcept;
         ~Texture2D();
+
+        [[nodiscard]] std::uint32_t mip_levels() const noexcept;
+        // Most-detailed mips held in the high-resolution resource: 0 once that resource is evicted.
+        [[nodiscard]] std::uint32_t resident_mip_count() const noexcept;
+        [[nodiscard]] bool high_mips_resident() const noexcept;
+        // Bytes the high-resolution resource occupies; 0 while it is evicted.
+        [[nodiscard]] std::uint64_t high_mip_bytes() const noexcept;
 
     private:
         friend class Device;
@@ -276,6 +289,24 @@ public:
                                              std::uint32_t mip_levels = 1) const;
     [[nodiscard]] Texture2D create_rgba8_texture(
         std::uint32_t width, std::uint32_t height, TextureUsage usage = TextureUsage::Sampled) const;
+    // A sampled texture split in two placed resources: mips [0, resident_mips) in the
+    // high-resolution resource and the remaining mips in a small always-resident tail. The tail keeps
+    // the texture sampleable after the high-resolution resource is evicted, so eviction returns real
+    // VRAM instead of only clamping the SRV. `resident_mips` must be at least 1 and leave a tail
+    // (pass 0 for `mip_levels` to use the whole chain for the base extent).
+    [[nodiscard]] Texture2D create_streaming_texture2d(std::uint32_t width, std::uint32_t height,
+                                                       TextureFormat format,
+                                                       std::uint32_t resident_mips,
+                                                       std::uint32_t mip_levels = 0) const;
+    // Returns the high-resolution mip resource to the allocator, so its bytes leave
+    // `heap_allocated_bytes`, while the tail stays resident and sampleable. Drains this device's
+    // queues first, so no submission that could read those mips is still in flight. Throws for a
+    // non-streaming texture or when the high mips are already evicted. Returns the reclaimed bytes.
+    [[nodiscard]] std::uint64_t evict_texture_mips(const Texture2D& texture) const;
+    // Reallocates the high-resolution resource with undefined contents; the caller re-uploads the
+    // evicted mips (a streaming path does that as the high mips come back into view). Returns the
+    // bytes allocated. Throws when the high mips are already resident.
+    [[nodiscard]] std::uint64_t promote_texture_mips(const Texture2D& texture) const;
     void upload(const Texture2D& destination, std::span<const std::byte> pixels, std::uint32_t mip = 0) const;
     void upload(const Texture2D& destination, const LinearRgba8View& pixels) const;
     void enqueue_upload(const Texture2D& destination, std::span<const std::byte> pixels, std::uint32_t mip = 0) const;
@@ -345,6 +376,11 @@ private:
     [[nodiscard]] const Buffer::Resource& check_range(
         const Buffer& buffer, std::size_t offset, std::size_t bytes) const;
     [[nodiscard]] const Texture2D::Resource& check_texture(const Texture2D& texture) const;
+    [[nodiscard]] Texture2D::Resource& check_texture_mutable(const Texture2D& texture) const;
+    [[nodiscard]] Texture2D create_texture2d_impl(std::uint32_t width, std::uint32_t height,
+                                                  TextureFormat format, TextureUsage usage,
+                                                  std::uint32_t mip_levels,
+                                                  std::uint32_t head_mips) const;
     void upload_buffer_range(const Buffer& destination, std::size_t offset,
                              std::span<const std::byte> bytes, bool synchronous) const;
     void upload_texture(const Texture2D::Resource& texture, const LinearRgba8View& pixels, bool synchronous) const;

@@ -505,6 +505,139 @@ void test_async_copy_ring_and_eviction(Adapter adapter) {
             "Destroying an in-flight async upload must retire its fence and reclaim its placed block");
 }
 
+void test_mip_eviction_reclaims_memory(Adapter adapter) {
+    DeviceOptions opts;
+    opts.staging_ring_bytes = 256ULL * 1024ULL;
+    opts.heap_chunk_bytes = 2ULL * 1024ULL * 1024ULL;
+    opts.enable_heap_suballocation = true;
+    Device dev(adapter, opts);
+
+    constexpr std::uint32_t width = 256U;
+    constexpr std::uint32_t height = 256U;
+    constexpr std::uint32_t total_mips = 9U;  // 256,128,64,32,16,8,4,2,1
+    constexpr std::uint32_t head_mips = 3U;   // 256,128,64 in the evictable resource
+    auto texture = dev.create_streaming_texture2d(width, height, TextureFormat::Rgba8Unorm,
+                                                 head_mips, total_mips);
+    require(texture.mip_levels() == total_mips && texture.resident_mip_count() == head_mips &&
+                texture.high_mips_resident() && texture.high_mip_bytes() > 0ULL,
+            "Streaming texture must start with a resident high-resolution resource");
+
+    // Each mip gets its own uniform color so a readback proves which mip was read.
+    const auto fill_mip = [](std::uint32_t mip) {
+        const std::uint32_t mip_width = std::max(1U, 256U >> mip);
+        const std::uint32_t mip_height = std::max(1U, 256U >> mip);
+        std::vector<std::byte> pixels(static_cast<std::size_t>(mip_width) * mip_height * 4U);
+        for (std::size_t p = 0; p < pixels.size(); p += 4U) {
+            pixels[p + 0] = static_cast<std::byte>(16U + mip);
+            pixels[p + 1] = static_cast<std::byte>(16U + mip);
+            pixels[p + 2] = static_cast<std::byte>(16U + mip);
+            pixels[p + 3] = static_cast<std::byte>(255U);
+        }
+        return pixels;
+    };
+    const auto require_uniform = [](const std::vector<std::byte>& pixels, std::uint32_t level,
+                                    const char* msg) {
+        const auto expected = static_cast<std::byte>(16U + level);
+        require(!pixels.empty() && pixels.size() % 4U == 0U, msg);
+        for (std::size_t p = 0; p < pixels.size(); p += 4U) {
+            if (pixels[p] != expected || pixels[p + 1] != expected || pixels[p + 2] != expected ||
+                pixels[p + 3] != std::byte{255}) {
+                throw std::runtime_error(msg);
+            }
+        }
+    };
+
+    for (std::uint32_t mip = 0; mip < total_mips; ++mip) {
+        dev.upload(texture, fill_mip(mip), mip);
+    }
+    require_uniform(dev.readback(texture, 0U), 0U, "Resident mip 0 readback mismatch");
+    require_uniform(dev.readback(texture, total_mips - 1U), total_mips - 1U,
+                    "Mip tail readback mismatch before eviction");
+    require_throws("A resident high-resolution resource cannot be promoted again",
+                   [&] { (void)dev.promote_texture_mips(texture); });
+
+    const auto before = dev.memory_stats();
+    const std::uint64_t high_bytes = texture.high_mip_bytes();
+    require(before.mip_streaming_texture_count == 1U && high_bytes > 0ULL,
+            "Streaming texture must be reported in MemoryStats");
+
+    // Leave COPY work on a high-resolution mip in flight: eviction must drain it before returning
+    // the resource, so this cannot race the upload.
+    dev.enqueue_upload(texture, fill_mip(1U), 1U);
+    const std::uint64_t reclaimed = dev.evict_texture_mips(texture);
+    require(reclaimed == high_bytes,
+            "Evicting the high-resolution mips must report exactly the bytes it released");
+    require(!texture.high_mips_resident() && texture.resident_mip_count() == 0U &&
+                texture.high_mip_bytes() == 0ULL,
+            "Evicted streaming texture must report no high-resolution mips");
+    require(dev.texture_first_resident_mip(texture) == head_mips,
+            "Eviction must move the first resident mip to the tail base");
+    require(!dev.is_texture_resident(texture),
+            "A texture whose high-resolution resource is evicted is not fully resident");
+
+    const auto after = dev.memory_stats();
+    require(after.mip_evicted_texture_count == 1U && after.mip_reclaimed_bytes == reclaimed,
+            "Mip eviction statistics must record the reclaimed bytes");
+    require(after.heap_allocated_bytes + reclaimed == before.heap_allocated_bytes,
+            "Evicted high-resolution bytes must leave heap_allocated_bytes");
+    require(after.heap_allocated_bytes + after.heap_free_bytes == after.heap_capacity_bytes,
+            "Heap accounting must stay exact across a mip eviction");
+
+    // The tail is what keeps the texture sampleable, and it is real retained memory.
+    require_uniform(dev.readback(texture, total_mips - 1U), total_mips - 1U,
+                    "Mip tail must survive eviction of the high-resolution mips");
+    require_throws("Reading an evicted high-resolution mip must fail instead of touching freed memory",
+                   [&] { (void)dev.readback(texture, 1U); });
+    require_throws("Evicting an already-evicted texture must be rejected",
+                   [&] { (void)dev.evict_texture_mips(texture); });
+    require_throws("Raising the first resident mip needs a promotion and a re-upload",
+                   [&] { dev.set_texture_first_resident_mip(texture, 0U); });
+
+    // Sampling an evicted texture clamps to the tail instead of dereferencing the freed resource.
+    auto target = dev.create_rgba8_texture(32U, 32U, TextureUsage::RenderTarget);
+    BlitOptions clamped_options;
+    clamped_options.source_mip = 0U;
+    dev.blit(texture, target, clamped_options);  // tail mip 0 == global mip 3
+    require_uniform(dev.readback(target, 0U), head_mips,
+                    "Blit of an evicted texture must sample the resident tail mip");
+    require(dev.memory_stats().mip_clamped_blit_count == 1ULL,
+            "Tail sampling must be reported as a clamped blit");
+
+    // Promotion reallocates the resource with undefined contents; the caller re-uploads.
+    const auto promoted_before = dev.memory_stats().heap_allocated_bytes;
+    const std::uint64_t restored = dev.promote_texture_mips(texture);
+    require(restored > 0ULL && texture.high_mips_resident() &&
+                texture.resident_mip_count() == head_mips &&
+                dev.texture_first_resident_mip(texture) == 0U,
+            "Promotion must restore the high-resolution mip resource");
+    const auto promoted = dev.memory_stats();
+    require(promoted.mip_promotion_count == 1ULL && promoted.mip_evicted_texture_count == 0U,
+            "Promotion statistics must clear the evicted count");
+    require(promoted.heap_allocated_bytes == promoted_before + restored,
+            "Promotion must re-reserve the high-resolution bytes in heap_allocated_bytes");
+    require(promoted.heap_allocated_bytes + promoted.heap_free_bytes == promoted.heap_capacity_bytes,
+            "Heap accounting must stay exact across a mip promotion");
+
+    dev.upload(texture, fill_mip(0U), 0U);
+    require_uniform(dev.readback(texture, 0U), 0U, "Re-promoted mip 0 readback mismatch");
+
+    // Demoting through the residency API is a real eviction for a streaming texture.
+    dev.set_texture_first_resident_mip(texture, 5U);
+    require(!texture.high_mips_resident() && dev.texture_first_resident_mip(texture) == 5U,
+            "set_texture_first_resident_mip must evict and record the tail-relative mip");
+    auto demoted_target = dev.create_rgba8_texture(8U, 8U, TextureUsage::RenderTarget);
+    dev.blit(texture, demoted_target, clamped_options);
+    require_uniform(dev.readback(demoted_target, 0U), 5U,
+                    "Blit must clamp to the mip recorded by the residency API");
+
+    const auto final_stats = dev.memory_stats();
+    require(final_stats.heap_allocated_bytes + final_stats.heap_free_bytes ==
+                final_stats.heap_capacity_bytes,
+            "Heap accounting must stay exact after residency-driven eviction");
+    require(final_stats.mip_reclaimed_bytes == reclaimed + high_bytes,
+            "Every eviction must be counted in mip_reclaimed_bytes");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -549,6 +682,7 @@ int main(int argc, char** argv) {
         test_cpu_owned_memory();
         test_async_copy_ring_and_eviction(adapter);
         test_empty_chunk_reclamation_after_gpu_work(adapter);
+        test_mip_eviction_reclaims_memory(adapter);
         test_mapped_memory_contract(adapter);
         if (validate) {
             // Device inside test_async_copy_ring_and_eviction destructs after GPU work, also verify fresh device validation:

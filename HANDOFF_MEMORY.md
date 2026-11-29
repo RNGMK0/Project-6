@@ -31,7 +31,7 @@ From Git Bash keep `MSYS2_ARG_CONV_EXCL='*'` on the configure line so `/W4` is n
 | --- | --- |
 | Async COPY queue + bounded UPLOAD staging ring | Implemented; cross-queue `Queue::Wait` on exact copy values, bounded fallback counted in stats. |
 | Heap suballocator | Implemented; 64 KiB-aligned chunks, address-ordered best fit, coalescing free, strict double-free/overlap rejection, **size-class chunk sizing** (ladder derived from `heap_chunk_bytes`, dedicated chunks for oversized requests), **empty-chunk reclamation behind a two-queue quiescence proof**, per-chunk/per-class/aggregate statistics. |
-| Residency / mip tail / budget trim | Implemented; `MakeResident`/`Evict`, LRU trim to 85% of the DXGI budget, pinned resources protected, mip-tail clamp. |
+| Residency / mip tail / budget trim | Implemented; `MakeResident`/`Evict`, LRU trim to 85% of the DXGI budget, pinned resources protected, mip-tail clamp. **Mip streaming** (`create_streaming_texture2d`) splits a chain into an evictable high-resolution resource and an always-resident tail; `evict_texture_mips` returns the high-mip bytes and `promote_texture_mips` reallocates them for re-upload. |
 | XMem adaptation (G1–G3) | Implemented on the same page table, staging ring, suballocator and residency table. Tools memory and the CRT arena remain opt-in because a retail PC has neither. |
 | Memory contracts | `project6::memory::CpuOwnedMemory` (VirtualAlloc, alignment, guard page), `DirtyRegionTracker`, `Device::create_mapped_upload_buffer`/`create_mapped_readback_buffer`, `Device::readback(MappedBuffer)`. |
 | Correctness audit | Fence-event sharing, partial-allocation rollback, chunk geometry, free-list corruption, index overflow, unbounded deferred frees, usage under-reporting and mip-clamp underflow fixed with regression tests. |
@@ -53,7 +53,13 @@ Full contract table and ordering rules: `docs/MEMORY_ARCHITECTURE.md` §5.
    counters. Heap capacity does not shrink the instant a resource dies: call
    `reclaim_empty_heap_chunks()` after a drain when VRAM must actually go back to the driver, and do
    not hold a `Texture2D`/`Buffer` past the point where its chunk should become recoverable.
-7. `Device` is externally serialized. `ScarlettRhiBridge` already holds one mutex across its calls; if
+7. Streaming textures: build large or partially-resident sampled textures with
+   `create_streaming_texture2d(w, h, format, resident_mips)`. `evict_texture_mips` releases the
+   high-resolution resource (real bytes, drained first) and keeps the tail sampleable;
+   `promote_texture_mips` reallocates it with undefined contents, so re-upload the mips you need
+   before sampling them. Reading or uploading an evicted mip raises `std::logic_error`; a blit of an
+   evicted texture clamps to the first resident mip and is counted in `mip_clamped_blit_count`.
+8. `Device` is externally serialized. `ScarlettRhiBridge` already holds one mutex across its calls; if
    the runtime module calls `Device` from several threads it must provide that serialization itself.
 
 ## Known gaps (explicit, not approximated)
@@ -61,6 +67,9 @@ Full contract table and ordering rules: `docs/MEMORY_ARCHITECTURE.md` §5.
 - Reclamation is whole-chunk and conservative by construction: a chunk that empties is held until
   both queues completed past the last submitted sequence at that moment, and a chunk holding one
   long-lived resource is never released even if the rest of it is idle.
+- Mip eviction is explicit and frame-boundary: `trim_vram_to_budget` does not yet choose streaming
+  textures for automatic eviction, and `promote_texture_mips` does not fetch contents (the streaming
+  policy is the caller's, until M5/M7 land).
 - No compaction/defragmentation, and a dedicated oversized chunk is not split into smaller classes.
 - `Device` has no public COPY-queue fence getter; reclamation observes both queues internally and
   callers that need copy completion use `wait_idle`.
@@ -78,7 +87,9 @@ Full contract table and ordering rules: `docs/MEMORY_ARCHITECTURE.md` §5.
   rules (hardening, exact size-class placement and per-class accounting, the fence-quiescence matrix
   for withholding vs. allowing reclamation, dirty tracking, CPU-owned pages and guard page); the
   extended `rhi.warp.memory_manager` adds mapped-buffer GPU visibility, heap accounting
-  reconciliation and device-level empty-chunk reclamation.
+  reconciliation, device-level empty-chunk reclamation and the mip-streaming eviction/promotion
+  case (eviction with a COPY upload still in flight, byte-exact tail reads, clamped blit, promotion
+  and re-upload, residency-driven demotion).
 - Hardware on RTX 3050 Laptop (PCI `10de:25a2`, subsystem `13b61462`):
   `rhi_memory_manager_test --hardware --validate` (run twice, including the device-level case that a
   chunk is withheld while a 32 MiB upload is outstanding and reclaimed after `wait_idle`),

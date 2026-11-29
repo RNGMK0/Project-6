@@ -289,3 +289,57 @@ device test asserts it.
 - `Device` exposes the direct-queue fence publicly but not the COPY-queue fence; reclamation observes
   both internally, and callers that need copy completion use `wait_idle`.
 - No performance claim: this branch records no new timing measurements for the allocator changes.
+
+## 7. Mip streaming and memory-reclaiming eviction (Milestone 4)
+
+Whole-texture residency (`Evict`) never released VRAM: it unpins the resource. Mip demotion was also
+bookkeeping only — the SRV was clamped and `mip_clamped_texture_count` incremented while the
+high-resolution mips stayed allocated. Milestone 4 makes dropping mips actually return memory.
+
+### The split
+
+`Device::create_streaming_texture2d(width, height, format, resident_mips[, mip_levels])` creates a
+sampled texture as two placed resources in the same suballocator:
+
+- **high-resolution resource**: mips `[0, resident_mips)`, i.e. the bulk of the bytes;
+- **mip tail**: the remaining (small) mips, created as its own resource with the reduced base extent
+  and `MipLevels = mip_levels - resident_mips`. The tail is pinned in the residency table, because it
+  is what keeps the texture sampleable when the high mips are gone.
+
+In-memory layouts are still computed from the full chain, so `Texture2D::mip_levels()`,
+`upload(..., mip)`, `readback(..., mip)` and `copy_texture_region` keep addressing global mip
+indices; the device maps each mip to its resource and local subresource index.
+
+### Eviction and promotion
+
+- `evict_texture_mips(texture)` waits for both queues (the proof that nothing can read the
+  high-resolution resource), releases it through the normal fence-guarded block release, and zeroes
+  its capacity. `MemoryStats::heap_allocated_bytes` drops by the resource's `SizeInBytes`, and the
+  emptied chunk becomes reclaimable through the Milestone 3 quiescence path. Returns the reclaimed
+  bytes.
+- `promote_texture_mips(texture)` reallocates the high-resolution resource from the same head
+  descriptor with **undefined contents** and returns the bytes allocated. The caller re-uploads the
+  mips; a streaming path does that as they come back into view. There is no hidden CPU mirror.
+- `set_texture_first_resident_mip` on a streaming texture performs a real eviction when the new
+  first resident mip is in the tail, and records the tail-relative clamp. Lowering it again without
+  a promotion raises `std::logic_error`, because the data is gone.
+
+### Semantics the caller can rely on
+
+- Reading, uploading, copying or barrier-transitioning a mip in an evicted high-resolution resource
+  throws `std::logic_error`; it never touches a released resource.
+- A blit (and `present`) of a streaming texture whose high mips are evicted clamps to the first
+  resident mip and counts a `mip_clamped_blit_count`. For a texture created with plain
+  `create_texture2d`, the residency clamp stays advisory and the data is still intact, so blits keep
+  the requested mip.
+- `texture_first_resident_mip` returns the first globally resident mip (tail base plus any recorded
+  tail-relative clamp); `is_texture_resident` reports whether the high-resolution resource is present.
+
+### What remains open
+
+- Budget trimming does not yet pick streaming textures for automatic eviction; `trim_vram_to_budget`
+  still only demotes bookkeeping and evicts whole heaps. M7 owns the policy.
+- Promotion does not re-supply contents; M5 owns asynchronous streaming of the promoted mips.
+- Eviction drains both queues, so it is a frame-boundary operation, not a per-draw one.
+- Eviction granularity is the split point chosen at creation; there is no arbitrary per-mip sliding
+  window. No performance claim is made: this branch records no new timing measurements.

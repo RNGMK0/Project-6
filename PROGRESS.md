@@ -200,6 +200,11 @@ hardware.
     the moment the chunk emptied, so work still in flight anywhere blocks reclamation. Reclamation
     runs before new chunk allocation, after budget trimming and when deferred frees complete, and
     `MemoryStats` reports per-class capacity, reclaimed bytes/chunks and pending reclamations.
+  - **Mip streaming**: `create_streaming_texture2d` splits a chain into an evictable high-resolution
+    placed resource and an always-resident tail. `evict_texture_mips` drains both queues, returns the
+    high-mip block (so `heap_allocated_bytes` really drops) and leaves the tail sampleable; blits of
+    an evicted texture clamp to the first resident mip, and `promote_texture_mips` reallocates the
+    resource for a caller re-upload. Evicted-mip reads/uploads throw instead of touching freed memory.
   - **Memory contracts**: `project6::memory::CpuOwnedMemory` (VirtualAlloc reservation, arbitrary
     power-of-two alignment, optional `PAGE_GUARD` overrun page) for engine memory that genuinely needs
     a dereferenceable CPU pointer, `DirtyRegionTracker`, and `Device::create_mapped_upload_buffer` /
