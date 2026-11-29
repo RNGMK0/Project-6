@@ -95,6 +95,23 @@ struct MemoryStats {
     std::uint64_t direct_committed_allocations = 0;
 };
 
+/// Counters relative to the previous snapshot (or to the baseline set by
+/// `reset_performance_baseline`). The first snapshot only establishes the baseline.
+struct PerformanceSnapshot {
+    std::uint64_t frame_index = 0;
+    std::uint64_t frames_since_previous = 0;
+    double elapsed_seconds_since_previous = 0.0;
+    double frames_per_second = 0.0;
+    std::uint64_t copy_submissions_since_previous = 0;
+    std::uint64_t uploaded_bytes_since_previous = 0;
+    std::uint64_t streamed_bytes_since_previous = 0;
+    std::uint64_t evictions_since_previous = 0;
+    std::uint64_t promotions_since_previous = 0;
+    std::uint64_t heap_allocated_bytes = 0;
+    std::uint64_t local_usage_bytes = 0;
+    std::uint64_t local_budget_bytes = 0;
+};
+
 struct BlitGpuTiming {
     std::uint64_t draw_count;
     double total_milliseconds;
@@ -387,6 +404,11 @@ public:
     [[nodiscard]] std::uint32_t texture_first_resident_mip(const Texture2D& texture) const;
     [[nodiscard]] bool is_texture_resident(const Texture2D& texture) const;
     [[nodiscard]] MemoryStats memory_stats() const;
+    // CPU-side monitoring: transfer churn and residency activity since the previous call, plus the
+    // frame rate implied by `advance_frame`. The first call establishes a baseline and reports zero
+    // deltas. This is instrumentation, not a GPU timer; use enable_blit_gpu_timing for GPU intervals.
+    [[nodiscard]] PerformanceSnapshot performance_snapshot() const;
+    void reset_performance_baseline() const;
 
     void wait_idle() const;
 

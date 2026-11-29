@@ -26,8 +26,8 @@ through the shared GPU lease:
 - [ ] **M11 — Native resource correctness**
 - [ ] **M12 — PC graphics settings infrastructure**
 - [ ] **M13 — DLSS and upscaler infrastructure**
-- [ ] **M14 — Performance monitoring**
-- [ ] **M15 — VIctory comparison framework**
+- [x] **M14 — Performance monitoring**
+- [ ] **M15 — VIctory comparison framework — BLOCKED**
 - [ ] **M16 — Extended stress testing**
 - [ ] **M17 — Memory footprint reduction**
 - [ ] **M18 — Integration readiness package for Codex**
@@ -189,6 +189,40 @@ lease `rhi_memory_manager_test --hardware --validate` and `p6_scarlett_abi_test 
 Still open: the policy has no visibility input (it uses LRU only), so a texture that is on screen
 but untouched since a previous frame is as cold as any other until the caller touches it; and the
 streamer that decides which mips to bring back is still the caller's.
+
+### M14 — Performance monitoring — DONE (verified)
+
+`Device::performance_snapshot()` reports deltas since the previous call: frame index and frames since
+the previous snapshot, wall-clock interval and the implied frame rate from `advance_frame`, COPY
+submissions, uploaded bytes (payload plus staging padding, counted where the submission is recorded),
+streamed bytes, evictions and promotions, plus the current heap allocation, local usage and budget.
+The first call establishes a baseline and returns zeros; `reset_performance_baseline()` does the
+same on demand. It is CPU-side instrumentation only — GPU intervals stay with
+`enable_blit_gpu_timing`/`take_blit_gpu_timing`, so nothing here claims GPU timing.
+
+Test `test_performance_monitoring`: baseline zeros, a staged upload visible as a COPY submission and
+uploaded bytes, no frame rate without `advance_frame`, two advances producing a frame delta, a
+positive interval and frame rate, a clean reset, and continued counting afterwards.
+
+Code: `include/project6/rhi.hpp`, `src/d3d12_device.cpp`, `tests/memory_manager.cpp`.
+Verified: clean `/W4 /WX /EHsc /GR` build, `ctest -C Release` 16/16 on WARP,
+`rhi_memory_manager_test --hardware --validate` passed on the RTX 3050 Laptop.
+
+Not done here: no exported log/JSON format (M15 would consume one), and no per-draw CPU timings.
+
+### M15 — VIctory comparison framework — BLOCKED
+
+Blocked on absent input, not on code. A comparison framework needs a reference workload from the
+same title route: recorded frame times, memory samples and transfer traces with build settings,
+internal render scale, mip settings and fixed landmarks. This repository contains only the filtered
+`docs/evidence/victory-reference.log` excerpt (copy shapes and float readback sizes) — the full
+VIctory logs live under `D:\gta 6`, outside the worktree and outside this mission's permitted scope,
+and `HANDOFF_MEMORY.md` already records that no VIctory memory/transfer baseline exists here.
+
+Building the harness without a matched route would produce numbers nothing can be compared against,
+which is exactly what this mission forbids. Unblock requires the authorised reference run and its
+logs; the memory side already exposes what such a comparison would consume (`MemoryStats`,
+`PerformanceSnapshot`, `BlitGpuTiming`, `--xmem-throughput`).
 
 ## Conventions
 

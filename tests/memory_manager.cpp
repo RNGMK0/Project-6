@@ -830,6 +830,58 @@ void test_budget_driven_mip_eviction(Adapter adapter) {
     dev.set_vram_budget_override(0ULL);
 }
 
+void test_performance_monitoring(Adapter adapter) {
+    DeviceOptions opts;
+    opts.staging_ring_bytes = 256ULL * 1024ULL;
+    Device dev(adapter, opts);
+
+    // The first snapshot only establishes a baseline.
+    const auto baseline = dev.performance_snapshot();
+    require(baseline.copy_submissions_since_previous == 0ULL &&
+                baseline.uploaded_bytes_since_previous == 0ULL &&
+                baseline.frames_since_previous == 0ULL,
+            "The first performance snapshot must report zero deltas");
+
+    auto texture = dev.create_texture2d(128U, 128U, TextureFormat::Rgba8Unorm);
+    const std::vector<std::byte> pixels(static_cast<std::size_t>(128U) * 128U * 4U, std::byte{9});
+    dev.upload(texture, pixels);
+    auto target = dev.create_rgba8_texture(128U, 128U, TextureUsage::RenderTarget);
+    dev.blit(texture, target);
+    (void)dev.readback(target, 0U);
+
+    const auto first = dev.performance_snapshot();
+    require(first.copy_submissions_since_previous >= 1ULL,
+            "The staged upload must show up as a COPY submission");
+    require(first.uploaded_bytes_since_previous >= pixels.size(),
+            "Uploaded bytes must count the payload and its staging padding");
+    require(first.frames_since_previous == 0ULL && first.frames_per_second == 0.0,
+            "No frame advance means no frame rate");
+
+    dev.advance_frame();
+    dev.advance_frame();
+    const auto second = dev.performance_snapshot();
+    require(second.frames_since_previous == 2ULL,
+            "Frame deltas must follow advance_frame");
+    require(second.elapsed_seconds_since_previous > 0.0 && second.frames_per_second > 0.0,
+            "A frame interval must produce an elapsed time and a frame rate");
+    require(second.copy_submissions_since_previous == 0ULL,
+            "The second snapshot must only report the interval's own work");
+
+    dev.reset_performance_baseline();
+    const auto cleared = dev.performance_snapshot();
+    require(cleared.frames_since_previous == 0ULL && cleared.copy_submissions_since_previous == 0ULL &&
+                cleared.uploaded_bytes_since_previous == 0ULL,
+            "Resetting the baseline must clear every delta");
+
+    dev.upload(texture, pixels);
+    const auto after_reset = dev.performance_snapshot();
+    require(after_reset.copy_submissions_since_previous >= 1ULL &&
+                after_reset.uploaded_bytes_since_previous >= pixels.size(),
+            "Monitoring must keep counting after a baseline reset");
+    require(after_reset.heap_allocated_bytes >= static_cast<std::uint64_t>(pixels.size()),
+            "Snapshots must carry the current heap allocation figure");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -877,6 +929,7 @@ int main(int argc, char** argv) {
         test_mip_eviction_reclaims_memory(adapter);
         test_async_texture_streaming(adapter);
         test_budget_driven_mip_eviction(adapter);
+        test_performance_monitoring(adapter);
         test_mapped_memory_contract(adapter);
         if (validate) {
             // Device inside test_async_copy_ring_and_eviction destructs after GPU work, also verify fresh device validation:

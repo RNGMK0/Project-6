@@ -1,4 +1,6 @@
 #include "project6/rhi.hpp"
+
+#include <chrono>
 #include "project6/constant_ring.hpp"
 #include "project6/d3d12_root_signature.hpp"
 #include "project6/memory_contracts.hpp"
@@ -524,6 +526,19 @@ struct Device::State {
 
     std::atomic<std::uint64_t> staging_fallback_allocations{0};
     std::atomic<std::uint64_t> copy_queue_submissions{0};
+    std::atomic<std::uint64_t> uploaded_bytes{0};
+    struct PerformanceBaseline {
+        bool valid = false;
+        std::uint64_t frame_index = 0;
+        std::uint64_t copy_submissions = 0;
+        std::uint64_t uploaded_bytes = 0;
+        std::uint64_t streamed_bytes = 0;
+        std::uint64_t evictions = 0;
+        std::uint64_t promotions = 0;
+        std::chrono::steady_clock::time_point time{};
+    };
+    mutable PerformanceBaseline perf_baseline{};
+    mutable std::mutex perf_mutex;
     std::atomic<std::uint64_t> direct_queue_wait_on_copy_count{0};
     std::atomic<std::uint64_t> copy_queue_wait_on_direct_count{0};
     std::atomic<std::uint64_t> direct_committed_allocations{0};
@@ -1190,6 +1205,7 @@ struct Device::State {
         copy_error = copy_queue->Signal(copy_queue_fence.Get(), complete);
         check(copy_error, "Signal D3D12 copy fence");
         ++copy_queue_submissions;
+        uploaded_bytes.fetch_add(staging_bytes);
         slot.fence_value = complete;
         slot.target = target;
         slot.fallback_staging = std::move(fallback_staging);
@@ -3004,6 +3020,50 @@ MemoryStats Device::memory_stats() const {
     stats.promotion_count = state_->promotion_count.load();
     stats.direct_committed_allocations = state_->direct_committed_allocations.load();
     return stats;
+}
+
+PerformanceSnapshot Device::performance_snapshot() const {
+    const auto stats = memory_stats();
+    const auto now = std::chrono::steady_clock::now();
+    const std::uint64_t frame = state_->frame_index.load();
+    const std::uint64_t copies = stats.copy_queue_submissions;
+    const std::uint64_t uploaded = state_->uploaded_bytes.load();
+    const std::uint64_t streamed = state_->streamed_bytes.load();
+    const std::uint64_t evictions = stats.eviction_count;
+    const std::uint64_t promotions = stats.promotion_count;
+
+    PerformanceSnapshot out;
+    out.frame_index = frame;
+    out.heap_allocated_bytes = stats.heap_allocated_bytes;
+    out.local_usage_bytes = stats.local_usage_bytes;
+    out.local_budget_bytes = stats.local_budget_bytes;
+
+    const std::lock_guard lock(state_->perf_mutex);
+    auto& baseline = state_->perf_baseline;
+    if (!baseline.valid) {
+        baseline = State::PerformanceBaseline{true, frame, copies, uploaded, streamed, evictions,
+                                             promotions, now};
+        return out;
+    }
+    out.frames_since_previous = frame - baseline.frame_index;
+    out.copy_submissions_since_previous = copies - baseline.copy_submissions;
+    out.uploaded_bytes_since_previous = uploaded - baseline.uploaded_bytes;
+    out.streamed_bytes_since_previous = streamed - baseline.streamed_bytes;
+    out.evictions_since_previous = evictions - baseline.evictions;
+    out.promotions_since_previous = promotions - baseline.promotions;
+    const double seconds = std::chrono::duration<double>(now - baseline.time).count();
+    out.elapsed_seconds_since_previous = seconds;
+    if (seconds > 0.0 && out.frames_since_previous > 0ULL) {
+        out.frames_per_second = static_cast<double>(out.frames_since_previous) / seconds;
+    }
+    baseline = State::PerformanceBaseline{true, frame, copies, uploaded, streamed, evictions,
+                                         promotions, now};
+    return out;
+}
+
+void Device::reset_performance_baseline() const {
+    const std::lock_guard lock(state_->perf_mutex);
+    state_->perf_baseline.valid = false;
 }
 
 void Device::wait_idle() const {

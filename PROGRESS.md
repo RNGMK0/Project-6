@@ -213,6 +213,11 @@ hardware.
     test's `--bench`: 15.7–16.6x on a 2048x2048 BC1 64KB_S layout, 6.9x on 1024x1024 RGBA8 4KB_S and
     4.1–4.7x on 1280x720 BC3 4KB_D versus the previous per-texel loop, with byte-identical output
     checked against a reference loop.
+  - **Residency policy and monitoring**: `trim_vram_to_budget` evicts unpinned streaming textures'
+    high-resolution mips by LRU until live usage is at or below 85% of the budget, then falls back to
+    the whole-heap trim; capacity is deliberately not the metric. `Device::performance_snapshot()`
+    reports per-interval COPY submissions, uploaded/streamed bytes, eviction/promotion counts, heap
+    usage and the frame rate implied by `advance_frame` (CPU-side instrumentation, not GPU timing).
   - **Memory contracts**: `project6::memory::CpuOwnedMemory` (VirtualAlloc reservation, arbitrary
     power-of-two alignment, optional `PAGE_GUARD` overrun page) for engine memory that genuinely needs
     a dereferenceable CPU pointer, `DirtyRegionTracker`, and `Device::create_mapped_upload_buffer` /
