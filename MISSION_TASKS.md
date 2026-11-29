@@ -30,7 +30,7 @@ through the shared GPU lease:
 - [ ] **M15 — VIctory comparison framework — BLOCKED**
 - [x] **M16 — Extended stress testing**
 - [ ] **M17 — Memory footprint reduction**
-- [ ] **M18 — Integration readiness package for Codex**
+- [x] **M18 — Integration readiness package for Codex**
 
 ## Verified status and evidence
 
@@ -237,6 +237,31 @@ Observed: WARP 4,780 cycles in 5 s; RTX 3050 Laptop `--hardware --validate --soa
 in 30 s, exit 0, so GPU-based validation recorded no errors. Reclaimed bytes and promotions match the
 cycle count in both runs. This is a bounded soak, not a multi-hour burn-in: the mode takes any
 duration up to 3600 s so a longer run is a flag, not new code.
+
+### M18 — Integration readiness package for Codex — DONE
+
+`docs/INTEGRATION_READINESS.md` is the handoff package: the stable call surface with its guarantees,
+the invariants a caller can assert (accounting identity, quiescence proof, evicted-mip behaviour,
+staging lifetime, external serialization), reproducible verification commands including the shared
+GPU lease, recorded results, and an explicit list of what is not shipped (M8–M13, M15, M17). It adds
+no requirement on the bridge's existing resource-ID, address or fence APIs, and does not touch
+Codex's worktree.
+
+## Session log on `native-memory`
+
+| commit | milestone | verification |
+| --- | --- | --- |
+| `c8b326c` | roadmap + M1–M3 re-verified | code symbols present, clean build, ctest 16/16 |
+| `175e569` | M4 memory-reclaiming mip eviction | ctest 16/16, hardware memory manager + correctness + Scarlett `--validate` |
+| `b786d6f` | M5 asynchronous mip streaming | ctest 16/16, hardware memory manager + transfer + Scarlett `--validate` |
+| `9ccbe97` | M6 RDNA2 decode optimization | byte-equivalence test, 4.1–16.6x measured, ctest 16/16, hardware Scarlett |
+| `4acbea7` | M7 budget-driven mip eviction | ctest 16/16, hardware memory manager + Scarlett `--validate` |
+| `e6e6f72` | M14 performance snapshots; M15 blocked | ctest 16/16, hardware memory manager `--validate` |
+| `a04b71e` | M16 bounded soak | 4,780 WARP cycles / 5 s, 6,824 hardware cycles / 30 s with validation |
+
+**Next actionable milestone: M8 (native descriptor management).** M9–M11 already have shipped
+foundations recorded in `PROGRESS.md` but were not reworked in this mission; M12, M13 and M17 are not
+started; M15 is blocked on reference data.
 
 ## Conventions
 
