@@ -534,6 +534,8 @@ struct Device::State {
     std::atomic<std::uint64_t> mip_reclaimed_bytes{0};
     std::atomic<std::uint64_t> mip_promotion_count{0};
     std::atomic<std::uint64_t> mip_clamped_blit_count{0};
+    std::atomic<std::uint64_t> streamed_mip_count{0};
+    std::atomic<std::uint64_t> streamed_bytes{0};
 
     mutable std::mutex vram_mutex;
     HeapSuballocator suballocator;
@@ -1078,6 +1080,15 @@ struct Device::State {
         const std::lock_guard lock(copy_mutex);
         check(copy_error, "D3D12 copy queue submission");
         wait_copy_for_locked(copy_sequence);
+    }
+
+    void wait_copy_fence(UINT64 value) {
+        if (value == 0ULL) {
+            return;
+        }
+        const std::lock_guard lock(copy_mutex);
+        check(copy_error, "D3D12 copy queue submission");
+        wait_copy_for_locked(value);
     }
 
     void wait_for_copy_dependencies_locked(std::span<const UINT64> copy_fences) {
@@ -2191,8 +2202,9 @@ void Device::upload_texture(const Texture2D::Resource& texture, const LinearRgba
     upload_texture_rows(texture, pixels.row(0).data(), pixels.row_pitch(), synchronous, 0);
 }
 
-void Device::upload_texture_rows(const Texture2D::Resource& texture, const std::byte* pixels,
-                                 std::size_t source_pitch, bool synchronous, std::uint32_t mip) const {
+std::uint64_t Device::upload_texture_rows(const Texture2D::Resource& texture, const std::byte* pixels,
+                                          std::size_t source_pitch, bool synchronous,
+                                          std::uint32_t mip) const {
     texture.require_resident_mip(mip);
     const auto target = texture.target_for(mip);
     state_->ensure_resident(target.vram_id, *target.block);
@@ -2228,6 +2240,7 @@ void Device::upload_texture_rows(const Texture2D::Resource& texture, const std::
             list->CopyTextureRegion(&image, 0, 0, 0, &linear, nullptr);
         });
     texture.pending_copy_fence = synchronous ? 0ULL : copy_done;
+    return synchronous ? 0ULL : copy_done;
 }
 
 std::vector<std::byte> Device::readback(const Texture2D& source, std::uint32_t mip) const {
@@ -2713,6 +2726,41 @@ std::uint64_t Device::evict_texture_mips(const Texture2D& texture) const {
     return reclaimed;
 }
 
+std::uint64_t Device::stream_texture_mips(const Texture2D& texture,
+                                          std::span<const TextureMipUpload> mips) const {
+    const auto& tex = check_texture(texture);
+    if (mips.empty()) {
+        return 0ULL;
+    }
+    if (tex.streams_mips() && !tex.head_resident) {
+        // The high-resolution resource must exist before any copy can target its mips.
+        (void)promote_texture_mips(texture);
+    }
+    std::uint64_t fence = 0ULL;
+    std::uint64_t bytes = 0ULL;
+    for (const auto& upload : mips) {
+        if (upload.mip >= tex.mips.size()) {
+            throw std::out_of_range("Streaming mip index exceeds the texture mip chain");
+        }
+        const auto& layout = tex.mips[upload.mip];
+        if (upload.pixels.size() != layout.rows * layout.row_bytes) {
+            throw std::invalid_argument(
+                "A streamed mip must be tightly packed at the mip's dimensions and format");
+        }
+        const std::uint64_t copy_fence =
+            upload_texture_rows(tex, upload.pixels.data(), layout.row_bytes, false, upload.mip);
+        fence = std::max(fence, copy_fence);
+        bytes += static_cast<std::uint64_t>(upload.pixels.size());
+    }
+    state_->streamed_mip_count.fetch_add(mips.size());
+    state_->streamed_bytes.fetch_add(bytes);
+    return fence;
+}
+
+void Device::wait_copy_fence(std::uint64_t value) const {
+    state_->wait_copy_fence(value);
+}
+
 std::uint64_t Device::promote_texture_mips(const Texture2D& texture) const {
     auto& tex = check_texture_mutable(texture);
     if (!tex.streams_mips()) {
@@ -2865,6 +2913,8 @@ MemoryStats Device::memory_stats() const {
     stats.mip_reclaimed_bytes = state_->mip_reclaimed_bytes.load();
     stats.mip_promotion_count = state_->mip_promotion_count.load();
     stats.mip_clamped_blit_count = state_->mip_clamped_blit_count.load();
+    stats.streamed_mip_count = state_->streamed_mip_count.load();
+    stats.streamed_bytes = state_->streamed_bytes.load();
     stats.eviction_count = state_->eviction_count.load();
     stats.promotion_count = state_->promotion_count.load();
     stats.direct_committed_allocations = state_->direct_committed_allocations.load();

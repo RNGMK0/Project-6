@@ -343,3 +343,29 @@ indices; the device maps each mip to its resource and local subresource index.
 - Eviction drains both queues, so it is a frame-boundary operation, not a per-draw one.
 - Eviction granularity is the split point chosen at creation; there is no arbitrary per-mip sliding
   window. No performance claim is made: this branch records no new timing measurements.
+
+## 8. Asynchronous mip streaming (Milestone 5)
+
+`Device::stream_texture_mips(texture, span<TextureMipUpload>)` is the streaming entry point. It is a
+batch API, not a per-mip one:
+
+1. an evicted streaming texture is promoted first, because the high-resolution resource must exist
+   before any copy can target its mips;
+2. each mip's tightly packed payload is validated against that mip's dimensions and format, then
+   copied into the staging ring (the caller's buffer is not retained);
+3. the copies are submitted on the dedicated COPY queue and the call returns the COPY-queue fence
+   covering the batch, or `0` for an empty batch.
+
+Ordering is the same contract as `enqueue_upload`: a blit or readback that touches the texture waits
+on its pending copy fence, so a draw submitted right after a batch observes the streamed bytes.
+`Device::wait_copy_fence(value)` observes the returned fence without draining the direct queue, which
+keeps streaming completion off the render thread's critical path.
+
+`MemoryStats::streamed_mip_count` and `streamed_bytes` count what was submitted (not what completed).
+The batch is still a sequence of per-mip `CopyTextureRegion` submissions sharing the staging ring, so
+a batch larger than the ring falls back exactly like any other upload and is counted in
+`staging_fallback_allocations`.
+
+What this does not do: it does not decide which mips a texture needs. That policy (view-driven, budget
+aware) belongs to M7, and the caller remains responsible for choosing the resident split at creation
+and for promoting before sampling an evicted mip.

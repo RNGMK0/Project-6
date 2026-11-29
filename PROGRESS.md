@@ -205,6 +205,8 @@ hardware.
     high-mip block (so `heap_allocated_bytes` really drops) and leaves the tail sampleable; blits of
     an evicted texture clamp to the first resident mip, and `promote_texture_mips` reallocates the
     resource for a caller re-upload. Evicted-mip reads/uploads throw instead of touching freed memory.
+    `stream_texture_mips` batches those re-uploads on the COPY queue (promoting first when needed)
+    and returns a fence that `wait_copy_fence` observes without draining the direct queue.
   - **Memory contracts**: `project6::memory::CpuOwnedMemory` (VirtualAlloc reservation, arbitrary
     power-of-two alignment, optional `PAGE_GUARD` overrun page) for engine memory that genuinely needs
     a dereferenceable CPU pointer, `DirtyRegionTracker`, and `Device::create_mapped_upload_buffer` /

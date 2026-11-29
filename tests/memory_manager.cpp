@@ -638,6 +638,108 @@ void test_mip_eviction_reclaims_memory(Adapter adapter) {
             "Every eviction must be counted in mip_reclaimed_bytes");
 }
 
+void test_async_texture_streaming(Adapter adapter) {
+    DeviceOptions opts;
+    opts.staging_ring_bytes = 256ULL * 1024ULL;
+    opts.heap_chunk_bytes = 2ULL * 1024ULL * 1024ULL;
+    opts.enable_heap_suballocation = true;
+    Device dev(adapter, opts);
+
+    constexpr std::uint32_t width = 256U;
+    constexpr std::uint32_t height = 256U;
+    constexpr std::uint32_t total_mips = 9U;
+    constexpr std::uint32_t head_mips = 3U;
+    auto texture = dev.create_streaming_texture2d(width, height, TextureFormat::Rgba8Unorm,
+                                                 head_mips, total_mips);
+
+    const auto make_mip = [](std::uint32_t value, std::uint32_t mip) {
+        const std::uint32_t mip_width = std::max(1U, 256U >> mip);
+        const std::uint32_t mip_height = std::max(1U, 256U >> mip);
+        std::vector<std::byte> pixels(static_cast<std::size_t>(mip_width) * mip_height * 4U);
+        for (std::size_t p = 0; p < pixels.size(); p += 4U) {
+            pixels[p + 0] = static_cast<std::byte>(value);
+            pixels[p + 1] = static_cast<std::byte>(value);
+            pixels[p + 2] = static_cast<std::byte>(value);
+            pixels[p + 3] = static_cast<std::byte>(255U);
+        }
+        return pixels;
+    };
+    const auto require_value = [](const std::vector<std::byte>& pixels, std::uint32_t value,
+                                 const char* msg) {
+        const auto expected = static_cast<std::byte>(value);
+        require(!pixels.empty() && pixels.size() % 4U == 0U, msg);
+        for (std::size_t p = 0; p < pixels.size(); p += 4U) {
+            if (pixels[p] != expected || pixels[p + 3] != std::byte{255}) {
+                throw std::runtime_error(msg);
+            }
+        }
+    };
+
+    std::vector<std::vector<std::byte>> level_data;
+    for (std::uint32_t mip = 0; mip < total_mips; ++mip) {
+        level_data.push_back(make_mip(16U + mip, mip));
+        dev.upload(texture, level_data.back(), mip);
+    }
+    require_value(dev.readback(texture, 8U), 24U, "Initial tail readback mismatch");
+
+    // Evict first: the streaming batch has to promote the high-resolution resource before copying.
+    (void)dev.evict_texture_mips(texture);
+    require(!texture.high_mips_resident() && dev.memory_stats().mip_evicted_texture_count == 1U,
+            "Streaming test requires an evicted texture");
+
+    std::vector<TextureMipUpload> batch;
+    std::uint64_t expected_bytes = 0ULL;
+    for (std::uint32_t mip = 0; mip < head_mips; ++mip) {
+        level_data[mip] = make_mip(64U + mip, mip);
+        batch.push_back(TextureMipUpload{mip, level_data[mip]});
+        expected_bytes += level_data[mip].size();
+    }
+    const std::uint64_t fence = dev.stream_texture_mips(texture, batch);
+    require(fence > 0ULL && texture.high_mips_resident(),
+            "Streaming an evicted texture must promote it and return a COPY fence");
+    require(dev.memory_stats().mip_promotion_count == 1ULL,
+            "Streaming must promote an evicted high-resolution resource");
+
+    // Waiting on the COPY fence alone must be enough to read the streamed bytes back.
+    dev.wait_copy_fence(fence);
+    require_value(dev.readback(texture, 0U), 64U, "Streamed mip 0 readback mismatch");
+    require_value(dev.readback(texture, 1U), 65U, "Streamed mip 1 readback mismatch");
+    require_value(dev.readback(texture, 2U), 66U, "Streamed mip 2 readback mismatch");
+
+    auto stream_stats = dev.memory_stats();
+    require(stream_stats.streamed_mip_count == 3ULL && stream_stats.streamed_bytes == expected_bytes,
+            "Streaming statistics must count every submitted mip and byte");
+    require(stream_stats.heap_allocated_bytes + stream_stats.heap_free_bytes ==
+                stream_stats.heap_capacity_bytes,
+            "Heap accounting must stay exact across a streaming batch");
+
+    // A draw submitted right after a batch must observe it: the direct queue waits on the copy dep.
+    auto target = dev.create_rgba8_texture(width, height, TextureUsage::RenderTarget);
+    level_data[0] = make_mip(200U, 0U);
+    const TextureMipUpload reupload{0U, level_data[0]};
+    const std::uint64_t second_fence = dev.stream_texture_mips(texture, {&reupload, 1U});
+    require(second_fence > 0ULL, "The second streaming batch must submit COPY work");
+    dev.blit(texture, target);
+    require_value(dev.readback(target, 0U), 200U,
+                  "A blit after a streaming batch must sample the streamed bytes");
+
+    stream_stats = dev.memory_stats();
+    require(stream_stats.streamed_mip_count == 4ULL &&
+                stream_stats.streamed_bytes == expected_bytes + level_data[0].size(),
+            "Streaming statistics must accumulate across batches");
+    require_value(dev.readback(texture, 8U), 24U, "Streaming must not disturb the resident tail");
+
+    require(dev.stream_texture_mips(texture, {}) == 0ULL,
+            "An empty streaming batch must not submit COPY work");
+    const std::vector<std::byte> tiny(4U, std::byte{0});
+    const TextureMipUpload wrong_size{0U, tiny};
+    require_throws("A mis-sized streamed mip must be rejected before submission",
+                   [&] { (void)dev.stream_texture_mips(texture, {&wrong_size, 1U}); });
+    const TextureMipUpload out_of_range{total_mips, level_data[0]};
+    require_throws("A streamed mip outside the chain must be rejected",
+                   [&] { (void)dev.stream_texture_mips(texture, {&out_of_range, 1U}); });
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -683,6 +785,7 @@ int main(int argc, char** argv) {
         test_async_copy_ring_and_eviction(adapter);
         test_empty_chunk_reclamation_after_gpu_work(adapter);
         test_mip_eviction_reclaims_memory(adapter);
+        test_async_texture_streaming(adapter);
         test_mapped_memory_contract(adapter);
         if (validate) {
             // Device inside test_async_copy_ring_and_eviction destructs after GPU work, also verify fresh device validation:

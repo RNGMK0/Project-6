@@ -17,7 +17,7 @@ through the shared GPU lease:
 - [x] **M2 — Unified memory dependency adaptation**
 - [x] **M3 — Production-grade GPU heap allocator**
 - [x] **M4 — Actual memory-reclaiming mip eviction**
-- [ ] **M5 — Asynchronous texture streaming**
+- [x] **M5 — Asynchronous texture streaming**
 - [ ] **M6 — RDNA2 texture decoding optimization**
 - [ ] **M7 — Advanced VRAM residency management**
 - [ ] **M8 — Native descriptor management**
@@ -114,6 +114,26 @@ passed.
 
 Still open (next milestones): budget trimming does not yet evict mips automatically (M7), and
 promotion does not re-supply contents itself (streaming belongs to M5).
+
+### M5 — Asynchronous texture streaming — DONE (verified)
+
+`stream_texture_mips(texture, span<TextureMipUpload>)` submits a batch of tightly packed mips on the
+dedicated COPY queue. An evicted streaming texture is promoted first, each payload is copied into the
+staging ring before the call returns (so the caller's buffer need not outlive it), and the call
+returns the COPY-queue fence covering the batch. `wait_copy_fence` observes that fence without
+draining the direct queue; blits and readbacks that touch the texture already wait on it through the
+per-texture copy dependency. `MemoryStats` reports `streamed_mip_count` and `streamed_bytes`.
+
+Test `test_async_texture_streaming` (inside `rhi.warp.memory_manager`): evict, stream mips 0–2 in one
+batch (promotion counted), wait on the COPY fence only and read the bytes back, a blit immediately
+after a second batch samples the new payload (proving the cross-queue dependency), the tail is
+undisturbed, an empty batch submits nothing, and mis-sized or out-of-range mips are rejected before
+submission.
+
+Code: `include/project6/rhi.hpp`, `src/d3d12_device.cpp`, `tests/memory_manager.cpp`.
+Verified: clean `/W4 /WX /EHsc /GR` build, `ctest -C Release` 16/16 on WARP; on the RTX 3050 Laptop
+under the shared GPU lease `rhi_memory_manager_test`, `rhi_transfer_test` and `p6_scarlett_abi_test`
+all passed with `--hardware --validate`.
 
 ## Conventions
 

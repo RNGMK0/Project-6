@@ -57,8 +57,10 @@ Full contract table and ordering rules: `docs/MEMORY_ARCHITECTURE.md` §5.
    `create_streaming_texture2d(w, h, format, resident_mips)`. `evict_texture_mips` releases the
    high-resolution resource (real bytes, drained first) and keeps the tail sampleable;
    `promote_texture_mips` reallocates it with undefined contents, so re-upload the mips you need
-   before sampling them. Reading or uploading an evicted mip raises `std::logic_error`; a blit of an
-   evicted texture clamps to the first resident mip and is counted in `mip_clamped_blit_count`.
+   before sampling them. `stream_texture_mips` batches those re-uploads on the COPY queue (promoting
+   first when needed) and returns the fence, which `wait_copy_fence` observes without draining the
+   direct queue. Reading or uploading an evicted mip raises `std::logic_error`; a blit of an evicted
+   texture clamps to the first resident mip and is counted in `mip_clamped_blit_count`.
 8. `Device` is externally serialized. `ScarlettRhiBridge` already holds one mutex across its calls; if
    the runtime module calls `Device` from several threads it must provide that serialization itself.
 
@@ -87,9 +89,10 @@ Full contract table and ordering rules: `docs/MEMORY_ARCHITECTURE.md` §5.
   rules (hardening, exact size-class placement and per-class accounting, the fence-quiescence matrix
   for withholding vs. allowing reclamation, dirty tracking, CPU-owned pages and guard page); the
   extended `rhi.warp.memory_manager` adds mapped-buffer GPU visibility, heap accounting
-  reconciliation, device-level empty-chunk reclamation and the mip-streaming eviction/promotion
-  case (eviction with a COPY upload still in flight, byte-exact tail reads, clamped blit, promotion
-  and re-upload, residency-driven demotion).
+  reconciliation, device-level empty-chunk reclamation   and the mip-streaming eviction/promotion
+  and asynchronous batching cases (eviction with a COPY upload still in flight, byte-exact tail
+  reads, clamped blit, promotion, a batch that promotes first, COPY-fence-only completion, and a
+  blit that samples a just-streamed mip through the cross-queue dependency).
 - Hardware on RTX 3050 Laptop (PCI `10de:25a2`, subsystem `13b61462`):
   `rhi_memory_manager_test --hardware --validate` (run twice, including the device-level case that a
   chunk is withheld while a 32 MiB upload is outstanding and reclaimed after `wait_idle`),

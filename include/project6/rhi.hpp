@@ -87,6 +87,9 @@ struct MemoryStats {
     std::uint64_t mip_reclaimed_bytes = 0;
     std::uint64_t mip_promotion_count = 0;
     std::uint64_t mip_clamped_blit_count = 0;
+    // Mips submitted through stream_texture_mips and the bytes those submissions carried.
+    std::uint64_t streamed_mip_count = 0;
+    std::uint64_t streamed_bytes = 0;
     std::uint64_t eviction_count = 0;
     std::uint64_t promotion_count = 0;
     std::uint64_t direct_committed_allocations = 0;
@@ -139,6 +142,12 @@ enum class PresentStatus { Submitted, Occluded };
 struct BlitOptions {
     std::array<float, 4> color_multiplier{1.0f, 1.0f, 1.0f, 1.0f};
     std::uint32_t source_mip = 0;
+};
+
+/// One mip of a streaming batch. `pixels` is copied into staging ring memory before the call returns.
+struct TextureMipUpload {
+    std::uint32_t mip = 0;
+    std::span<const std::byte> pixels;
 };
 
 class Device {
@@ -307,6 +316,15 @@ public:
     // evicted mips (a streaming path does that as the high mips come back into view). Returns the
     // bytes allocated. Throws when the high mips are already resident.
     [[nodiscard]] std::uint64_t promote_texture_mips(const Texture2D& texture) const;
+    // Streams tightly packed mips through the dedicated COPY queue as one batch. An evicted
+    // streaming texture is promoted first, so the high-resolution resource exists before the copies
+    // are recorded. Every payload is copied into the staging ring before the call returns. Returns
+    // the COPY-queue fence covering the batch (0 for an empty batch); draws and readbacks that touch
+    // the texture already wait for it, and `wait_copy_fence` observes it explicitly.
+    [[nodiscard]] std::uint64_t stream_texture_mips(
+        const Texture2D& texture, std::span<const TextureMipUpload> mips) const;
+    // Waits for a COPY-queue fence value without draining the direct queue.
+    void wait_copy_fence(std::uint64_t value) const;
     void upload(const Texture2D& destination, std::span<const std::byte> pixels, std::uint32_t mip = 0) const;
     void upload(const Texture2D& destination, const LinearRgba8View& pixels) const;
     void enqueue_upload(const Texture2D& destination, std::span<const std::byte> pixels, std::uint32_t mip = 0) const;
@@ -384,8 +402,10 @@ private:
     void upload_buffer_range(const Buffer& destination, std::size_t offset,
                              std::span<const std::byte> bytes, bool synchronous) const;
     void upload_texture(const Texture2D::Resource& texture, const LinearRgba8View& pixels, bool synchronous) const;
-    void upload_texture_rows(const Texture2D::Resource& texture, const std::byte* pixels,
-                             std::size_t pitch, bool synchronous, std::uint32_t mip) const;
+    // Returns the COPY-queue fence that covers the upload (0 for a synchronous upload).
+    std::uint64_t upload_texture_rows(const Texture2D::Resource& texture, const std::byte* pixels,
+                                      std::size_t pitch, bool synchronous,
+                                      std::uint32_t mip) const;
 
     std::shared_ptr<State> state_;
 };
