@@ -1,0 +1,16 @@
+# Filtered VIctory reference evidence
+# Local capture run-28dd71e7, frame 16000. Addresses and local paths omitted.
+# Uploads report destination location kind. Their subresource index was unlogged.
+op=7 copy=upload format=28 extent=64x128x1 source_offset=0 source_row_pitch=256 destination_origin=0,0,0 source_box=none
+op=12 copy=upload format=29 extent=64x150x1 source_offset=0 source_row_pitch=256 destination_origin=0,0,0 source_box=none
+op=13 copy=upload format=41 extent=64x320x1 source_offset=0 source_row_pitch=256 destination_origin=0,0,0 source_box=none
+op=9070 copy=readback format=2 extent=5x1x1 source_subresource=0 destination_offset=0 rows=1 logical_row_bytes=80
+op=9077 copy=readback format=2 extent=1x1x1 source_subresource=0 destination_offset=0 rows=1 logical_row_bytes=16
+
+# Local VIctory API trace, 2026-11-27. These were separate reference observations.
+event=texture_update_detected_after_upload first_level=3 frame_after_upload=581 action=reupload
+event=present frame=8192 planes=2
+event=texture_capacity_warning action=texture_wait
+
+# Project 6's copy fixtures use authored payloads and one subresource.
+# The source captures remain local.

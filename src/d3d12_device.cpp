@@ -428,9 +428,12 @@ struct Device::State {
         return sequence + 1;
     }
 
-    void enqueue(ID3D12CommandList* list, UINT64 complete) {
+    void execute(ID3D12CommandList* list) {
         ID3D12CommandList* lists[] = {list};
         queue->ExecuteCommandLists(1, lists);
+    }
+
+    void signal(UINT64 complete) {
         sequence = complete;
         queue_error = queue->Signal(fence.Get(), complete);
         check(queue_error, "Signal D3D12 queue fence");
@@ -495,14 +498,15 @@ struct Device::State {
         pending_resource = resource;
         pending_staging = staging;
         copy_fence = complete;
-        enqueue(commands.Get(), complete);
+        execute(commands.Get());
+        signal(complete);
         if (completion == CopyCompletion::Completed) {
             wait_for(complete);
         }
     }
 
-    void blit(const ComPtr<ID3D12Resource>& source, const ComPtr<ID3D12Resource>& target, UINT width, UINT height,
-              const BlitOptions& options) {
+    HRESULT blit(const ComPtr<ID3D12Resource>& source, const ComPtr<ID3D12Resource>& target, UINT width, UINT height,
+                 const BlitOptions& options, IDXGISwapChain3* swap_chain = nullptr, UINT sync_interval = 0) {
         const std::lock_guard lock(queue_mutex);
         const auto complete = next_completion();
         if (!blits) {
@@ -526,7 +530,10 @@ struct Device::State {
             throw;
         }
         blits->constants.commit();
-        enqueue(blits->slots[index].commands.Get(), complete);
+        execute(blits->slots[index].commands.Get());
+        const auto present_status = swap_chain ? swap_chain->Present(sync_interval, 0) : S_OK;
+        signal(complete);
+        return present_status;
     }
 
     void wait_idle() {
@@ -592,6 +599,15 @@ struct Device::Texture2D::Resource {
     TextureFormat format{};
 };
 
+struct Device::WindowSurface::Resource {
+    std::shared_ptr<State> owner;
+    ComPtr<IDXGISwapChain3> swap_chain;
+    HWND window;
+    DWORD thread;
+    std::uint32_t width;
+    std::uint32_t height;
+};
+
 Device::Buffer::Buffer(std::unique_ptr<Resource> resource) : resource_(std::move(resource)) {}
 Device::Buffer::Buffer(Buffer&&) noexcept = default;
 Device::Buffer& Device::Buffer::operator=(Buffer&&) noexcept = default;
@@ -605,6 +621,11 @@ Device::Texture2D::Texture2D(std::unique_ptr<Resource> resource) : resource_(std
 Device::Texture2D::Texture2D(Texture2D&&) noexcept = default;
 Device::Texture2D& Device::Texture2D::operator=(Texture2D&&) noexcept = default;
 Device::Texture2D::~Texture2D() = default;
+
+Device::WindowSurface::WindowSurface(std::unique_ptr<Resource> resource) : resource_(std::move(resource)) {}
+Device::WindowSurface::WindowSurface(WindowSurface&&) noexcept = default;
+Device::WindowSurface& Device::WindowSurface::operator=(WindowSurface&&) noexcept = default;
+Device::WindowSurface::~WindowSurface() = default;
 
 Device::Device(Adapter adapter) : state_(std::make_shared<State>(adapter)) {}
 Device::~Device() = default;
@@ -849,6 +870,63 @@ void Device::blit(const Texture2D& source, const Texture2D& destination, const B
         throw std::invalid_argument("Blit requires distinct, equally sized textures and a render target destination");
     }
     state_->blit(input.texture, output.texture, input.footprint.Footprint.Width, input.rows, options);
+}
+
+Device::WindowSurface Device::create_window_surface(void* hwnd, std::uint32_t width, std::uint32_t height) const {
+    const auto window = static_cast<HWND>(hwnd);
+    const auto thread = GetWindowThreadProcessId(window, nullptr);
+    constexpr auto max_dimension = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+    if (thread == 0 || thread != GetCurrentThreadId() || width == 0 || height == 0 ||
+        width > max_dimension || height > max_dimension) {
+        throw std::invalid_argument("A window surface requires a live HWND on this thread and supported dimensions");
+    }
+
+    ComPtr<IDXGIFactory2> factory;
+    check(state_->dxgi_adapter->GetParent(IID_PPV_ARGS(factory.GetAddressOf())), "Get DXGI swap-chain factory");
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = 2;
+    desc.Scaling = DXGI_SCALING_STRETCH;
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    ComPtr<IDXGISwapChain1> native_surface;
+    check(factory->CreateSwapChainForHwnd(state_->queue.Get(), window, &desc, nullptr, nullptr,
+              native_surface.GetAddressOf()), "Create D3D12 window swap chain");
+    auto surface = std::make_unique<WindowSurface::Resource>();
+    check(native_surface.As(&surface->swap_chain), "Get DXGI swap chain back-buffer index interface");
+    surface->owner = state_;
+    surface->window = window;
+    surface->thread = thread;
+    surface->width = width;
+    surface->height = height;
+    return WindowSurface(std::move(surface));
+}
+
+PresentStatus Device::present(const WindowSurface& surface, const Texture2D& source, std::uint32_t sync_interval) const {
+    if (!surface.resource_ || surface.resource_->owner != state_) {
+        throw std::invalid_argument("Window surface does not belong to this RHI device");
+    }
+    const auto& output = *surface.resource_;
+    if (output.thread != GetCurrentThreadId() || !IsWindow(output.window) || sync_interval > 4) {
+        throw std::invalid_argument("Present requires the live window on its thread and a sync interval of 0 to 4");
+    }
+    const auto& input = check_texture(source);
+    if (input.format != TextureFormat::Rgba8Unorm || input.footprint.Footprint.Width != output.width ||
+        input.rows != output.height) {
+        throw std::invalid_argument("Present requires an RGBA8 UNORM source matching the window surface");
+    }
+
+    ComPtr<ID3D12Resource> target;
+    const auto index = output.swap_chain->GetCurrentBackBufferIndex();
+    check(output.swap_chain->GetBuffer(index, IID_PPV_ARGS(target.GetAddressOf())), "Get current swap-chain buffer");
+    const auto status = state_->blit(input.texture, target, output.width, output.height, {}, output.swap_chain.Get(),
+                                    sync_interval);
+    check(status, "Present D3D12 window surface");
+    return status == DXGI_STATUS_OCCLUDED ? PresentStatus::Occluded : PresentStatus::Submitted;
 }
 
 void Device::wait_idle() const {

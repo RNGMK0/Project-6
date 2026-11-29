@@ -12,7 +12,7 @@ hardware.
   malformed inputs. It found five named graphics imports in the local x64
   image. `dumpbin` confirmed the names and table locations. A before-and-after
   SHA-256 comparison confirmed identical input bytes.
-- MSVC Release and all nine CTest cases pass locally. The mapped CBV ring
+- MSVC Release with `/W4 /WX /EHsc` and all ten CTest cases pass locally. The mapped CBV ring
   preserves distinct constants across four WARP draws that reuse two slots.
   The same pixel checks pass natively on the RTX 3050 Laptop GPU (PCI
   `10DE:25A2`, subsystem `13B61462`, NVIDIA driver `610.78`). The DXGI label
@@ -50,11 +50,15 @@ hardware.
   RGBA32 float 5×1 and 1×1. The two float readbacks return exactly 80 and 16
   logical bytes. The original trace supplied format and shape. The tests use
   authored bytes and select subresource zero.
+- The two-buffer DXGI surface submitted five 160×96 frames on hidden WARP and
+  five on a visible RTX window. Both runs used GPU-based validation. This
+  checks presentation submission and HWND/resource validation.
 
 ## Backlog
 
 | Priority | Work | Acceptance evidence |
 | --- | --- | --- |
+| 3 | Verify block-compressed texture region copies. | Start with an aligned, synthetic BC1 atlas copy. Check edge rules and unchanged blocks before replaying the observed 66×66 case. Its source mip extent remains unknown. |
 | 3 | Decode the verified title's tiled texture and graphics command contracts. | Record the exact resource layout, subresource data and command lifetimes, then compare a decoded texture with a linear reference. |
 | 3 | Build the guest-facing graphics adapter and shader translation path. | Run an original fixture through guest input, host command recording, and pixel readback. |
 | 4 | Exercise target-title rendering, streaming and presentation. | Compare frame captures, including streets, shadows, and textures under streaming pressure. |
@@ -81,3 +85,4 @@ The copy shapes come from the local VIctory `run-28dd71e7` frame 16000
 operation trace. Texture uploads report destination location kind, so the
 host test reduces them to one subresource. The logged float readbacks
 explicitly identify subresource zero and their tight guest row sizes.
+[Filtered reference log](docs/evidence/victory-reference.log)

@@ -69,6 +69,16 @@ checks chained blits, the order and bytes of captures, and recovery after
 a rejected command. To repeat it on the hardware adapter, run
 `rhi_texture_replay_test --hardware --validate` with Graphics Tools installed.
 
+`Device::create_window_surface` attaches a fixed-size two-buffer DXGI swap chain
+to a live HWND. `Device::present` draws a matching RGBA8 UNORM texture to the
+current back buffer. CTest runs the WARP presentation smoke test with a hidden
+window. Run `rhi_presentation_test --hardware --require-visible --validate` to
+exercise a visible test window on the hardware adapter with Graphics Tools installed.
+
+The [filtered VIctory reference log](docs/evidence/victory-reference.log) records
+the observed copy geometry and streaming events used to guide the tests. See
+[PROGRESS.md](PROGRESS.md) for hardware measurements and the remaining backlog.
+
 ## Validate descriptor notifications
 
 The portable descriptor tracker merges overlapping writes into slot ranges.

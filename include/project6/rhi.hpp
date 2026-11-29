@@ -48,6 +48,8 @@ enum class TextureFormat {
     Rgba32Float,
 };
 
+enum class PresentStatus { Submitted, Occluded };
+
 struct BlitOptions {
     std::array<float, 4> color_multiplier{1.0f, 1.0f, 1.0f, 1.0f};
 };
@@ -83,6 +85,20 @@ public:
         struct Resource;
 
         explicit Texture2D(std::unique_ptr<Resource> resource);
+        std::unique_ptr<Resource> resource_;
+    };
+
+    class WindowSurface {
+    public:
+        WindowSurface(WindowSurface&&) noexcept;
+        WindowSurface& operator=(WindowSurface&&) noexcept;
+        ~WindowSurface();
+
+    private:
+        friend class Device;
+        struct Resource;
+
+        explicit WindowSurface(std::unique_ptr<Resource> resource);
         std::unique_ptr<Resource> resource_;
     };
 
@@ -127,6 +143,12 @@ public:
     // Enqueue a shader blit between distinct, equally sized textures. Destination requires
     // RenderTarget usage. Transfers submitted afterward on this device observe the result.
     void blit(const Texture2D& source, const Texture2D& destination, const BlitOptions& options = {}) const;
+
+    // Wrap a live Windows HWND with a fixed-size flip swap chain. Create and present on its window thread.
+    [[nodiscard]] WindowSurface create_window_surface(void* hwnd, std::uint32_t width, std::uint32_t height) const;
+    // Draw a same-size RGBA8 UNORM texture to the current back buffer and present it.
+    [[nodiscard]] PresentStatus present(const WindowSurface& surface, const Texture2D& source,
+                                       std::uint32_t sync_interval = 1) const;
     void wait_idle() const;
 
 private:
