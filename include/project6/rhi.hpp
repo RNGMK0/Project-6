@@ -1,5 +1,8 @@
 #pragma once
 
+#include "project6/linear_texture.hpp"
+
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -14,9 +17,49 @@ enum class Adapter {
     Warp,
 };
 
+struct AdapterInfo {
+    std::wstring name;
+    std::uint32_t vendor_id;
+    std::uint32_t device_id;
+    std::uint32_t subsystem_id;
+    std::uint64_t luid;
+    std::uint64_t dedicated_video_memory;
+};
+
+struct LocalVideoMemory {
+    std::uint64_t budget_bytes;
+    std::uint64_t usage_bytes;
+};
+
+struct BlitGpuTiming {
+    std::uint64_t draw_count;
+    double total_milliseconds;
+};
+
 enum class TextureUsage {
     Sampled,
     RenderTarget,
+};
+
+enum class TextureFormat {
+    Rgba8Unorm,
+    Rgba8Srgb,
+    R32Float,
+    Rgba32Float,
+    Bc1Unorm,
+};
+
+struct TextureRegion2D {
+    std::uint32_t x;
+    std::uint32_t y;
+    std::uint32_t width;
+    std::uint32_t height;
+};
+
+enum class PresentStatus { Submitted, Occluded };
+
+struct BlitOptions {
+    std::array<float, 4> color_multiplier{1.0f, 1.0f, 1.0f, 1.0f};
 };
 
 class Device {
@@ -53,12 +96,38 @@ public:
         std::unique_ptr<Resource> resource_;
     };
 
+    class WindowSurface {
+    public:
+        WindowSurface(WindowSurface&&) noexcept;
+        WindowSurface& operator=(WindowSurface&&) noexcept;
+        ~WindowSurface();
+
+    private:
+        friend class Device;
+        struct Resource;
+
+        explicit WindowSurface(std::unique_ptr<Resource> resource);
+        std::unique_ptr<Resource> resource_;
+    };
+
     explicit Device(Adapter adapter = Adapter::Hardware);
     ~Device();
     Device(const Device&) = delete;
     Device& operator=(const Device&) = delete;
 
     [[nodiscard]] std::wstring adapter_name() const;
+    [[nodiscard]] const AdapterInfo& adapter_info() const noexcept;
+    [[nodiscard]] LocalVideoMemory local_video_memory() const;
+    // Enables timestamp queries for subsequent blits on this device.
+    void enable_blit_gpu_timing() const;
+    // Waits for the queue and consumes the timestamps collected since the last call.
+    [[nodiscard]] BlitGpuTiming take_blit_gpu_timing() const;
+
+    // Process-wide D3D12 diagnostic mode. Enable before creating any device.
+    static void enable_gpu_validation();
+    // Wait for this device's queue and fail if the debug layer recorded an error.
+    void check_gpu_validation() const;
+
     // Fresh buffers have unspecified contents until initialized by upload().
     [[nodiscard]] Buffer create_buffer(std::size_t bytes) const;
 
@@ -67,21 +136,44 @@ public:
     [[nodiscard]] std::vector<std::byte> readback(
         const Buffer& source, std::size_t offset, std::size_t bytes) const;
 
-    // One RGBA8 UNORM subresource. Transfers use tightly packed CPU rows.
+    // BC1 needs a block-aligned base extent and sampled usage.
+    // Packed uploads and readbacks use texel rows or BC1 block rows, respectively.
+    [[nodiscard]] Texture2D create_texture2d(std::uint32_t width, std::uint32_t height, TextureFormat format,
+                                             TextureUsage usage = TextureUsage::Sampled,
+                                             std::uint32_t mip_levels = 1) const;
     [[nodiscard]] Texture2D create_rgba8_texture(
         std::uint32_t width, std::uint32_t height, TextureUsage usage = TextureUsage::Sampled) const;
-    void upload(const Texture2D& destination, std::span<const std::byte> pixels) const;
-    [[nodiscard]] std::vector<std::byte> readback(const Texture2D& source) const;
+    void upload(const Texture2D& destination, std::span<const std::byte> pixels, std::uint32_t mip = 0) const;
+    void upload(const Texture2D& destination, const LinearRgba8View& pixels) const;
+    // Copies the CPU rows into retained staging memory, then submits without waiting for this copy.
+    // Later draws and readbacks on this device observe the upload in queue order.
+    void enqueue_upload(const Texture2D& destination, const LinearRgba8View& pixels) const;
+    [[nodiscard]] std::vector<std::byte> readback(const Texture2D& source, std::uint32_t mip = 0) const;
 
-    // Enqueue a shader blit between distinct, equally sized textures. Destination requires
-    // RenderTarget usage. Transfers submitted afterward on this device observe the result.
-    void blit(const Texture2D& source, const Texture2D& destination) const;
+    // Copy a region synchronously between distinct subresources of the same format.
+    // Coordinates are in texels. BC1 regions use the block-rounded mip extents.
+    void copy_texture_region(const Texture2D& source, TextureRegion2D region, const Texture2D& destination,
+                             std::uint32_t destination_x, std::uint32_t destination_y,
+                             std::uint32_t source_mip = 0, std::uint32_t destination_mip = 0) const;
+
+    // Enqueue a shader blit from RGBA8 or BC1 UNORM to a distinct, equally sized RGBA8
+    // UNORM render target. Later transfers on this device observe the result.
+    void blit(const Texture2D& source, const Texture2D& destination, const BlitOptions& options = {}) const;
+
+    // Wrap a live Windows HWND with a fixed-size flip swap chain. Create and present on its window thread.
+    [[nodiscard]] WindowSurface create_window_surface(void* hwnd, std::uint32_t width, std::uint32_t height) const;
+    // Draw a same-size RGBA8 UNORM texture to the current back buffer and present it.
+    [[nodiscard]] PresentStatus present(const WindowSurface& surface, const Texture2D& source,
+                                       std::uint32_t sync_interval = 1) const;
     void wait_idle() const;
 
 private:
     [[nodiscard]] const Buffer::Resource& check_range(
         const Buffer& buffer, std::size_t offset, std::size_t bytes) const;
     [[nodiscard]] const Texture2D::Resource& check_texture(const Texture2D& texture) const;
+    void upload_texture(const Texture2D::Resource& texture, const LinearRgba8View& pixels, bool synchronous) const;
+    void upload_texture_rows(const Texture2D::Resource& texture, const std::byte* pixels,
+                             std::size_t pitch, bool synchronous, std::uint32_t mip) const;
 
     std::shared_ptr<State> state_;
 };

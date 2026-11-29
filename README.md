@@ -9,13 +9,22 @@ requested byte range, while readback is an explicit request. The backend
 serializes copy submissions, records the resource transitions, and keeps both
 resources alive through the completion fence. This synchronous baseline gives
 future queue and allocator changes a byte-for-byte reference. The texture path
-accepts tightly packed RGBA8 rows and uses the device's copy footprint to
-transfer them between staging memory and a GPU texture.
+accepts tightly packed RGBA8 rows or a checked linear source with its own byte
+offset and row pitch. It copies the pixel rows into the device's staging
+footprint and returns tightly packed rows on readback.
+Tightly packed transfers also support sRGB RGBA8, R32 float, and RGBA32 float.
+The transfer test exercises five copy shapes from a local reference trace with
+authored payloads. [DXGI format definitions](https://learn.microsoft.com/en-us/windows/win32/api/dxgiformat/ne-dxgiformat-dxgi_format)
+`Device::enqueue_upload` copies the source bytes into staging and submits the
+transfer without waiting for that submission. Later graphics and readback
+operations on the device observe the upload in queue order. The copy allocator
+waits for its previous submission before reuse.
 
-A same-size texture blit records a full-screen draw on the same queue. It copies
-an SRV from a CPU heap into one of two shader-visible slots. A slot and its
-command allocator become reusable after their queue fence completes. Each
-submission retains its source and target textures until completion.
+A same-size texture blit records a full-screen draw on the same queue. Each
+draw binds a texture SRV and a CBV for its color multiplier. The backend
+copies the views into a shader-visible table and writes the constants into
+a persistently mapped upload ring. The submitting fence protects the
+descriptor table, constant range, command allocator, and texture references.
 
 ## Build and test on Windows
 
@@ -32,9 +41,43 @@ ctest --test-dir build -C Release --output-on-failure
 CTest uses Microsoft's WARP software adapter. The hardware command selects a
 D3D12-capable GPU using DXGI's high-performance preference when available. Both
 tests verify partial buffer uploads and a 65×7 RGBA8 texture whose rows require
-staging padding. Three queued draws use distinct textures and reuse a descriptor
-slot before all output pixels are checked. The test also rejects invalid
-transfers and blit bindings. GitHub Actions runs these checks on Windows.
+staging padding. Four queued draws check every output byte after descriptor
+and constant reuse, including two draws that sample earlier outputs. The test
+also rejects invalid transfers and blit bindings. GitHub Actions runs these
+checks on Windows.
+
+With Windows Graphics Tools installed, add `--validate` to the hardware or
+WARP test to enable GPU-based validation and check the debug log after the queue
+finishes.
+
+To time 120 batches of 16 synthetic 1080p blits on the hardware adapter and
+verify the resulting pixels, run the stress executable in Release mode.
+
+```powershell
+.\build\Release\rhi_blit_stress.exe --hardware 120 16
+```
+
+The output includes CPU enqueue and queue-completion percentiles and two DXGI
+local-memory snapshots. It reports synthetic blit throughput.
+Append `--gpu-timing` to collect D3D12 timestamps around each draw and its
+resource barriers. The WARP stress test also checks that every measured draw
+produces a timestamp pair.
+
+`replay_texture_commands` takes an ordered, typed stream of texture creates,
+pitched uploads, blits, captures, and releases. The Windows replay test
+checks chained blits, the order and bytes of captures, and recovery after
+a rejected command. To repeat it on the hardware adapter, run
+`rhi_texture_replay_test --hardware --validate` with Graphics Tools installed.
+
+`Device::create_window_surface` attaches a fixed-size two-buffer DXGI swap chain
+to a live HWND. `Device::present` draws a matching RGBA8 UNORM texture to the
+current back buffer. CTest runs the WARP presentation smoke test with a hidden
+window. Run `rhi_presentation_test --hardware --require-visible --validate` to
+exercise a visible test window on the hardware adapter with Graphics Tools installed.
+
+The [filtered VIctory reference log](docs/evidence/victory-reference.log) records
+the observed copy geometry and streaming events used to guide the tests. See
+[PROGRESS.md](PROGRESS.md) for hardware measurements and the remaining backlog.
 
 ## Validate descriptor notifications
 
@@ -47,8 +90,20 @@ C++20 compiler and CMake.
 ```sh
 cmake -S . -B build
 cmake --build build
-ctest --test-dir build -R descriptor_writes --output-on-failure
+ctest --test-dir build --output-on-failure
 ```
+
+## Inventory graphics imports
+
+Run the read-only inventory on a local PE image to list named and ordinal imports,
+including delay imports and their lookup and address table RVAs.
+
+```powershell
+.\build\Release\p6_pe_import_inventory.exe 'D:\path\to\image.exe' --graphics
+```
+
+Omit `--graphics` for the full import list. The output identifies import slots.
+Function signatures and call-site behavior require separate evidence.
 
 ## Xbox renderer integration
 
@@ -64,9 +119,9 @@ Addresses and data layouts require verification against the exact executable.
 2. **Descriptor notifications.** The host tracker, reference scan, and
    fence-protected texture SRV slots are in place. Next, connect verified guest
    writers and add the other view types required by the guest adapter.
-3. **Transient constants and commands.** Track the lifetimes of constant-ring
-   ranges before moving them into host upload memory. Handle command recording
-   after the resource and descriptor paths are verified.
+3. **Transient constants and commands.** The host upload ring binds and
+   retires per-draw constants with queue fences. Verify guest constant
+   layout and timelines before connecting guest writes and command recording.
 
 [D3D12 heap types](https://learn.microsoft.com/windows/win32/api/d3d12/ne-d3d12-d3d12_heap_type) ·
 [Texture staging layouts](https://learn.microsoft.com/windows/win32/direct3d12/upload-and-readback-of-texture-data) ·

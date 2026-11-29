@@ -1,18 +1,25 @@
 #include "project6/rhi.hpp"
+#include "project6/constant_ring.hpp"
+#include "project6/d3d12_root_signature.hpp"
+#include "d3d12_descriptor_slots.hpp"
 
 #include <windows.h>
 #include <d3d12.h>
+#include <d3d12sdklayers.h>
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace project6::rhi {
@@ -20,6 +27,43 @@ namespace project6::rhi {
 namespace {
 
 using Microsoft::WRL::ComPtr;
+
+enum class CopyCompletion { Submitted, Completed };
+
+struct FormatInfo {
+    DXGI_FORMAT native;
+    std::uint32_t bytes_per_block;
+    std::uint32_t block_extent = 1;
+};
+
+struct TextureSubresource {
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    UINT width{};
+    UINT height{};
+    UINT rows{};
+    std::size_t row_bytes{};
+    std::size_t staging_bytes{};
+};
+
+FormatInfo describe_texture_format(TextureFormat format) {
+    switch (format) {
+    case TextureFormat::Rgba8Unorm: return {DXGI_FORMAT_R8G8B8A8_UNORM, 4};
+    case TextureFormat::Rgba8Srgb: return {DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 4};
+    case TextureFormat::R32Float: return {DXGI_FORMAT_R32_FLOAT, 4};
+    case TextureFormat::Rgba32Float: return {DXGI_FORMAT_R32G32B32A32_FLOAT, 16};
+    case TextureFormat::Bc1Unorm: return {DXGI_FORMAT_BC1_UNORM, 8, 4};
+    }
+    throw std::invalid_argument("Unsupported texture format");
+}
+
+bool fits(TextureRegion2D region, std::uint32_t width, std::uint32_t height) {
+    return region.width && region.height && region.x <= width && region.y <= height &&
+        region.width <= width - region.x && region.height <= height - region.y;
+}
+
+UINT blocks_for(UINT pixels, UINT block_extent) {
+    return (pixels + block_extent - 1) / block_extent;
+}
 
 void check(HRESULT status, const char* operation) {
     if (FAILED(status)) {
@@ -72,15 +116,19 @@ ComPtr<IDXGIAdapter1> select_adapter(Adapter adapter) {
 }
 
 D3D12_RESOURCE_BARRIER transition(
-    ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+    ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after,
+    UINT subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) {
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+    barrier.Transition = {resource, subresource, before, after};
     return barrier;
 }
 
 constexpr char blit_shaders[] = R"hlsl(
 Texture2D<float4> image : register(t0);
+cbuffer BlitConstants : register(b0) {
+    float4 color_multiplier;
+};
 
 float4 vertex_main(uint index : SV_VertexID) : SV_Position {
     float2 corner = float2((index << 1) & 2, index & 2);
@@ -88,7 +136,7 @@ float4 vertex_main(uint index : SV_VertexID) : SV_Position {
 }
 
 float4 pixel_main(float4 position : SV_Position) : SV_Target {
-    return image.Load(int3(int2(position.xy), 0));
+    return image.Load(int3(int2(position.xy), 0)) * color_multiplier;
 }
 )hlsl";
 
@@ -105,34 +153,91 @@ ComPtr<ID3DBlob> compile_shader(const char* entry, const char* target) {
     return code;
 }
 
+struct BlitTimestamps {
+    static constexpr UINT queries_per_draw = 2;
+    static constexpr auto bytes_per_draw = queries_per_draw * sizeof(UINT64);
+
+    ComPtr<ID3D12QueryHeap> queries;
+    ComPtr<ID3D12Resource> readback;
+    const std::byte* mapped = nullptr;
+    UINT64 frequency = 0;
+    UINT64 ticks = 0;
+    UINT64 count = 0;
+
+    BlitTimestamps(ID3D12Device& device, ID3D12CommandQueue& queue, UINT slots, ComPtr<ID3D12Resource> storage)
+        : readback(std::move(storage)) {
+        check(queue.GetTimestampFrequency(&frequency), "Get direct queue timestamp frequency");
+        if (frequency == 0) {
+            throw std::runtime_error("D3D12 reported a zero timestamp frequency");
+        }
+        const D3D12_QUERY_HEAP_DESC desc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, slots * queries_per_draw, 0};
+        check(device.CreateQueryHeap(&desc, IID_PPV_ARGS(queries.GetAddressOf())), "Create blit timestamp query heap");
+        const D3D12_RANGE read{0, slots * bytes_per_draw};
+        void* data = nullptr;
+        check(readback->Map(0, &read, &data), "Map blit timestamp readback buffer");
+        mapped = static_cast<const std::byte*>(data);
+    }
+
+    ~BlitTimestamps() {
+        const D3D12_RANGE no_writes{0, 0};
+        readback->Unmap(0, &no_writes);
+    }
+
+    void begin(ID3D12GraphicsCommandList& list, UINT slot) const {
+        list.EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * queries_per_draw);
+    }
+
+    void end(ID3D12GraphicsCommandList& list, UINT slot) const {
+        const auto first = slot * queries_per_draw;
+        list.EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first + 1);
+        list.ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first, queries_per_draw,
+                              readback.Get(), slot * bytes_per_draw);
+    }
+
+    UINT64 elapsed_ticks(UINT slot) const {
+        std::array<UINT64, queries_per_draw> values;
+        std::memcpy(values.data(), mapped + slot * bytes_per_draw, bytes_per_draw);
+        if (values[1] < values[0]) {
+            throw std::runtime_error("D3D12 blit timestamps are out of order");
+        }
+        return values[1] - values[0];
+    }
+
+    BlitGpuTiming take() noexcept {
+        return {std::exchange(count, 0), 1000.0 * static_cast<double>(std::exchange(ticks, 0)) /
+                                            static_cast<double>(frequency)};
+    }
+};
+
 struct BlitPipeline {
     static constexpr UINT slot_count = 2;
+    static constexpr UINT views_per_slot = 2;
+    static constexpr auto upload_capacity = slot_count * ConstantRing::alignment;
+    static_assert(ConstantRing::alignment == D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
 
     struct Slot {
         ComPtr<ID3D12CommandAllocator> allocator;
         ComPtr<ID3D12GraphicsCommandList> commands;
-        ComPtr<ID3D12Resource> source;
-        ComPtr<ID3D12Resource> target;
-        UINT64 fence = 0;
     };
 
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pipeline;
-    ComPtr<ID3D12DescriptorHeap> cpu_srvs;
-    ComPtr<ID3D12DescriptorHeap> visible_srvs;
+    ComPtr<ID3D12DescriptorHeap> cpu_views;
+    detail::D3D12DescriptorSlots descriptors;
     ComPtr<ID3D12DescriptorHeap> rtvs;
-    UINT srv_stride;
+    ComPtr<ID3D12Resource> upload;
+    ConstantRing constants{upload_capacity};
+    std::byte* mapped_constants = nullptr;
+    UINT view_stride;
     UINT rtv_stride;
     std::array<Slot, slot_count> slots;
-    UINT next_slot = 0;
 
-    explicit BlitPipeline(ID3D12Device& device)
-        : srv_stride(device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)),
+    BlitPipeline(ID3D12Device& device, ComPtr<ID3D12Resource> constant_upload)
+        : descriptors(device, slot_count, views_per_slot, 0), upload(std::move(constant_upload)),
+          view_stride(device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)),
           rtv_stride(device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)) {
         create_pipeline(device);
-        cpu_srvs = create_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1);
-        visible_srvs = create_heap(
-            device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, slot_count, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
+        cpu_views = create_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, views_per_slot);
         rtvs = create_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, slot_count);
         for (auto& slot : slots) {
             check(device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -141,22 +246,34 @@ struct BlitPipeline {
                       IID_PPV_ARGS(slot.commands.GetAddressOf())), "Create blit command list");
             check(slot.commands->Close(), "Close initial blit command list");
         }
+        const D3D12_RANGE no_reads{0, 0};
+        void* mapped = nullptr;
+        check(upload->Map(0, &no_reads, &mapped), "Map blit constant upload buffer");
+        mapped_constants = static_cast<std::byte*>(mapped);
+    }
+
+    ~BlitPipeline() {
+        upload->Unmap(0, nullptr);
     }
 
     void record(ID3D12Device& device, UINT index, ID3D12Resource* source, ID3D12Resource* target,
-                UINT width, UINT height) const {
+                UINT width, UINT height, DXGI_FORMAT source_format, const BlitOptions& options,
+                const ConstantAllocation& allocation, const BlitTimestamps* timestamps) const {
         D3D12_SHADER_RESOURCE_VIEW_DESC view{};
-        view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        view.Format = source_format;
         view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         view.Texture2D.MipLevels = 1;
-        const auto cpu_srv = cpu_srvs->GetCPUDescriptorHandleForHeapStart();
+        const auto cpu_srv = cpu_views->GetCPUDescriptorHandleForHeapStart();
         device.CreateShaderResourceView(source, &view, cpu_srv);
-        auto visible_cpu = visible_srvs->GetCPUDescriptorHandleForHeapStart();
-        visible_cpu.ptr += index * srv_stride;
-        device.CopyDescriptorsSimple(1, visible_cpu, cpu_srv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        auto visible_gpu = visible_srvs->GetGPUDescriptorHandleForHeapStart();
-        visible_gpu.ptr += index * srv_stride;
+        std::memcpy(mapped_constants + allocation.offset, options.color_multiplier.data(),
+                    sizeof(options.color_multiplier));
+        const D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{
+            upload->GetGPUVirtualAddress() + allocation.offset, static_cast<UINT>(allocation.size)
+        };
+        device.CreateConstantBufferView(&cbv, {cpu_srv.ptr + view_stride});
+        device.CopyDescriptorsSimple(views_per_slot, descriptors.resource_cpu(index), cpu_srv,
+                                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         auto rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
         rtv.ptr += index * rtv_stride;
         device.CreateRenderTargetView(target, nullptr, rtv);
@@ -165,15 +282,18 @@ struct BlitPipeline {
         auto* list = slot.commands.Get();
         check(slot.allocator->Reset(), "Reset blit command allocator");
         check(list->Reset(slot.allocator.Get(), pipeline.Get()), "Reset blit command list");
+        if (timestamps) {
+            timestamps->begin(*list, index);
+        }
         const std::array before{
-            transition(source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-            transition(target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET),
+            transition(source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, 0),
+            transition(target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET, 0),
         };
         list->ResourceBarrier(static_cast<UINT>(before.size()), before.data());
-        ID3D12DescriptorHeap* heaps[] = {visible_srvs.Get()};
+        ID3D12DescriptorHeap* heaps[] = {descriptors.resource_heap()};
         list->SetDescriptorHeaps(1, heaps);
         list->SetGraphicsRootSignature(root.Get());
-        list->SetGraphicsRootDescriptorTable(0, visible_gpu);
+        list->SetGraphicsRootDescriptorTable(0, descriptors.resource_gpu(index));
         const D3D12_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
         const D3D12_RECT bounds{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
         list->RSSetViewports(1, &viewport);
@@ -182,36 +302,34 @@ struct BlitPipeline {
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         list->DrawInstanced(3, 1, 0, 0);
         const std::array after{
-            transition(source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
-            transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON),
+            transition(source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON, 0),
+            transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON, 0),
         };
         list->ResourceBarrier(static_cast<UINT>(after.size()), after.data());
+        if (timestamps) {
+            timestamps->end(*list, index);
+        }
         check(list->Close(), "Close blit command list");
     }
 
 private:
     static ComPtr<ID3D12DescriptorHeap> create_heap(
-        ID3D12Device& device, D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count,
-        D3D12_DESCRIPTOR_HEAP_FLAGS flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE) {
-        const D3D12_DESCRIPTOR_HEAP_DESC desc{type, count, flags, 0};
+        ID3D12Device& device, D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count) {
+        const D3D12_DESCRIPTOR_HEAP_DESC desc{type, count, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
         ComPtr<ID3D12DescriptorHeap> heap;
         check(device.CreateDescriptorHeap(&desc, IID_PPV_ARGS(heap.GetAddressOf())), "Create blit descriptor heap");
         return heap;
     }
 
     void create_pipeline(ID3D12Device& device) {
-        const D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
-        D3D12_ROOT_PARAMETER parameter{};
-        parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        parameter.DescriptorTable = {1, &range};
-        parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        const D3D12_ROOT_SIGNATURE_DESC signature{
-            1, &parameter, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+        constexpr std::array ranges{
+            DescriptorTableRange{DescriptorKind::ShaderResource, 1, 0, 0},
+            DescriptorTableRange{DescriptorKind::ConstantBuffer, 1, 0, 0},
         };
-        ComPtr<ID3DBlob> serialized;
-        check(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1,
-                  serialized.GetAddressOf(), nullptr), "Serialize blit root signature");
-        check(device.CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+        static_assert(ranges.size() == views_per_slot);
+        const std::array tables{DescriptorTable{ranges, ShaderVisibility::Pixel}};
+        const auto serialized = serialize_d3d12_descriptor_tables(tables, true);
+        check(device.CreateRootSignature(0, serialized.data(), serialized.size(),
                   IID_PPV_ARGS(root.GetAddressOf())), "Create blit root signature");
         const auto vertex = compile_shader("vertex_main", "vs_5_0");
         const auto pixel = compile_shader("pixel_main", "ps_5_0");
@@ -247,7 +365,8 @@ private:
 } // namespace
 
 struct Device::State {
-    std::wstring name;
+    AdapterInfo adapter_info;
+    ComPtr<IDXGIAdapter1> dxgi_adapter;
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12CommandAllocator> allocator;
@@ -258,16 +377,20 @@ struct Device::State {
     UINT64 sequence = 0;
     HRESULT queue_error = S_OK;
     std::unique_ptr<BlitPipeline> blits;
+    std::unique_ptr<BlitTimestamps> blit_timestamps;
     // Keep both resources alive until completion, including on a failed wait.
     ComPtr<ID3D12Resource> pending_resource;
-    ComPtr<ID3D12Resource> pending_staging;
+    ComPtr<ID3D12Resource> pending_copy_peer;
+    UINT64 copy_fence = 0;
 
-    explicit State(Adapter kind) {
-        const auto adapter = select_adapter(kind);
+    explicit State(Adapter kind) : dxgi_adapter(select_adapter(kind)) {
         DXGI_ADAPTER_DESC1 desc{};
-        check(adapter->GetDesc1(&desc), "GetDesc1");
-        name = desc.Description;
-        check(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf())),
+        check(dxgi_adapter->GetDesc1(&desc), "GetDesc1");
+        const auto luid = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(desc.AdapterLuid.HighPart)) << 32) |
+                          desc.AdapterLuid.LowPart;
+        adapter_info = {desc.Description, desc.VendorId, desc.DeviceId, desc.SubSysId, luid,
+                        desc.DedicatedVideoMemory};
+        check(D3D12CreateDevice(dxgi_adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf())),
               "D3D12CreateDevice");
 
         D3D12_COMMAND_QUEUE_DESC queue_desc{};
@@ -322,18 +445,18 @@ struct Device::State {
 
     UINT64 next_completion() const {
         check(queue_error, "D3D12 queue submission");
-        if (pending_resource) {
-            throw std::runtime_error("D3D12 transfer queue has a submission without confirmed completion");
-        }
         if (sequence == std::numeric_limits<UINT64>::max() - 1) {
             throw std::overflow_error("D3D12 queue fence value exhausted");
         }
         return sequence + 1;
     }
 
-    void enqueue(ID3D12CommandList* list, UINT64 complete) {
+    void execute(ID3D12CommandList* list) {
         ID3D12CommandList* lists[] = {list};
         queue->ExecuteCommandLists(1, lists);
+    }
+
+    void signal(UINT64 complete) {
         sequence = complete;
         queue_error = queue->Signal(fence.Get(), complete);
         check(queue_error, "Signal D3D12 queue fence");
@@ -352,71 +475,135 @@ struct Device::State {
         if (completed < value || completed == std::numeric_limits<UINT64>::max()) {
             throw std::runtime_error("D3D12 queue fence did not report a valid completion");
         }
+        if (copy_fence != 0 && copy_fence <= completed) {
+            pending_copy_peer.Reset();
+            pending_resource.Reset();
+            copy_fence = 0;
+        }
         if (blits) {
-            for (auto& slot : blits->slots) {
-                if (slot.fence != 0 && slot.fence <= completed) {
-                    slot.source.Reset();
-                    slot.target.Reset();
-                    slot.fence = 0;
+            blits->constants.retire(completed);
+            if (blit_timestamps) {
+                UINT64 ticks = 0;
+                UINT64 draws = 0;
+                for (UINT i = 0; i < BlitPipeline::slot_count; ++i) {
+                    const auto slot_fence = blits->descriptors.slot_fence(i);
+                    if (slot_fence != 0 && slot_fence <= completed) {
+                        ticks += blit_timestamps->elapsed_ticks(i);
+                        ++draws;
+                    }
                 }
+                blit_timestamps->ticks += ticks;
+                blit_timestamps->count += draws;
             }
+            blits->descriptors.retire(completed);
+        }
+    }
+
+    template <typename Record>
+    void submit_transfer(const ComPtr<ID3D12Resource>& resource, const ComPtr<ID3D12Resource>& peer,
+                         Record record, CopyCompletion completion = CopyCompletion::Completed) {
+        const std::lock_guard lock(queue_mutex);
+        const auto complete = next_completion();
+
+        if (copy_fence != 0) {
+            wait_for(copy_fence);
+        }
+        check(allocator->Reset(), "Reset command allocator");
+        check(commands->Reset(allocator.Get(), nullptr), "Reset command list");
+        record(commands.Get());
+        check(commands->Close(), "Close transfer command list");
+
+        pending_resource = resource;
+        pending_copy_peer = peer;
+        copy_fence = complete;
+        execute(commands.Get());
+        signal(complete);
+        if (completion == CopyCompletion::Completed) {
+            wait_for(complete);
         }
     }
 
     template <typename Record>
     void submit_copy(const ComPtr<ID3D12Resource>& resource, const ComPtr<ID3D12Resource>& staging,
-                     D3D12_RESOURCE_STATES copy_state, Record record) {
-        const std::lock_guard lock(queue_mutex);
-        const auto complete = next_completion();
-
-        check(allocator->Reset(), "Reset command allocator");
-        check(commands->Reset(allocator.Get(), nullptr), "Reset command list");
-        auto barrier = transition(resource.Get(), D3D12_RESOURCE_STATE_COMMON, copy_state);
-        commands->ResourceBarrier(1, &barrier);
-        record(commands.Get());
-        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-        commands->ResourceBarrier(1, &barrier);
-        check(commands->Close(), "Close transfer command list");
-
-        pending_resource = resource;
-        pending_staging = staging;
-        enqueue(commands.Get(), complete);
-        wait_for(complete);
-        pending_staging.Reset();
-        pending_resource.Reset();
+                     D3D12_RESOURCE_STATES copy_state, Record record,
+                     CopyCompletion completion = CopyCompletion::Completed,
+                     UINT subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) {
+        submit_transfer(resource, staging, [&](ID3D12GraphicsCommandList* list) {
+            auto barrier = transition(resource.Get(), D3D12_RESOURCE_STATE_COMMON, copy_state, subresource);
+            list->ResourceBarrier(1, &barrier);
+            record(list);
+            std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+            list->ResourceBarrier(1, &barrier);
+        }, completion);
     }
 
-    void blit(const ComPtr<ID3D12Resource>& source, const ComPtr<ID3D12Resource>& target, UINT width, UINT height) {
+    HRESULT blit(const ComPtr<ID3D12Resource>& source, const ComPtr<ID3D12Resource>& target, UINT width, UINT height,
+                 DXGI_FORMAT source_format, const BlitOptions& options, IDXGISwapChain3* swap_chain = nullptr,
+                 UINT sync_interval = 0) {
         const std::lock_guard lock(queue_mutex);
         const auto complete = next_completion();
         if (!blits) {
-            blits = std::make_unique<BlitPipeline>(*device.Get());
+            blits = std::make_unique<BlitPipeline>(*device.Get(),
+                allocate_buffer(BlitPipeline::upload_capacity, D3D12_HEAP_TYPE_UPLOAD,
+                                D3D12_RESOURCE_STATE_GENERIC_READ));
         }
-        const auto index = blits->next_slot;
-        auto& slot = blits->slots[index];
-        wait_for(slot.fence);
-        blits->record(*device.Get(), index, source.Get(), target.Get(), width, height);
-        slot.source = source;
-        slot.target = target;
-        slot.fence = complete;
-        enqueue(slot.commands.Get(), complete);
-        blits->next_slot = (index + 1) % BlitPipeline::slot_count;
+        wait_for(blits->descriptors.next_fence());
+        const auto index = blits->descriptors.next_slot();
+        const auto allocation = blits->constants.reserve(sizeof(options.color_multiplier), complete);
+        if (!allocation) {
+            throw std::logic_error("Blit constant ring still full after a descriptor slot retired");
+        }
+        try {
+            blits->record(*device.Get(), index, source.Get(), target.Get(), width, height, source_format, options,
+                          *allocation, blit_timestamps.get());
+            const std::array resources{source.Get(), target.Get()};
+            blits->descriptors.commit(complete, resources);
+        } catch (...) {
+            blits->constants.cancel();
+            throw;
+        }
+        blits->constants.commit();
+        execute(blits->slots[index].commands.Get());
+        const auto present_status = swap_chain ? swap_chain->Present(sync_interval, 0) : S_OK;
+        signal(complete);
+        return present_status;
     }
 
     void wait_idle() {
         const std::lock_guard lock(queue_mutex);
         check(queue_error, "D3D12 queue submission");
         wait_for(sequence);
-        pending_staging.Reset();
-        pending_resource.Reset();
+    }
+
+    void enable_blit_gpu_timing() {
+        const std::lock_guard lock(queue_mutex);
+        if (blit_timestamps) {
+            return;
+        }
+        check(queue_error, "D3D12 queue submission");
+        wait_for(sequence);
+        const auto bytes = BlitPipeline::slot_count * BlitTimestamps::bytes_per_draw;
+        blit_timestamps = std::make_unique<BlitTimestamps>(*device.Get(), *queue.Get(), BlitPipeline::slot_count,
+            allocate_buffer(bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST));
+    }
+
+    BlitGpuTiming take_blit_gpu_timing() {
+        const std::lock_guard lock(queue_mutex);
+        if (!blit_timestamps) {
+            throw std::logic_error("Enable D3D12 blit GPU timing before collecting it");
+        }
+        check(queue_error, "D3D12 queue submission");
+        wait_for(sequence);
+        return blit_timestamps->take();
     }
 
     void copy_texture(const ComPtr<ID3D12Resource>& texture, const ComPtr<ID3D12Resource>& staging,
-                      const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint, D3D12_RESOURCE_STATES copy_state) {
+                      UINT mip, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint, D3D12_RESOURCE_STATES copy_state,
+                      CopyCompletion completion = CopyCompletion::Completed) {
         D3D12_TEXTURE_COPY_LOCATION image{};
         image.pResource = texture.Get();
         image.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        image.SubresourceIndex = 0;
+        image.SubresourceIndex = mip;
         D3D12_TEXTURE_COPY_LOCATION linear{};
         linear.pResource = staging.Get();
         linear.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -424,6 +611,33 @@ struct Device::State {
         const bool upload = copy_state == D3D12_RESOURCE_STATE_COPY_DEST;
         submit_copy(texture, staging, copy_state, [&](ID3D12GraphicsCommandList* list) {
             list->CopyTextureRegion(upload ? &image : &linear, 0, 0, 0, upload ? &linear : &image, nullptr);
+        }, completion, mip);
+    }
+
+    void copy_texture_region(
+        const ComPtr<ID3D12Resource>& source, UINT source_mip, TextureRegion2D region,
+        const ComPtr<ID3D12Resource>& destination, UINT destination_mip, UINT destination_x, UINT destination_y) {
+        submit_transfer(source, destination, [&](ID3D12GraphicsCommandList* list) {
+            std::array barriers{
+                transition(source.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE, source_mip),
+                transition(destination.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+                           destination_mip),
+            };
+            D3D12_TEXTURE_COPY_LOCATION from{};
+            from.pResource = source.Get();
+            from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            from.SubresourceIndex = source_mip;
+            D3D12_TEXTURE_COPY_LOCATION to{};
+            to.pResource = destination.Get();
+            to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            to.SubresourceIndex = destination_mip;
+            const D3D12_BOX box{region.x, region.y, 0, region.x + region.width, region.y + region.height, 1};
+            list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+            list->CopyTextureRegion(&to, destination_x, destination_y, 0, &from, &box);
+            for (auto& barrier : barriers) {
+                std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+            }
+            list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
         });
     }
 };
@@ -437,11 +651,18 @@ struct Device::Buffer::Resource {
 struct Device::Texture2D::Resource {
     std::shared_ptr<State> owner;
     ComPtr<ID3D12Resource> texture;
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
-    UINT rows{};
-    std::size_t row_bytes{};
-    std::size_t staging_bytes{};
+    std::vector<TextureSubresource> mips;
     TextureUsage usage{};
+    TextureFormat format{};
+};
+
+struct Device::WindowSurface::Resource {
+    std::shared_ptr<State> owner;
+    ComPtr<IDXGISwapChain3> swap_chain;
+    HWND window;
+    DWORD thread;
+    std::uint32_t width;
+    std::uint32_t height;
 };
 
 Device::Buffer::Buffer(std::unique_ptr<Resource> resource) : resource_(std::move(resource)) {}
@@ -458,11 +679,72 @@ Device::Texture2D::Texture2D(Texture2D&&) noexcept = default;
 Device::Texture2D& Device::Texture2D::operator=(Texture2D&&) noexcept = default;
 Device::Texture2D::~Texture2D() = default;
 
+Device::WindowSurface::WindowSurface(std::unique_ptr<Resource> resource) : resource_(std::move(resource)) {}
+Device::WindowSurface::WindowSurface(WindowSurface&&) noexcept = default;
+Device::WindowSurface& Device::WindowSurface::operator=(WindowSurface&&) noexcept = default;
+Device::WindowSurface::~WindowSurface() = default;
+
 Device::Device(Adapter adapter) : state_(std::make_shared<State>(adapter)) {}
 Device::~Device() = default;
 
 std::wstring Device::adapter_name() const {
-    return state_->name;
+    return state_->adapter_info.name;
+}
+
+const AdapterInfo& Device::adapter_info() const noexcept {
+    return state_->adapter_info;
+}
+
+LocalVideoMemory Device::local_video_memory() const {
+    ComPtr<IDXGIAdapter3> adapter;
+    check(state_->dxgi_adapter.As(&adapter), "Get DXGI video memory interface");
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    check(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info), "Query DXGI local video memory");
+    return {info.Budget, info.CurrentUsage};
+}
+
+void Device::enable_blit_gpu_timing() const {
+    state_->enable_blit_gpu_timing();
+}
+
+BlitGpuTiming Device::take_blit_gpu_timing() const {
+    return state_->take_blit_gpu_timing();
+}
+
+void Device::enable_gpu_validation() {
+    ComPtr<ID3D12Debug> debug;
+    check(D3D12GetDebugInterface(IID_PPV_ARGS(debug.GetAddressOf())), "Get D3D12 Graphics Tools debug layer");
+    ComPtr<ID3D12Debug1> gpu_validation;
+    check(debug.As(&gpu_validation), "Get D3D12 GPU-based validation interface");
+    debug->EnableDebugLayer();
+    gpu_validation->SetEnableGPUBasedValidation(TRUE);
+}
+
+void Device::check_gpu_validation() const {
+    wait_idle();
+    ComPtr<ID3D12InfoQueue> queue;
+    check(state_->device.As(&queue), "Get D3D12 debug message queue");
+    if (queue->GetNumMessagesDiscardedByMessageCountLimit() != 0) {
+        throw std::runtime_error("D3D12 debug message queue overflowed");
+    }
+    const auto count = queue->GetNumStoredMessagesAllowedByRetrievalFilter();
+    std::vector<std::byte> storage;
+    for (UINT64 i = 0; i < count; ++i) {
+        SIZE_T size = 0;
+        check(queue->GetMessage(i, nullptr, &size), "Get D3D12 debug message size");
+        storage.resize(size);
+        auto* message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+        check(queue->GetMessage(i, message, &size), "Get D3D12 debug message");
+        if (message->Severity == D3D12_MESSAGE_SEVERITY_ERROR ||
+            message->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION) {
+            std::string_view detail(message->pDescription, message->DescriptionByteLength);
+            if (!detail.empty() && detail.back() == '\0') {
+                detail.remove_suffix(1);
+            }
+            throw std::runtime_error("D3D12 validation error " + std::to_string(message->ID) + ": " +
+                                     std::string(detail));
+        }
+    }
 }
 
 Device::Buffer Device::create_buffer(std::size_t bytes) const {
@@ -521,37 +803,62 @@ std::vector<std::byte> Device::readback(const Buffer& source, std::size_t offset
 
 Device::Texture2D Device::create_rgba8_texture(
     std::uint32_t width, std::uint32_t height, TextureUsage usage) const {
+    return create_texture2d(width, height, TextureFormat::Rgba8Unorm, usage);
+}
+
+Device::Texture2D Device::create_texture2d(
+    std::uint32_t width, std::uint32_t height, TextureFormat format, TextureUsage usage,
+    std::uint32_t mip_levels) const {
     constexpr auto max_dimension = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
     if (width == 0 || height == 0 || width > max_dimension || height > max_dimension) {
-        throw std::invalid_argument("RGBA8 texture dimensions exceed the D3D12 limits");
+        throw std::invalid_argument("Texture dimensions exceed the D3D12 limits");
+    }
+    const auto max_mips = static_cast<std::uint32_t>(std::bit_width(std::max(width, height)));
+    if (mip_levels == 0 || mip_levels > max_mips) {
+        throw std::invalid_argument("Texture mip count must fit its base extent");
+    }
+    const auto format_info = describe_texture_format(format);
+    const auto block = format_info.block_extent;
+    if (width % block || height % block || (block > 1 && usage != TextureUsage::Sampled)) {
+        throw std::invalid_argument("BC1 textures require block-aligned dimensions and sampled usage");
     }
     D3D12_RESOURCE_DESC desc{};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     desc.Width = width;
     desc.Height = height;
     desc.DepthOrArraySize = 1;
-    desc.MipLevels = 1;
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.MipLevels = static_cast<UINT16>(mip_levels);
+    desc.Format = format_info.native;
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     desc.Flags = usage == TextureUsage::RenderTarget ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
                                                       : D3D12_RESOURCE_FLAG_NONE;
 
     auto resource = std::make_unique<Texture2D::Resource>();
-    UINT64 row_bytes = 0;
-    UINT64 staging_bytes = 0;
-    state_->device->GetCopyableFootprints(
-        &desc, 0, 1, 0, &resource->footprint, &resource->rows, &row_bytes, &staging_bytes);
-    if (resource->rows != height || row_bytes != width * 4u ||
-        staging_bytes == 0 || staging_bytes == UINT64_MAX ||
-        staging_bytes > std::numeric_limits<std::size_t>::max()) {
-        throw std::runtime_error("D3D12 returned an invalid RGBA8 texture footprint");
+    resource->mips.resize(mip_levels);
+    for (UINT mip = 0; mip < mip_levels; ++mip) {
+        auto& layout = resource->mips[mip];
+        layout.width = std::max(1u, width >> mip);
+        layout.height = std::max(1u, height >> mip);
+        const auto block_rows = blocks_for(layout.height, block);
+        UINT64 row_bytes = 0;
+        UINT64 staging_bytes = 0;
+        state_->device->GetCopyableFootprints(
+            &desc, mip, 1, 0, &layout.footprint, &layout.rows, &row_bytes, &staging_bytes);
+        if (layout.rows != block_rows ||
+            row_bytes != blocks_for(layout.width, block) * format_info.bytes_per_block ||
+            row_bytes > std::numeric_limits<std::size_t>::max() / block_rows ||
+            staging_bytes == 0 || staging_bytes == UINT64_MAX ||
+            staging_bytes > std::numeric_limits<std::size_t>::max()) {
+            throw std::runtime_error("D3D12 returned an invalid texture mip footprint");
+        }
+        layout.row_bytes = static_cast<std::size_t>(row_bytes);
+        layout.staging_bytes = static_cast<std::size_t>(staging_bytes);
     }
     resource->owner = state_;
     resource->texture = state_->allocate(desc, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
-    resource->row_bytes = static_cast<std::size_t>(row_bytes);
-    resource->staging_bytes = static_cast<std::size_t>(staging_bytes);
     resource->usage = usage;
+    resource->format = format;
     return Texture2D(std::move(resource));
 }
 
@@ -562,53 +869,170 @@ const Device::Texture2D::Resource& Device::check_texture(const Texture2D& textur
     return *texture.resource_;
 }
 
-void Device::upload(const Texture2D& destination, std::span<const std::byte> pixels) const {
+void Device::upload(const Texture2D& destination, std::span<const std::byte> pixels, std::uint32_t mip) const {
     const auto& texture = check_texture(destination);
-    if (pixels.size() != texture.rows * texture.row_bytes) {
-        throw std::invalid_argument("RGBA8 upload requires exactly width * height * 4 bytes");
+    const auto& layout = texture.mips.at(mip);
+    if (pixels.size() != layout.rows * layout.row_bytes) {
+        throw std::invalid_argument("Tightly packed texture upload size must match the dimensions and format");
     }
+    upload_texture_rows(texture, pixels.data(), layout.row_bytes, true, mip);
+}
+
+void Device::upload(const Texture2D& destination, const LinearRgba8View& pixels) const {
+    upload_texture(check_texture(destination), pixels, true);
+}
+
+void Device::enqueue_upload(const Texture2D& destination, const LinearRgba8View& pixels) const {
+    upload_texture(check_texture(destination), pixels, false);
+}
+
+void Device::upload_texture(const Texture2D::Resource& texture, const LinearRgba8View& pixels,
+                            bool synchronous) const {
+    if (texture.format != TextureFormat::Rgba8Unorm && texture.format != TextureFormat::Rgba8Srgb) {
+        throw std::invalid_argument("A linear RGBA8 view requires an RGBA8 destination format");
+    }
+    const auto& base = texture.mips.front();
+    if (pixels.width() != base.width || pixels.height() != base.height) {
+        throw std::invalid_argument("RGBA8 upload source dimensions must match the destination");
+    }
+    upload_texture_rows(texture, pixels.row(0).data(), pixels.row_pitch(), synchronous, 0);
+}
+
+void Device::upload_texture_rows(const Texture2D::Resource& texture, const std::byte* pixels,
+                                 std::size_t source_pitch, bool synchronous, std::uint32_t mip) const {
+    const auto& layout = texture.mips[mip];
     const auto staging = state_->allocate_buffer(
-        texture.staging_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        layout.staging_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
     const D3D12_RANGE no_reads{0, 0};
     void* mapped = nullptr;
     check(staging->Map(0, &no_reads, &mapped), "Map texture upload buffer");
-    auto* rows = static_cast<std::byte*>(mapped) + static_cast<std::size_t>(texture.footprint.Offset);
-    const std::size_t pitch = texture.footprint.Footprint.RowPitch;
-    for (UINT row = 0; row < texture.rows; ++row) {
-        std::memcpy(rows + row * pitch, pixels.data() + row * texture.row_bytes, texture.row_bytes);
+    auto* rows = static_cast<std::byte*>(mapped) + static_cast<std::size_t>(layout.footprint.Offset);
+    const std::size_t pitch = layout.footprint.Footprint.RowPitch;
+    for (UINT row = 0; row < layout.rows; ++row) {
+        std::memcpy(rows + row * pitch, pixels + row * source_pitch, layout.row_bytes);
     }
-    const D3D12_RANGE written{0, texture.staging_bytes};
+    const D3D12_RANGE written{0, layout.staging_bytes};
     staging->Unmap(0, &written);
-    state_->copy_texture(texture.texture, staging, texture.footprint, D3D12_RESOURCE_STATE_COPY_DEST);
+    state_->copy_texture(texture.texture, staging, mip, layout.footprint, D3D12_RESOURCE_STATE_COPY_DEST,
+                         synchronous ? CopyCompletion::Completed : CopyCompletion::Submitted);
 }
 
-std::vector<std::byte> Device::readback(const Texture2D& source) const {
+std::vector<std::byte> Device::readback(const Texture2D& source, std::uint32_t mip) const {
     const auto& texture = check_texture(source);
-    std::vector<std::byte> pixels(texture.rows * texture.row_bytes);
+    const auto& layout = texture.mips.at(mip);
+    std::vector<std::byte> pixels(layout.rows * layout.row_bytes);
     const auto staging = state_->allocate_buffer(
-        texture.staging_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
-    state_->copy_texture(texture.texture, staging, texture.footprint, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    const D3D12_RANGE read{0, texture.staging_bytes};
+        layout.staging_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    state_->copy_texture(texture.texture, staging, mip, layout.footprint, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    const D3D12_RANGE read{0, layout.staging_bytes};
     void* mapped = nullptr;
     check(staging->Map(0, &read, &mapped), "Map texture readback buffer");
-    const auto* rows = static_cast<const std::byte*>(mapped) + static_cast<std::size_t>(texture.footprint.Offset);
-    const std::size_t pitch = texture.footprint.Footprint.RowPitch;
-    for (UINT row = 0; row < texture.rows; ++row) {
-        std::memcpy(pixels.data() + row * texture.row_bytes, rows + row * pitch, texture.row_bytes);
+    const auto* rows = static_cast<const std::byte*>(mapped) + static_cast<std::size_t>(layout.footprint.Offset);
+    const std::size_t pitch = layout.footprint.Footprint.RowPitch;
+    for (UINT row = 0; row < layout.rows; ++row) {
+        std::memcpy(pixels.data() + row * layout.row_bytes, rows + row * pitch, layout.row_bytes);
     }
     const D3D12_RANGE no_writes{0, 0};
     staging->Unmap(0, &no_writes);
     return pixels;
 }
 
-void Device::blit(const Texture2D& source, const Texture2D& destination) const {
+void Device::copy_texture_region(const Texture2D& source, TextureRegion2D region,
+                                 const Texture2D& destination, std::uint32_t destination_x,
+                                 std::uint32_t destination_y, std::uint32_t source_mip,
+                                 std::uint32_t destination_mip) const {
     const auto& input = check_texture(source);
     const auto& output = check_texture(destination);
+    if ((&input == &output && source_mip == destination_mip) || input.format != output.format) {
+        throw std::invalid_argument("Texture region copy requires distinct subresources of the same format");
+    }
+    const auto& from = input.mips.at(source_mip);
+    const auto& to = output.mips.at(destination_mip);
+    const auto block = describe_texture_format(input.format).block_extent;
+    const TextureRegion2D target{destination_x, destination_y, region.width, region.height};
+    if (!fits(region, blocks_for(from.width, block) * block, blocks_for(from.height, block) * block) ||
+        !fits(target, blocks_for(to.width, block) * block, blocks_for(to.height, block) * block)) {
+        throw std::out_of_range("Texture copy region lies outside its source or destination");
+    }
+    if (region.x % block || region.y % block || region.width % block || region.height % block ||
+        destination_x % block || destination_y % block) {
+        throw std::invalid_argument("BC1 copy coordinates and extents must be block aligned");
+    }
+    state_->copy_texture_region(input.texture, source_mip, region, output.texture, destination_mip,
+                                destination_x, destination_y);
+}
+
+void Device::blit(const Texture2D& source, const Texture2D& destination, const BlitOptions& options) const {
+    const auto& input = check_texture(source);
+    const auto& output = check_texture(destination);
+    if ((input.format != TextureFormat::Rgba8Unorm && input.format != TextureFormat::Bc1Unorm) ||
+        output.format != TextureFormat::Rgba8Unorm) {
+        throw std::invalid_argument("Blit requires an RGBA8 or BC1 UNORM source and an RGBA8 UNORM destination");
+    }
+    const auto& from = input.mips.front();
+    const auto& to = output.mips.front();
     if (&input == &output || output.usage != TextureUsage::RenderTarget ||
-        input.row_bytes != output.row_bytes || input.rows != output.rows) {
+        from.width != to.width || from.height != to.height) {
         throw std::invalid_argument("Blit requires distinct, equally sized textures and a render target destination");
     }
-    state_->blit(input.texture, output.texture, input.footprint.Footprint.Width, input.rows);
+    state_->blit(input.texture, output.texture, from.width, from.height, from.footprint.Footprint.Format, options);
+}
+
+Device::WindowSurface Device::create_window_surface(void* hwnd, std::uint32_t width, std::uint32_t height) const {
+    const auto window = static_cast<HWND>(hwnd);
+    const auto thread = GetWindowThreadProcessId(window, nullptr);
+    constexpr auto max_dimension = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+    if (thread == 0 || thread != GetCurrentThreadId() || width == 0 || height == 0 ||
+        width > max_dimension || height > max_dimension) {
+        throw std::invalid_argument("A window surface requires a live HWND on this thread and supported dimensions");
+    }
+
+    ComPtr<IDXGIFactory2> factory;
+    check(state_->dxgi_adapter->GetParent(IID_PPV_ARGS(factory.GetAddressOf())), "Get DXGI swap-chain factory");
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = 2;
+    desc.Scaling = DXGI_SCALING_STRETCH;
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    ComPtr<IDXGISwapChain1> native_surface;
+    check(factory->CreateSwapChainForHwnd(state_->queue.Get(), window, &desc, nullptr, nullptr,
+              native_surface.GetAddressOf()), "Create D3D12 window swap chain");
+    auto surface = std::make_unique<WindowSurface::Resource>();
+    check(native_surface.As(&surface->swap_chain), "Get DXGI swap chain back-buffer index interface");
+    surface->owner = state_;
+    surface->window = window;
+    surface->thread = thread;
+    surface->width = width;
+    surface->height = height;
+    return WindowSurface(std::move(surface));
+}
+
+PresentStatus Device::present(const WindowSurface& surface, const Texture2D& source, std::uint32_t sync_interval) const {
+    if (!surface.resource_ || surface.resource_->owner != state_) {
+        throw std::invalid_argument("Window surface does not belong to this RHI device");
+    }
+    const auto& output = *surface.resource_;
+    if (output.thread != GetCurrentThreadId() || !IsWindow(output.window) || sync_interval > 4) {
+        throw std::invalid_argument("Present requires the live window on its thread and a sync interval of 0 to 4");
+    }
+    const auto& input = check_texture(source);
+    const auto& base = input.mips.front();
+    if (input.format != TextureFormat::Rgba8Unorm || base.width != output.width || base.height != output.height) {
+        throw std::invalid_argument("Present requires an RGBA8 UNORM source matching the window surface");
+    }
+
+    ComPtr<ID3D12Resource> target;
+    const auto index = output.swap_chain->GetCurrentBackBufferIndex();
+    check(output.swap_chain->GetBuffer(index, IID_PPV_ARGS(target.GetAddressOf())), "Get current swap-chain buffer");
+    const auto status = state_->blit(input.texture, target, output.width, output.height,
+                                    DXGI_FORMAT_R8G8B8A8_UNORM, {}, output.swap_chain.Get(), sync_interval);
+    check(status, "Present D3D12 window surface");
+    return status == DXGI_STATUS_OCCLUDED ? PresentStatus::Occluded : PresentStatus::Submitted;
 }
 
 void Device::wait_idle() const {
