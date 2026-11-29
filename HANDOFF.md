@@ -24,6 +24,9 @@ of dedicated memory through DXGI. The NVIDIA driver was `610.78`. DXGI displays
 the locally configured `NVIDIA GeForce RTX 4090` nickname.
 The blit now uses the host-neutral descriptor table translator. Its Windows
 test deserializes the layout and creates a native root signature on WARP.
+The PE import inventory found five graphics imports in the local x64 image.
+Names and slot locations agree with `dumpbin`. The input hash was unchanged.
+Run `p6_pe_import_inventory <image.exe> --graphics` to repeat the inventory.
 
 ## Current boundaries
 
@@ -35,4 +38,4 @@ material, game files, and extracts outside the repository.
 
 The active local checkout is `D:\Project 6\rhi` on `codex/rhi-continuation`,
 based on `rhi-constant-upload` at `7ded38c`. Use the backlog to continue with
-the PE import inventory and additional descriptor execution.
+additional descriptor execution and the verified guest graphics contracts.

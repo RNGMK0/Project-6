@@ -11,6 +11,13 @@ add_library(project6_constants STATIC src/constant_ring.cpp)
 target_include_directories(project6_constants PUBLIC include)
 target_compile_features(project6_constants PUBLIC cxx_std_20)
 
+add_library(project6_pe_imports STATIC src/pe_imports.cpp)
+target_include_directories(project6_pe_imports PUBLIC include)
+target_compile_features(project6_pe_imports PUBLIC cxx_std_20)
+
+add_executable(p6_pe_import_inventory tools/pe_import_inventory.cpp)
+target_link_libraries(p6_pe_import_inventory PRIVATE project6_pe_imports)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(rhi_descriptor_test tests/descriptor_writes.cpp)
@@ -20,6 +27,10 @@ if(BUILD_TESTING)
     add_executable(rhi_constant_ring_test tests/constant_ring.cpp)
     target_link_libraries(rhi_constant_ring_test PRIVATE project6_constants)
     add_test(NAME rhi.constant_ring COMMAND rhi_constant_ring_test)
+
+    add_executable(p6_pe_import_test tests/pe_imports.cpp)
+    target_link_libraries(p6_pe_import_test PRIVATE project6_pe_imports)
+    add_test(NAME rhi.pe_imports COMMAND p6_pe_import_test)
 endif()
 
 if(WIN32)

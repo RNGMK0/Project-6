@@ -10,9 +10,11 @@ hardware.
 - Descriptor write notifications and the reference snapshot scan have portable tests.
 - The Windows WARP suite verifies buffer transfers, padded RGBA8 texture transfers,
   and three textured draws with fence-protected descriptor reuse.
-- Four named graphics import locations were corroborated in the local executable
-  during earlier read-only inspection. They establish discovery evidence only.
-- MSVC Release and all three CTest cases pass locally. The mapped CBV ring
+- The read-only PE inventory passed synthetic PE32 and PE32+ tests, including
+  malformed inputs. It found five named graphics imports in the local x64
+  image. `dumpbin` confirmed the names and table locations. A before-and-after
+  SHA-256 comparison confirmed identical input bytes.
+- MSVC Release and all five CTest cases pass locally. The mapped CBV ring
   preserves distinct constants across four WARP draws that reuse two slots.
   The same pixel checks pass natively on the RTX 3050 Laptop GPU (PCI
   `10DE:25A2`, subsystem `13B61462`, NVIDIA driver `610.78`). The DXGI label
@@ -26,7 +28,6 @@ hardware.
 
 | Priority | Work | Acceptance evidence |
 | --- | --- | --- |
-| 1 | Add a repeatable read-only graphics import inventory. | Synthetic PE tests cover success and malformed input. Validate the local executable without copying it into Git. |
 | 2 | Expand host descriptor support. | Verify view type, format, lifetime and fence retirement with synthetic GPU draws or dispatches. |
 | 3 | Decode the verified title's texture layout and graphics command contracts. | Compare independent synthetic and authorized local observations against the exact build. |
 | 3 | Build the guest-facing graphics adapter and shader translation path. | Run an original fixture through guest input, host command recording, and pixel readback. |

@@ -52,6 +52,18 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
+## Inventory graphics imports
+
+Run the read-only inventory on a local PE image to list named and ordinal imports,
+including delay imports and their lookup and address table RVAs.
+
+```powershell
+.\build\Release\p6_pe_import_inventory.exe 'D:\path\to\image.exe' --graphics
+```
+
+Omit `--graphics` for the full import list. The output identifies import slots.
+Function signatures and call-site behavior require separate evidence.
+
 ## Xbox renderer integration
 
 The renderer map and replacement plan at revision `974deee` guide the work.
