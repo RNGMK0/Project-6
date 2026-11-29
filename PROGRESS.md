@@ -75,13 +75,18 @@ hardware.
   replay verifies exact packed results across three captured levels, including
   a copy between levels of the same texture. WARP and RTX GPU validation and
   the ten-case CTest suite passed.
+- The shader inventory recognizes legacy SHDR/SHEX and DXIL program metadata,
+  preserves unknown part tags, and rejects malformed ranges and overlaps.
+  Strict GCC with UBSan and all eleven strict MSVC CTest cases passed.
+  Windows SDK FXC and DXC builds of an authored pixel shader reported shader
+  models 5.0 and 6.0, respectively.
 
 ## Backlog
 
 | Priority | Work | Acceptance evidence |
 | --- | --- | --- |
 | 3 | Capture the remaining BC1 parameters. | Resolve the observed 66×66 copy’s source mip extent and layout before reproducing it. A 66×66 hit in the available frame logs describes a UAV dispatch. The copy needs its own evidence. |
-| 3 | Inventory host shader containers. | Verify bounded DXBC and DXIL metadata parsing on authored positives and malformed sizes, then compare against a known desktop shader artifact. |
+| 3 | Identify guest shader formats and bindings. | Validate the exact shader container or instruction format and resource bindings using an authorized capture. Compare a host-neutral shader fixture against decoded stage and descriptor metadata. |
 | 3 | Decode the verified title's tiled texture and graphics command contracts. | Record the exact resource layout, subresource data and command lifetimes, then compare a decoded texture with a linear reference. |
 | 3 | Build the guest-facing graphics adapter and shader translation path. | Run an original fixture through guest input, host command recording, and pixel readback. |
 | 4 | Exercise target-title rendering, streaming and presentation. | Compare frame captures, including streets, shadows, and textures under streaming pressure. |

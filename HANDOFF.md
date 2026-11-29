@@ -64,6 +64,10 @@ the visible RTX window. Repeat with
 The PE import inventory found five graphics imports in the local x64 image.
 Names and slot locations agree with `dumpbin`. The input hash was unchanged.
 Run `p6_pe_import_inventory <image.exe> --graphics` to repeat the inventory.
+Run `p6_shader_inventory <shader.cso|shader.dxil>` on a desktop shader to
+report container parts, program kind, and shader model. The inventory passed
+authored malformed-input tests and checks against FXC and DXC output.
+[Microsoft DXIL format](https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#dxil-container-format)
 
 ## Current boundaries
 

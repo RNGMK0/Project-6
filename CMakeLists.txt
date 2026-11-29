@@ -22,6 +22,13 @@ target_compile_features(project6_pe_imports PUBLIC cxx_std_20)
 add_executable(p6_pe_import_inventory tools/pe_import_inventory.cpp)
 target_link_libraries(p6_pe_import_inventory PRIVATE project6_pe_imports)
 
+add_library(project6_shader_container STATIC src/shader_container.cpp)
+target_include_directories(project6_shader_container PUBLIC include)
+target_compile_features(project6_shader_container PUBLIC cxx_std_20)
+
+add_executable(p6_shader_inventory tools/shader_inventory.cpp)
+target_link_libraries(p6_shader_inventory PRIVATE project6_shader_container)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(rhi_descriptor_test tests/descriptor_writes.cpp)
@@ -35,6 +42,10 @@ if(BUILD_TESTING)
     add_executable(p6_pe_import_test tests/pe_imports.cpp)
     target_link_libraries(p6_pe_import_test PRIVATE project6_pe_imports)
     add_test(NAME rhi.pe_imports COMMAND p6_pe_import_test)
+
+    add_executable(p6_shader_container_test tests/shader_container.cpp)
+    target_link_libraries(p6_shader_container_test PRIVATE project6_shader_container)
+    add_test(NAME rhi.shader_container COMMAND p6_shader_container_test)
 
     add_executable(rhi_linear_texture_test tests/linear_texture.cpp)
     target_link_libraries(rhi_linear_texture_test PRIVATE project6_linear_texture)
