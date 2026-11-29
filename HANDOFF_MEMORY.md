@@ -30,7 +30,7 @@ From Git Bash keep `MSYS2_ARG_CONV_EXCL='*'` on the configure line so `/W4` is n
 | Area | State |
 | --- | --- |
 | Async COPY queue + bounded UPLOAD staging ring | Implemented; cross-queue `Queue::Wait` on exact copy values, bounded fallback counted in stats. |
-| Heap suballocator | Implemented; 64 KiB-aligned chunks, address-ordered best fit, coalescing free, strict double-free/overlap rejection, per-chunk and aggregate free statistics. |
+| Heap suballocator | Implemented; 64 KiB-aligned chunks, address-ordered best fit, coalescing free, strict double-free/overlap rejection, **size-class chunk sizing** (ladder derived from `heap_chunk_bytes`, dedicated chunks for oversized requests), **empty-chunk reclamation behind a two-queue quiescence proof**, per-chunk/per-class/aggregate statistics. |
 | Residency / mip tail / budget trim | Implemented; `MakeResident`/`Evict`, LRU trim to 85% of the DXGI budget, pinned resources protected, mip-tail clamp. |
 | XMem adaptation (G1–G3) | Implemented on the same page table, staging ring, suballocator and residency table. Tools memory and the CRT arena remain opt-in because a retail PC has neither. |
 | Memory contracts | `project6::memory::CpuOwnedMemory` (VirtualAlloc, alignment, guard page), `DirtyRegionTracker`, `Device::create_mapped_upload_buffer`/`create_mapped_readback_buffer`, `Device::readback(MappedBuffer)`. |
@@ -48,16 +48,22 @@ Full contract table and ordering rules: `docs/MEMORY_ARCHITECTURE.md` §5.
 4. Per-frame rewritten buffers: `Device::create_mapped_upload_buffer`, write through `data()`, then
    `mark_dirty`, `flush`, submit.
 5. Reads: `Device::readback` or `readback(MappedBuffer)` only after `wait_fence`/`wait_idle`.
-6. Residency: `set_texture_pinned`/`set_buffer_pinned`, `xmem_lock_pages`, `trim_vram_to_budget`; read
-   `memory_stats()` for budget, heap fragmentation and staging counters.
+6. Residency and capacity: `set_texture_pinned`/`set_buffer_pinned`, `xmem_lock_pages`,
+   `trim_vram_to_budget`; read `memory_stats()` for budget, fragmentation, size-class and staging
+   counters. Heap capacity does not shrink the instant a resource dies: call
+   `reclaim_empty_heap_chunks()` after a drain when VRAM must actually go back to the driver, and do
+   not hold a `Texture2D`/`Buffer` past the point where its chunk should become recoverable.
 7. `Device` is externally serialized. `ScarlettRhiBridge` already holds one mutex across its calls; if
    the runtime module calls `Device` from several threads it must provide that serialization itself.
 
 ## Known gaps (explicit, not approximated)
 
-- Empty heap chunks are not yet returned to the driver; that needs a quiescence proof for placed
-  resources. `empty_heap_chunk_count` reports them today.
-- Chunk growth uses the fixed `heap_chunk_bytes` default; size classes are not implemented.
+- Reclamation is whole-chunk and conservative by construction: a chunk that empties is held until
+  both queues completed past the last submitted sequence at that moment, and a chunk holding one
+  long-lived resource is never released even if the rest of it is idle.
+- No compaction/defragmentation, and a dedicated oversized chunk is not split into smaller classes.
+- `Device` has no public COPY-queue fence getter; reclamation observes both queues internally and
+  callers that need copy completion use `wait_idle`.
 - Devkit tools memory and the CRT arena exist only when configured
   (`xmem_tools_working_set_bytes`, `xmem_arena_base`/`xmem_arena_span`); unconfigured calls raise
   `std::logic_error` by design.
@@ -68,10 +74,13 @@ Full contract table and ordering rules: `docs/MEMORY_ARCHITECTURE.md` §5.
 ## Verification recorded for this branch
 
 - Clean `/W4 /WX /EHsc /GR` Release build of the whole tree.
-- `ctest -C Release`: **15/15 passed** on WARP (2.76 s), including the extended
-  `rhi.warp.memory_manager` (allocator hardening, dirty tracking, CPU-owned pages and guard page,
+- `ctest -C Release`: **15/15 passed** on WARP, including the extended `rhi.warp.memory_manager`
+  (allocator hardening, exact size-class placement and per-class accounting, the fence-quiescence
+  matrix for withholding vs. allowing reclamation, dirty tracking, CPU-owned pages and guard page,
   mapped-buffer GPU visibility, heap accounting reconciliation).
 - Hardware on RTX 3050 Laptop (PCI `10de:25a2`, subsystem `13b61462`):
-  `rhi_memory_manager_test --hardware --validate` and `p6_scarlett_abi_test --hardware --validate`
-  both passed; GPU-based validation reports errors by throwing, so reaching the pass line means zero
+  `rhi_memory_manager_test --hardware --validate` (run twice, including the device-level case that a
+  chunk is withheld while a 32 MiB upload is outstanding and reclaimed after `wait_idle`),
+  `p6_scarlett_abi_test --hardware --validate` and `rhi_transfer_test --hardware --validate` all
+  passed; GPU-based validation reports errors by throwing, so reaching the pass line means zero
   recorded D3D12 errors. No new timing measurements were taken on this branch.

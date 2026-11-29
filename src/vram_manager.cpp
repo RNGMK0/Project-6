@@ -132,9 +132,43 @@ std::uint64_t BoundedStagingRing::reused_allocations() const noexcept {
 
 HeapSuballocator::HeapSuballocator(std::uint64_t default_chunk_bytes)
     : default_chunk_bytes_(default_chunk_bytes) {
-    if (default_chunk_bytes_ < 65536ULL) {
+    constexpr std::uint64_t placement = 65536ULL;
+    if (default_chunk_bytes_ < placement) {
         throw std::invalid_argument("Heap chunk size must be at least 64 KiB");
     }
+    if (default_chunk_bytes_ > (std::numeric_limits<std::uint64_t>::max)() / 8ULL) {
+        throw std::invalid_argument("Heap chunk size is too large for a size-class ladder");
+    }
+    const auto round_up_placement = [](std::uint64_t value) noexcept {
+        return (value + placement - 1ULL) & ~(placement - 1ULL);
+    };
+    // Ladder around the configured chunk size: 1/16, 1/4, 1x and 4x, each rounded to the placement
+    // alignment and strictly increasing, so a small resource no longer drags a full default chunk.
+    classes_[0] = std::max(placement, round_up_placement(default_chunk_bytes_ / 16ULL));
+    classes_[1] = std::max(round_up_placement(default_chunk_bytes_ / 4ULL), classes_[0] + placement);
+    classes_[2] = std::max(round_up_placement(default_chunk_bytes_), classes_[1] + placement);
+    classes_[3] = std::max(round_up_placement(default_chunk_bytes_ * 4ULL), classes_[2] + placement);
+}
+
+std::uint64_t HeapSuballocator::suggest_chunk_bytes(
+    std::uint64_t request, std::uint64_t alignment) const noexcept {
+    constexpr std::uint64_t placement = 65536ULL;
+    std::uint64_t required = std::max(request, std::max(alignment, placement));
+    if (required > (std::numeric_limits<std::uint64_t>::max)() - (placement - 1ULL)) {
+        return 0ULL;
+    }
+    required = (required + placement - 1ULL) & ~(placement - 1ULL);
+    for (const auto candidate : classes_) {
+        if (candidate >= required) {
+            return candidate;
+        }
+    }
+    return required;
+}
+
+std::uint64_t HeapSuballocator::size_class_bytes(std::uint32_t heap_index) const noexcept {
+    std::lock_guard lock(mutex_);
+    return heap_index < chunks_.size() ? chunks_[heap_index].class_bytes : 0ULL;
 }
 
 std::uint32_t HeapSuballocator::add_chunk(HeapKind kind, std::uint64_t bytes) {
@@ -150,6 +184,12 @@ std::uint32_t HeapSuballocator::add_chunk(HeapKind kind, std::uint64_t bytes) {
     c.kind = kind;
     c.capacity = bytes;
     c.free_list.push_back({0ULL, bytes});
+    for (const auto candidate : classes_) {
+        if (candidate == bytes) {
+            c.class_bytes = candidate;
+            break;
+        }
+    }
     chunks_.push_back(std::move(c));
     return idx;
 }
@@ -215,9 +255,9 @@ std::optional<SuballocationBlock> HeapSuballocator::try_allocate(
     return SuballocationBlock{best_chunk, aligned, size};
 }
 
-void HeapSuballocator::free(const SuballocationBlock& block) {
+HeapFreeResult HeapSuballocator::free(const SuballocationBlock& block) {
     if (!block.is_valid()) {
-        return;
+        return {};
     }
     std::lock_guard lock(mutex_);
     if (block.heap_index >= chunks_.size()) {
@@ -256,6 +296,15 @@ void HeapSuballocator::free(const SuballocationBlock& block) {
             chunk.free_list.erase(inserted);
         }
     }
+    // A chunk that just became empty loses any previous quiescence proof: the backend must attach a
+    // fresh one that covers all work submitted up to this point before the chunk may be reclaimed.
+    const bool became_empty = chunk.live_allocations == 0U;
+    if (became_empty) {
+        chunk.quiescence_direct = 0ULL;
+        chunk.quiescence_copy = 0ULL;
+        chunk.quiescence_known = false;
+    }
+    return HeapFreeResult{became_empty, block.heap_index};
 }
 
 void HeapSuballocator::set_chunk_resident(std::uint32_t heap_index, bool resident) {
@@ -272,12 +321,18 @@ std::uint64_t HeapSuballocator::chunk_used_bytes(std::uint32_t heap_index) const
 
 bool HeapSuballocator::chunk_resident(std::uint32_t heap_index) const noexcept {
     std::lock_guard lock(mutex_);
-    return heap_index < chunks_.size() && chunks_[heap_index].resident;
+    return heap_index < chunks_.size() && !chunks_[heap_index].retired && chunks_[heap_index].resident;
 }
 
 std::size_t HeapSuballocator::chunk_count() const noexcept {
     std::lock_guard lock(mutex_);
-    return chunks_.size();
+    std::size_t total = 0U;
+    for (const auto& c : chunks_) {
+        if (!c.retired) {
+            ++total;
+        }
+    }
+    return total;
 }
 
 std::size_t HeapSuballocator::live_allocation_count() const noexcept {
@@ -309,7 +364,7 @@ std::uint64_t HeapSuballocator::total_chunk_bytes() const noexcept {
 
 std::uint64_t HeapSuballocator::chunk_free_bytes(std::uint32_t heap_index) const noexcept {
     std::lock_guard lock(mutex_);
-    if (heap_index >= chunks_.size()) {
+    if (heap_index >= chunks_.size() || chunks_[heap_index].retired) {
         return 0ULL;
     }
     std::uint64_t total = 0ULL;
@@ -321,7 +376,7 @@ std::uint64_t HeapSuballocator::chunk_free_bytes(std::uint32_t heap_index) const
 
 std::uint64_t HeapSuballocator::chunk_largest_free_bytes(std::uint32_t heap_index) const noexcept {
     std::lock_guard lock(mutex_);
-    if (heap_index >= chunks_.size()) {
+    if (heap_index >= chunks_.size() || chunks_[heap_index].retired) {
         return 0ULL;
     }
     std::uint64_t largest = 0ULL;
@@ -357,11 +412,135 @@ std::size_t HeapSuballocator::empty_chunk_count() const noexcept {
     std::lock_guard lock(mutex_);
     std::size_t empty = 0U;
     for (const auto& c : chunks_) {
-        if (c.live_allocations == 0U) {
+        if (!c.retired && c.live_allocations == 0U) {
             ++empty;
         }
     }
     return empty;
+}
+
+void HeapSuballocator::set_chunk_quiescence(
+    std::uint32_t heap_index, std::uint64_t direct_fence, std::uint64_t copy_fence) {
+    std::lock_guard lock(mutex_);
+    if (heap_index >= chunks_.size()) {
+        throw std::out_of_range("HeapSuballocator::set_chunk_quiescence invalid heap chunk index");
+    }
+    auto& chunk = chunks_[heap_index];
+    if (chunk.retired || chunk.live_allocations != 0U) {
+        // The proof only ever attaches to an empty chunk; work submitted while it was still in use is
+        // covered because the caller snapshots the queue sequence at the moment it empties.
+        return;
+    }
+    chunk.quiescence_direct = std::max(chunk.quiescence_direct, direct_fence);
+    chunk.quiescence_copy = std::max(chunk.quiescence_copy, copy_fence);
+    chunk.quiescence_known = true;
+}
+
+std::vector<std::uint32_t> HeapSuballocator::reclaimable_chunks(
+    std::uint64_t completed_direct, std::uint64_t completed_copy) const {
+    std::lock_guard lock(mutex_);
+    std::vector<std::uint32_t> out;
+    for (std::uint32_t i = 0; i < chunks_.size(); ++i) {
+        const auto& c = chunks_[i];
+        if (c.retired || c.capacity == 0ULL || c.live_allocations != 0U || !c.quiescence_known) {
+            continue;
+        }
+        if (c.quiescence_direct <= completed_direct && c.quiescence_copy <= completed_copy) {
+            out.push_back(i);
+        }
+    }
+    return out;
+}
+
+std::uint64_t HeapSuballocator::retire_chunk(std::uint32_t heap_index) {
+    std::lock_guard lock(mutex_);
+    if (heap_index >= chunks_.size()) {
+        throw std::out_of_range("HeapSuballocator::retire_chunk invalid heap chunk index");
+    }
+    auto& chunk = chunks_[heap_index];
+    if (chunk.retired) {
+        return 0ULL;
+    }
+    if (chunk.live_allocations != 0U) {
+        throw std::logic_error("cannot retire a heap chunk that still has live allocations");
+    }
+    const auto capacity = chunk.capacity;
+    chunk.capacity = 0ULL;
+    chunk.allocated_bytes = 0ULL;
+    chunk.class_bytes = 0ULL;
+    chunk.free_list.clear();
+    chunk.resident = false;
+    chunk.quiescence_known = false;
+    chunk.retired = true;
+    reclaimed_bytes_ += capacity;
+    ++reclaimed_chunks_;
+    return capacity;
+}
+
+std::uint64_t HeapSuballocator::total_reclaimed_bytes() const noexcept {
+    std::lock_guard lock(mutex_);
+    return reclaimed_bytes_;
+}
+
+std::size_t HeapSuballocator::reclaimed_chunk_count() const noexcept {
+    std::lock_guard lock(mutex_);
+    return reclaimed_chunks_;
+}
+
+std::size_t HeapSuballocator::pending_reclaim_chunk_count() const noexcept {
+    std::lock_guard lock(mutex_);
+    std::size_t pending = 0U;
+    for (const auto& c : chunks_) {
+        if (!c.retired && c.capacity != 0ULL && c.live_allocations == 0U) {
+            ++pending;
+        }
+    }
+    return pending;
+}
+
+std::vector<HeapSizeClassStats> HeapSuballocator::size_class_stats() const {
+    std::lock_guard lock(mutex_);
+    std::vector<HeapSizeClassStats> out;
+    out.reserve(kSizeClassCount + 1U);
+    for (const auto candidate : classes_) {
+        HeapSizeClassStats entry;
+        entry.class_bytes = candidate;
+        out.push_back(entry);
+    }
+    HeapSizeClassStats dedicated;
+    bool has_dedicated = false;
+    for (const auto& chunk : chunks_) {
+        if (chunk.retired || chunk.capacity == 0ULL) {
+            continue;
+        }
+        std::uint64_t free_bytes = 0ULL;
+        for (const auto& range : chunk.free_list) {
+            free_bytes += range.size;
+        }
+        HeapSizeClassStats* entry = nullptr;
+        if (chunk.class_bytes == 0ULL) {
+            has_dedicated = true;
+            entry = &dedicated;
+        } else {
+            for (auto& candidate : out) {
+                if (candidate.class_bytes == chunk.class_bytes) {
+                    entry = &candidate;
+                    break;
+                }
+            }
+        }
+        if (!entry) {
+            continue;
+        }
+        ++entry->chunk_count;
+        entry->capacity_bytes += chunk.capacity;
+        entry->allocated_bytes += chunk.allocated_bytes;
+        entry->free_bytes += free_bytes;
+    }
+    if (has_dedicated) {
+        out.push_back(dedicated);
+    }
+    return out;
 }
 
 void ResidencyController::register_resource(const ResidencyEntry& entry) {

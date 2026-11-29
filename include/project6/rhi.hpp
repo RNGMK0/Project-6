@@ -1,6 +1,7 @@
 #pragma once
 
 #include "project6/linear_texture.hpp"
+#include "project6/vram_manager.hpp"
 
 #include <array>
 #include <cstddef>
@@ -70,6 +71,12 @@ struct MemoryStats {
     std::uint64_t heap_free_bytes = 0;
     std::uint64_t heap_largest_free_block_bytes = 0;
     std::size_t empty_heap_chunk_count = 0;
+    std::uint64_t heap_reclaimed_bytes = 0;
+    std::size_t heap_reclaimed_chunk_count = 0;
+    std::size_t heap_pending_reclaim_chunk_count = 0;
+    // Capacity/allocated/free per chunk size class, plus a `class_bytes == 0` entry for dedicated
+    // oversized chunks. Each entry satisfies allocated + free == capacity.
+    std::vector<HeapSizeClassStats> heap_size_classes;
     std::size_t placed_resource_count = 0;
     std::size_t resident_resource_count = 0;
     std::size_t evicted_resource_count = 0;
@@ -318,6 +325,10 @@ public:
     void advance_frame() const;
     void set_vram_budget_override(std::uint64_t bytes) const;
     std::size_t trim_vram_to_budget(std::uint64_t target_budget_bytes = 0ULL) const;
+    // Returns empty heap chunks whose GPU work provably completed to the driver. A chunk whose
+    // quiescence proof (the last submitted sequence of both queues when it emptied) has not been
+    // reached stays reserved. Returns the number of reclaimed chunks.
+    std::size_t reclaim_empty_heap_chunks() const;
     void touch_resource(const Texture2D& texture) const;
     void touch_resource(const Buffer& buffer) const;
     void set_texture_pinned(const Texture2D& texture, bool pinned) const;

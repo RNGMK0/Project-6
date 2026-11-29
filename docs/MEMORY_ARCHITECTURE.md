@@ -177,8 +177,16 @@ verified in the title requires one, and providing it would double VRAM use on a 
 6. **Threading.** `Device` entry points and resource state fields are not internally locked against
    concurrent callers; `ScarlettRhiBridge` serializes its own use under one mutex. The atomics in
    `MemoryStats` are the only concurrently readable device state.
-7. **Budget.** Call `trim_vram_to_budget` (or `xmem_trim_to_budget`) on the same thread that submits
-   work. Pinned resources (`set_texture_pinned`/`set_buffer_pinned`, `xmem_lock_pages`) stay resident.
+7. **Budget and heap capacity.** Call `trim_vram_to_budget` (or `xmem_trim_to_budget`) on the same
+   thread that submits work. Pinned resources (`set_texture_pinned`/`set_buffer_pinned`,
+   `xmem_lock_pages`) stay resident. Heap capacity follows a size-class ladder derived from
+   `DeviceOptions::heap_chunk_bytes` (§6), so a small resource reserves a small chunk and a request
+   larger than the largest class gets a dedicated chunk; `heap_chunk_bytes` no longer means "every
+   chunk is this big". An empty chunk is returned to the driver only after both queues complete past
+   the moment it emptied, so a heap does **not** shrink the instant a resource dies: call
+   `reclaim_empty_heap_chunks()` after a drain when VRAM must actually be released, read
+   `heap_reclaimed_bytes`/`heap_pending_reclaim_chunk_count` instead of assuming immediate shrinkage,
+   and do not keep a `Texture2D`/`Buffer` alive past the point where its chunk should be recoverable.
 
 ### Correctness fixes landed with these interfaces (Milestone 1)
 
@@ -213,22 +221,71 @@ descriptor-slot resource retention, the bounded shader LRU and transfer log, pla
 initialization before first use, and the XMem G3 arena rollback. No performance claim is made here:
 the allocator change is a placement policy, and this branch records no new timing measurements.
 
-## 6. GPU heap allocator (Milestone 3, current state)
+## 6. GPU heap allocator: size classes and empty-chunk reclamation (Milestone 3)
 
 `HeapSuballocator` is an address-ordered **best-fit** allocator over 64 KiB-aligned `ID3D12Heap`
 chunks, one chunk set per `HeapKind`:
 
 - placement chooses the free range with the least leftover, breaking ties by lowest address, so a
   multi-megabyte texture does not split the only range large enough for a later streaming allocation;
-- free coalesces with both neighbours, and rejects anything that is not a live allocation;
-- chunk capacity, allocated, free and largest-free-block bytes are reported per chunk and in
-  aggregate, plus an empty-chunk count that identifies recyclable chunks;
-- `MemoryStats` exposes `heap_capacity_bytes`, `heap_allocated_bytes`, `heap_free_bytes`,
-  `heap_largest_free_block_bytes` and `empty_heap_chunk_count`, and
-  `heap_allocated_bytes + heap_free_bytes == heap_capacity_bytes` holds by construction (the device
-  test asserts it).
+- free coalesces with both neighbours and rejects anything that is not a live allocation (double free,
+  overlap, out-of-chunk range, missing accounting);
+- chunk capacity, allocated, free and largest-free-block bytes are reported per chunk and in aggregate.
 
-Still open for this allocator: returning empty chunks to the driver once the backend can prove no
-resource references them, and growing a chunk set from a size class rather than the fixed default.
-Both need a retirement/quiescence proof for placed resources and are left explicit rather than
-approximated.
+### Chunk size classes
+
+A new chunk is sized by `HeapSuballocator::suggest_chunk_bytes(request, alignment)`:
+
+- the ladder is derived from `DeviceOptions::heap_chunk_bytes` (`B`): `max(64 KiB, B/16)`, `B/4`, `B`,
+  `4B`, each rounded up to the 64 KiB placement alignment and forced strictly increasing;
+- the selected class is the smallest one that can hold `max(request, alignment)`, so a 64 KiB texture
+  with the default 16 MiB chunk size reserves a 1 MiB chunk instead of 16 MiB;
+- a request (or required alignment) larger than the largest class gets a dedicated chunk rounded up to
+  the placement alignment, so oversized and over-aligned resources still work;
+- `MemoryStats::heap_size_classes` reports chunk count, capacity, allocated and free bytes per class,
+  plus a `class_bytes == 0` entry for dedicated chunks. Every entry satisfies
+  `allocated_bytes + free_bytes == capacity_bytes`.
+
+`heap_chunk_bytes` is therefore a *scale*, not a fixed chunk size: a small allocation no longer drags
+an entire chunk reservation with it.
+
+### Empty-chunk reclamation and the quiescence proof
+
+A chunk is only returned to the driver with proof that no submission can still reference it:
+
+1. `HeapSuballocator::free` reports `chunk_became_empty`, the only moment a chunk can acquire a proof.
+   A new allocation into the chunk, or a later free that empties it again, invalidates any old proof.
+2. The device snapshots the **last submitted sequence of both queues** (`DIRECT` and `COPY`) at that
+   moment and attaches it with `set_chunk_quiescence`. This covers every submission made before the
+   chunk emptied, not merely the last resource that lived in it: a chunk whose last resource was
+   destroyed while an unrelated upload was still in flight stays reserved.
+3. `reclaimable_chunks(completed_direct, completed_copy)` returns only chunks whose proof both queues
+   have completed past.
+4. `retire_chunk` drops the capacity to zero, keeps the index slot so live blocks never shift, records
+   the capacity as reclaimed, and the device releases the `ID3D12Heap` and clears its backing entry.
+
+`Device::reclaim_empty_heap_chunks()` performs steps 3–4 and also runs before each new chunk
+allocation, after `trim_vram_to_budget`, and when deferred frees complete, so capacity is reused
+without the caller polling.
+
+Reclamation is deliberately conservative: a chunk that no submission ever touched is still held until
+both queues drain past the snapshot. A queue-wide sequence is the only proof that does not depend on
+trusting per-resource bookkeeping, and being late is the only safe error when the alternative is
+releasing a heap the GPU still reads.
+
+`MemoryStats` exposes `heap_reclaimed_bytes`, `heap_reclaimed_chunk_count`,
+`heap_pending_reclaim_chunk_count` (empty chunks still waiting for their proof) and
+`empty_heap_chunk_count`, alongside `heap_capacity_bytes`, `heap_allocated_bytes`, `heap_free_bytes`
+and `heap_largest_free_block_bytes`. `heap_allocated_bytes + heap_free_bytes == heap_capacity_bytes`
+still holds — retired chunks have zero capacity and are counted in `heap_reclaimed_bytes` — and the
+device test asserts it.
+
+### What remains open
+
+- No compaction or defragmentation: best fit plus coalescing only, and a dedicated oversized chunk is
+  not split into smaller classes.
+- Reclamation is whole-chunk only. A chunk that keeps one long-lived resource is never released even
+  when the rest of it is idle.
+- `Device` exposes the direct-queue fence publicly but not the COPY-queue fence; reclamation observes
+  both internally, and callers that need copy completion use `wait_idle`.
+- No performance claim: this branch records no new timing measurements for the allocator changes.

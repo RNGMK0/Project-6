@@ -128,6 +128,112 @@ void test_heap_allocator_hardening() {
             "Coalesced chunk must accept a full-size allocation again");
 }
 
+void test_heap_size_classes() {
+    HeapSuballocator sub(4ULL * 1024ULL * 1024ULL);
+    const auto classes = sub.size_classes();
+    require(classes[0] == 256ULL * 1024ULL && classes[1] == 1024ULL * 1024ULL &&
+                classes[2] == 4ULL * 1024ULL * 1024ULL && classes[3] == 16ULL * 1024ULL * 1024ULL,
+            "Size-class ladder around a 4 MiB default chunk mismatch");
+    require(sub.suggest_chunk_bytes(65536ULL, 65536ULL) == 256ULL * 1024ULL,
+            "A 64 KiB request must select the smallest class");
+    require(sub.suggest_chunk_bytes(300ULL * 1024ULL, 65536ULL) == 1024ULL * 1024ULL,
+            "A request between classes must round up to the next class");
+    require(sub.suggest_chunk_bytes(3ULL * 1024ULL * 1024ULL, 65536ULL) == 4ULL * 1024ULL * 1024ULL,
+            "A 3 MiB request must select the 4 MiB class");
+    require(sub.suggest_chunk_bytes(5ULL * 1024ULL * 1024ULL, 65536ULL) == 16ULL * 1024ULL * 1024ULL,
+            "A request above the middle classes must select the largest class");
+    require(sub.suggest_chunk_bytes(20ULL * 1024ULL * 1024ULL, 65536ULL) == 20ULL * 1024ULL * 1024ULL,
+            "A request above every class must get a dedicated chunk sized to it");
+    require(sub.suggest_chunk_bytes(65536ULL, 2ULL * 1024ULL * 1024ULL) == 4ULL * 1024ULL * 1024ULL,
+            "A large required alignment must raise the selected class");
+    for (const auto cls : classes) {
+        require(cls % 65536ULL == 0ULL, "Every size class must be a placement-alignment multiple");
+    }
+
+    // A small allocation lands in the small class chunk instead of the default chunk.
+    const auto small_class = sub.suggest_chunk_bytes(65536ULL, 65536ULL);
+    const auto small_index = sub.add_chunk(HeapKind::NonRtDsTextures, small_class);
+    require(sub.size_class_bytes(small_index) == small_class, "Chunk size class not recorded");
+    const auto small_block = sub.try_allocate(HeapKind::NonRtDsTextures, 65536ULL, 65536ULL);
+    require(small_block.has_value() && small_block->heap_index == small_index,
+            "A 64 KiB allocation must land in the 256 KiB class chunk");
+    const auto stats = sub.size_class_stats();
+    require(stats.size() == HeapSuballocator::kSizeClassCount,
+            "Without a dedicated chunk there must be exactly one entry per class");
+    require(stats[0].class_bytes == small_class && stats[0].chunk_count == 1U &&
+                stats[0].capacity_bytes == small_class && stats[0].allocated_bytes == 65536ULL &&
+                stats[0].free_bytes == small_class - 65536ULL,
+            "Per-class small-chunk accounting mismatch");
+
+    // An oversized request gets its own dedicated (class 0) chunk that still fits it exactly.
+    const auto dedicated_size = sub.suggest_chunk_bytes(20ULL * 1024ULL * 1024ULL, 65536ULL);
+    const auto dedicated_index = sub.add_chunk(HeapKind::Buffers, dedicated_size);
+    require(sub.size_class_bytes(dedicated_index) == 0ULL,
+            "An oversized chunk must be reported as dedicated, not as a class");
+    const auto dedicated_block = sub.try_allocate(HeapKind::Buffers, 20ULL * 1024ULL * 1024ULL, 65536ULL);
+    require(dedicated_block.has_value() && dedicated_block->heap_index == dedicated_index,
+            "An oversized allocation must fit its dedicated chunk");
+    const auto with_dedicated = sub.size_class_stats();
+    require(with_dedicated.size() == HeapSuballocator::kSizeClassCount + 1U,
+            "A dedicated chunk must add one class-0 statistics entry");
+    require(with_dedicated.back().class_bytes == 0ULL && with_dedicated.back().chunk_count == 1U &&
+                with_dedicated.back().capacity_bytes == dedicated_size &&
+                with_dedicated.back().allocated_bytes == 20ULL * 1024ULL * 1024ULL,
+            "Dedicated chunk accounting mismatch");
+    for (const auto& entry : with_dedicated) {
+        require(entry.allocated_bytes + entry.free_bytes == entry.capacity_bytes,
+                "Every size-class entry must reconcile allocated + free to capacity");
+    }
+}
+
+void test_empty_chunk_reclamation() {
+    HeapSuballocator sub(256ULL * 1024ULL);
+    const auto chunk_bytes = sub.suggest_chunk_bytes(65536ULL, 65536ULL);
+    require(chunk_bytes == 65536ULL, "A 64 KiB request must select the 64 KiB class");
+    const auto chunk = sub.add_chunk(HeapKind::Buffers, chunk_bytes);
+    const auto block = sub.try_allocate(HeapKind::Buffers, 65536ULL, 65536ULL);
+    require(block.has_value() && block->heap_index == chunk, "Reclamation setup allocation failed");
+    sub.set_chunk_quiescence(chunk, 3ULL, 4ULL);  // Ignored: the chunk still has a live allocation.
+    require(sub.reclaimable_chunks(1000ULL, 1000ULL).empty(),
+            "A chunk with a live allocation must never be reclaimable");
+
+    const auto freed = sub.free(*block);
+    require(freed.chunk_became_empty && freed.heap_index == chunk,
+            "Freeing the last block must report that its chunk became empty");
+    require(sub.reclaimable_chunks(1000ULL, 1000ULL).empty(),
+            "An empty chunk without a quiescence proof must not be reclaimable");
+
+    sub.set_chunk_quiescence(chunk, 7ULL, 9ULL);
+    require(sub.reclaimable_chunks(6ULL, 9ULL).empty(),
+            "A copy-only proof must withhold reclamation until the direct queue catches up");
+    require(sub.reclaimable_chunks(7ULL, 8ULL).empty(),
+            "A direct-only proof must withhold reclamation until the copy queue catches up");
+    require(sub.reclaimable_chunks(7ULL, 9ULL).size() == 1U,
+            "Both queues passing the snapshot must allow reclamation");
+    require(sub.pending_reclaim_chunk_count() == 1U, "Pending reclamation count mismatch");
+
+    require(sub.retire_chunk(chunk) == chunk_bytes, "Retiring the empty chunk must report its capacity");
+    require(sub.chunk_count() == 0U && sub.reclaimed_chunk_count() == 1U &&
+                sub.total_reclaimed_bytes() == chunk_bytes && sub.total_chunk_bytes() == 0ULL &&
+                sub.total_allocated_bytes() == 0ULL && sub.total_free_bytes() == 0ULL,
+            "Retired chunk accounting mismatch");
+    require(sub.reclaimable_chunks(1000ULL, 1000ULL).empty(), "A retired chunk must not be reclaimed twice");
+    require(sub.retire_chunk(chunk) == 0ULL, "Retiring a retired chunk must be a no-op");
+
+    // A chunk with a live allocation cannot be retired, and its quiescence proof is ignored.
+    const auto live_chunk = sub.add_chunk(HeapKind::Buffers, chunk_bytes);
+    const auto live = sub.try_allocate(HeapKind::Buffers, 65536ULL, 65536ULL);
+    require(live.has_value() && live->heap_index == live_chunk, "Second reclamation chunk setup failed");
+    sub.set_chunk_quiescence(live_chunk, 1ULL, 1ULL);
+    require(sub.reclaimable_chunks(1000ULL, 1000ULL).empty(),
+            "A non-empty chunk must ignore quiescence proofs");
+    require_throws("retiring a chunk that still has a live allocation", [&] {
+        (void)sub.retire_chunk(live_chunk);
+    });
+    require(sub.total_allocated_bytes() + sub.total_free_bytes() == sub.total_chunk_bytes(),
+            "Heap accounting identity must survive a rejected retirement");
+}
+
 void test_dirty_region_tracker() {
     project6::memory::DirtyRegionTracker dirty;
     dirty.mark(64U, 16U, 1024U);
@@ -190,6 +296,63 @@ void test_cpu_owned_memory() {
     require_throws("CpuOwnedMemory accepted a non-power-of-two alignment", [] {
         project6::memory::CpuOwnedMemory bad(4096U, 3000U);
     });
+}
+
+void test_empty_chunk_reclamation_after_gpu_work(Adapter adapter) {
+    DeviceOptions opts;
+    opts.staging_ring_bytes = 256ULL * 1024ULL;
+    opts.heap_chunk_bytes = 256ULL * 1024ULL;
+    Device dev(adapter, opts);
+
+    auto rt = dev.create_texture2d(128U, 128U, TextureFormat::Rgba8Unorm, TextureUsage::RenderTarget, 1U);
+    auto small = dev.create_texture2d(128U, 128U, TextureFormat::Rgba8Unorm, TextureUsage::Sampled, 1U);
+    const auto with_small = dev.memory_stats();
+    require(!with_small.heap_size_classes.empty(), "Device statistics must report chunk size classes");
+    std::uint64_t smallest_used_class = 0ULL;
+    for (const auto& entry : with_small.heap_size_classes) {
+        require(entry.allocated_bytes + entry.free_bytes == entry.capacity_bytes,
+                "Device size-class statistics must reconcile allocated + free to capacity");
+        if (entry.chunk_count != 0U && entry.class_bytes != 0U &&
+            (smallest_used_class == 0ULL || entry.class_bytes < smallest_used_class)) {
+            smallest_used_class = entry.class_bytes;
+        }
+    }
+    require(smallest_used_class != 0ULL && smallest_used_class <= 1024ULL * 1024ULL,
+            "A 64 KiB resource must land in a small chunk class, not a full default chunk");
+
+    std::vector<std::byte> small_pixels(128U * 128U * 4U, std::byte{0x3C});
+    dev.upload(small, small_pixels);
+
+    // Outstanding GPU work submitted *before* the chunk empties: a 32 MiB upload that is left in
+    // flight on the COPY queue.
+    auto big = dev.create_texture2d(2048U, 4096U, TextureFormat::Rgba8Unorm, TextureUsage::Sampled, 1U);
+    std::vector<std::byte> big_pixels(2048U * 4096U * 4U, std::byte{0x7E});
+    dev.enqueue_upload(big, big_pixels);
+
+    const auto chunks_before = dev.memory_stats().heap_chunk_count;
+    {
+        // The transient's own fences are complete, so its block returns immediately and the chunk
+        // empties while the big copy is still outstanding on the copy queue.
+        auto transient = std::move(small);
+    }
+    require(dev.reclaim_empty_heap_chunks() == 0U,
+            "An empty chunk must not be returned to the driver while submitted GPU work is outstanding");
+    dev.wait_idle();
+    const auto reclaimed_now = dev.reclaim_empty_heap_chunks();
+    require(reclaimed_now >= 1U, "A quiescent empty chunk must be returned to the driver once the GPU work completes");
+
+    const auto reclaimed = dev.memory_stats();
+    require(reclaimed.heap_chunk_count == chunks_before - reclaimed_now,
+            "Reclaimed chunks must leave the live heap count");
+    require(reclaimed.heap_reclaimed_chunk_count >= 1U &&
+                reclaimed.heap_reclaimed_bytes >= 64ULL * 1024ULL,
+            "Reclaimed chunk capacity must be reported");
+    require(reclaimed.heap_allocated_bytes + reclaimed.heap_free_bytes == reclaimed.heap_capacity_bytes,
+            "Heap accounting identity must hold after reclamation");
+    require(reclaimed.heap_pending_reclaim_chunk_count <= reclaimed.heap_chunk_count,
+            "Pending reclamation must not exceed the live heap count");
+    dev.wait_idle();
+    require(dev.reclaim_empty_heap_chunks() == 0U, "Reclamation must be idempotent");
 }
 
 void test_mapped_memory_contract(Adapter adapter) {
@@ -305,8 +468,10 @@ void test_async_copy_ring_and_eviction(Adapter adapter) {
     dev.set_texture_pinned(rt, true);
     dev.touch_resource(streamed.back());
 
-    // Trim aggressively (budget = 2 MiB) so cold chunks are genuinely evicted via ID3D12Device::Evict.
-    const std::size_t evicted = dev.trim_vram_to_budget(2ULL * 1024ULL * 1024ULL);
+    // Trim aggressively (budget = 256 KiB) so cold chunks are genuinely evicted via
+    // ID3D12Device::Evict. The budget is tight because size classes give these 64 KiB resources
+    // 128 KiB chunks instead of one full 2 MiB default chunk each.
+    const std::size_t evicted = dev.trim_vram_to_budget(256ULL * 1024ULL);
     require(evicted >= 1U, "Expected cold VRAM heap eviction under simulated tight budget");
 
     const auto post_trim_stats = dev.memory_stats();
@@ -364,9 +529,12 @@ int main(int argc, char** argv) {
         }
         test_portable_vram_structures();
         test_heap_allocator_hardening();
+        test_heap_size_classes();
+        test_empty_chunk_reclamation();
         test_dirty_region_tracker();
         test_cpu_owned_memory();
         test_async_copy_ring_and_eviction(adapter);
+        test_empty_chunk_reclamation_after_gpu_work(adapter);
         test_mapped_memory_contract(adapter);
         if (validate) {
             // Device inside test_async_copy_ring_and_eviction destructs after GPU work, also verify fresh device validation:

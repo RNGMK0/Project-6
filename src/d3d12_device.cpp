@@ -500,7 +500,9 @@ struct Device::State {
     ComPtr<ID3D12Fence> fence;
     FenceEvent event;
     mutable std::mutex queue_mutex;
-    UINT64 sequence = 0;
+    // Atomic so the destruction path can snapshot "everything submitted so far" for a chunk
+    // quiescence proof without racing a submitting thread.
+    std::atomic<UINT64> sequence{0};
     HRESULT queue_error = S_OK;
 
     ComPtr<ID3D12CommandQueue> copy_queue;
@@ -512,7 +514,7 @@ struct Device::State {
     FenceEvent retire_event;
     FenceEvent retire_copy_event;
     mutable std::mutex copy_mutex;
-    UINT64 copy_sequence = 0;
+    std::atomic<UINT64> copy_sequence{0};
     HRESULT copy_error = S_OK;
     std::array<CopySlot, kCopySlots> copy_slots;
     std::size_t copy_slot_cursor = 0;
@@ -712,12 +714,42 @@ struct Device::State {
             std::remove_if(deferred_block_frees.begin(), deferred_block_frees.end(),
                            [&](const DeferredBlockFree& item) {
                                if (item.direct_fence <= dc && item.copy_fence <= cc) {
-                                   suballocator.free(item.block);
+                                   const auto freed = suballocator.free(item.block);
+                                   if (freed.chunk_became_empty) {
+                                       suballocator.set_chunk_quiescence(
+                                           freed.heap_index, sequence.load(), copy_sequence.load());
+                                   }
                                    return true;
                                }
                                return false;
                            }),
             deferred_block_frees.end());
+    }
+
+    // Returns empty chunks whose quiescence proof both queues have completed past. The proof is the
+    // last submitted sequence of each queue at the moment the chunk emptied, so it covers every
+    // submission that could reference the chunk rather than only the last resource placed in it.
+    std::size_t reclaim_empty_chunks_locked() {
+        if (!fence || !copy_queue_fence) {
+            return 0U;
+        }
+        const auto reclaimable = suballocator.reclaimable_chunks(
+            fence->GetCompletedValue(), copy_queue_fence->GetCompletedValue());
+        std::size_t released = 0U;
+        for (const auto heap_index : reclaimable) {
+            const auto bytes = suballocator.retire_chunk(heap_index);
+            if (bytes == 0ULL) {
+                continue;
+            }
+            if (heap_index < backing_heaps.size()) {
+                backing_heaps[heap_index].heap.Reset();
+                backing_heaps[heap_index].capacity = 0ULL;
+                backing_heaps[heap_index].resident = false;
+            }
+            residency.mark_heap_resident(heap_index, false);
+            ++released;
+        }
+        return released;
     }
 
     // Destructor path: the submitting queue may still reference this resource, and an evicted
@@ -816,21 +848,20 @@ struct Device::State {
         const std::lock_guard vlock(vram_mutex);
         out_vram_id = next_vram_id++;
         reclaim_deferred_blocks_locked();
+        (void)reclaim_empty_chunks_locked();
 
         if (device_options.enable_heap_suballocation) {
             auto block = suballocator.try_allocate(kind, alloc_info.SizeInBytes, alignment);
             if (!block.has_value()) {
-                // A dedicated chunk serves an allocation larger than the default chunk just as well
-                // as a committed resource, and keeps it evictable with the rest of the pool. Heap
-                // SizeInBytes must be a multiple of the placement alignment.
+                // Size-class ladder: a small allocation reserves a small chunk instead of a whole
+                // default chunk, while a request larger than the largest class gets a dedicated
+                // chunk rounded to the placement alignment. SizeInBytes must stay a multiple of
+                // that alignment, which suggest_chunk_bytes guarantees.
                 constexpr std::uint64_t placement_alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-                const std::uint64_t requested = std::max(alloc_info.SizeInBytes, suballocator.default_chunk_bytes());
-                if (requested > (std::numeric_limits<std::uint64_t>::max)() - (placement_alignment - 1ULL)) {
-                    throw std::overflow_error("VRAM heap chunk size overflows the 64-bit heap range");
-                }
-                const std::uint64_t chunk_size = (requested + placement_alignment - 1ULL) & ~(placement_alignment - 1ULL);
+                const std::uint64_t chunk_size =
+                    suballocator.suggest_chunk_bytes(alloc_info.SizeInBytes, alignment);
                 if (chunk_size == 0ULL) {
-                    throw std::overflow_error("VRAM heap chunk size rounds to zero");
+                    throw std::overflow_error("VRAM heap chunk size overflows the 64-bit heap range");
                 }
                 D3D12_HEAP_DESC hd{};
                 hd.SizeInBytes = chunk_size;
@@ -853,8 +884,14 @@ struct Device::State {
                     initial_state, clear_value, IID_PPV_ARGS(resource.GetAddressOf()));
                 if (FAILED(placed)) {
                     // Partial allocation: return the range before reporting the failure, so a failed
-                    // placement cannot permanently consume heap space or leak the chunk.
-                    suballocator.free(*block);
+                    // placement cannot permanently consume heap space or leak the chunk. A chunk
+                    // that empties here has never been referenced by GPU work, and the snapshot
+                    // still covers everything submitted so far.
+                    const auto freed = suballocator.free(*block);
+                    if (freed.chunk_became_empty) {
+                        suballocator.set_chunk_quiescence(
+                            freed.heap_index, sequence.load(), copy_sequence.load());
+                    }
                     out_block = {};
                     check(placed, "CreatePlacedResource");
                 }
@@ -887,7 +924,11 @@ struct Device::State {
             const auto dc = fence ? fence->GetCompletedValue() : 0ULL;
             const auto cc = copy_queue_fence ? copy_queue_fence->GetCompletedValue() : 0ULL;
             if (direct_dep_fence <= dc && copy_dep_fence <= cc) {
-                suballocator.free(block);
+                const auto freed = suballocator.free(block);
+                if (freed.chunk_became_empty) {
+                    suballocator.set_chunk_quiescence(
+                        freed.heap_index, sequence.load(), copy_sequence.load());
+                }
             } else {
                 deferred_block_frees.push_back(DeferredBlockFree{block, direct_dep_fence, copy_dep_fence});
             }
@@ -903,8 +944,9 @@ struct Device::State {
         const std::lock_guard vlock(vram_mutex);
         residency.touch(vram_id, frame_index.load());
         if (block.is_valid()) {
-            if (!backing_heaps[block.heap_index].resident) {
-                ID3D12Pageable* pageables[] = {backing_heaps[block.heap_index].heap.Get()};
+            auto& backing = backing_heaps[block.heap_index];
+            if (!backing.resident && backing.heap) {
+                ID3D12Pageable* pageables[] = {backing.heap.Get()};
                 check(device->MakeResident(1, pageables), "MakeResident heap chunk");
                 backing_heaps[block.heap_index].resident = true;
                 suballocator.set_chunk_resident(block.heap_index, true);
@@ -982,6 +1024,7 @@ struct Device::State {
             }
         }
         if (pageables.empty()) {
+            (void)reclaim_empty_chunks_locked();
             return 0U;
         }
         check(device->Evict(static_cast<UINT>(pageables.size()), pageables.data()), "Evict cold VRAM");
@@ -996,6 +1039,7 @@ struct Device::State {
             residency.mark_resident(res_handle, false);
         }
         eviction_count += pageables.size();
+        (void)reclaim_empty_chunks_locked();
         return pageables.size();
     }
 
@@ -1268,7 +1312,7 @@ struct Device::State {
 
     std::uint64_t current_fence() const {
         const std::lock_guard lock(queue_mutex);
-        return sequence;
+        return sequence.load();
     }
 
     std::uint64_t completed_fence() const {
@@ -1279,7 +1323,7 @@ struct Device::State {
     void wait_fence(std::uint64_t value) {
         const std::lock_guard lock(queue_mutex);
         check(queue_error, "D3D12 queue submission");
-        wait_for(std::min(value, sequence));
+        wait_for(std::min(value, sequence.load()));
     }
 
     void submit_barriers(const std::vector<D3D12_RESOURCE_BARRIER>& barriers,
@@ -1306,7 +1350,7 @@ struct Device::State {
         wait_copy_idle();
         const std::lock_guard lock(queue_mutex);
         check(queue_error, "D3D12 queue submission");
-        wait_for(sequence);
+        wait_for(sequence.load());
     }
 
     void enable_blit_gpu_timing() {
@@ -2444,6 +2488,12 @@ std::size_t Device::trim_vram_to_budget(std::uint64_t target_budget_bytes) const
     return state_->trim_vram_to_budget(target_budget_bytes);
 }
 
+std::size_t Device::reclaim_empty_heap_chunks() const {
+    const std::lock_guard vlock(state_->vram_mutex);
+    state_->reclaim_deferred_blocks_locked();
+    return state_->reclaim_empty_chunks_locked();
+}
+
 void Device::touch_resource(const Texture2D& texture) const {
     const auto& tex = check_texture(texture);
     state_->ensure_resident(tex.vram_id, tex.block);
@@ -2526,6 +2576,10 @@ MemoryStats Device::memory_stats() const {
     stats.heap_free_bytes = state_->suballocator.total_free_bytes();
     stats.heap_largest_free_block_bytes = state_->suballocator.largest_free_block_bytes();
     stats.empty_heap_chunk_count = state_->suballocator.empty_chunk_count();
+    stats.heap_reclaimed_bytes = state_->suballocator.total_reclaimed_bytes();
+    stats.heap_reclaimed_chunk_count = state_->suballocator.reclaimed_chunk_count();
+    stats.heap_pending_reclaim_chunk_count = state_->suballocator.pending_reclaim_chunk_count();
+    stats.heap_size_classes = state_->suballocator.size_class_stats();
     stats.placed_resource_count = state_->suballocator.live_allocation_count();
     stats.resident_resource_count = state_->residency.resident_count();
     stats.evicted_resource_count = state_->residency.evicted_count();

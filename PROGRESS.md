@@ -193,8 +193,13 @@ hardware.
     now covers the persistent staging ring; the mip-tail clamp no longer underflows for single-mip
     entries.
   - **Allocator**: address-ordered best fit over 64 KiB-aligned `ID3D12Heap` chunks with coalescing
-    free, per-chunk and aggregate free/largest-free-block statistics and an empty-chunk count, all
-    surfaced through `MemoryStats`.
+    free, per-chunk and aggregate free/largest-free-block statistics, and chunk capacity from a
+    size-class ladder derived from `heap_chunk_bytes` (small resources reserve small chunks;
+    oversized or over-aligned requests get dedicated chunks). Empty chunks are returned to the
+    driver only behind a two-queue quiescence proof: the last submitted sequence of both queues at
+    the moment the chunk emptied, so work still in flight anywhere blocks reclamation. Reclamation
+    runs before new chunk allocation, after budget trimming and when deferred frees complete, and
+    `MemoryStats` reports per-class capacity, reclaimed bytes/chunks and pending reclamations.
   - **Memory contracts**: `project6::memory::CpuOwnedMemory` (VirtualAlloc reservation, arbitrary
     power-of-two alignment, optional `PAGE_GUARD` overrun page) for engine memory that genuinely needs
     a dereferenceable CPU pointer, `DirtyRegionTracker`, and `Device::create_mapped_upload_buffer` /
