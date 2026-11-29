@@ -1,4 +1,5 @@
 #include "project6/native_pixel_lowering.hpp"
+#include "project6/native_vertex_lowering.hpp"
 #include "project6/priv_root_signature.hpp"
 #include "project6/shader_container.hpp"
 
@@ -19,20 +20,27 @@
 #include <memory>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 
 using Microsoft::WRL::ComPtr;
 using project6::inspection::inventory_shader_container;
 using project6::inspection::lower_native_pixel_shader;
+using project6::inspection::lower_native_vertex_shader;
 using project6::inspection::NativePixelExport;
 using project6::inspection::native_float32_pixel_container_bytes;
 using project6::inspection::native_float32_pixel_file_offset;
 using project6::inspection::native_uint32_pixel_container_bytes;
 using project6::inspection::native_uint32_pixel_file_offset;
+using project6::inspection::native_uint32_vertex_container_bytes;
+using project6::inspection::native_uint32_vertex_file_offset;
+using project6::inspection::validate_native_vertex_shader_backing;
 using project6::rhi::serialize_d3d12_priv_direct_root_signature;
 
 constexpr UINT width = 3;
+constexpr UINT paired_width = 10;
+constexpr UINT paired_height = 12;
 constexpr auto command_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
 
 struct PixelFixture {
@@ -107,20 +115,15 @@ std::vector<std::byte> read_shader(const char* path) {
     return bytes;
 }
 
-std::vector<std::byte> verified_root_signature(const char* image_path, const PixelFixture& fixture) {
-    constexpr auto max_container_bytes = native_uint32_pixel_container_bytes;
-    static_assert(native_float32_pixel_container_bytes <= max_container_bytes);
-    std::array<std::byte, max_container_bytes> storage{};
-    const auto original = std::span(storage).first(fixture.container_bytes);
+void read_title_range(const char* image_path, std::size_t offset, std::span<std::byte> bytes) {
     std::ifstream image(image_path, std::ios::binary);
-    image.seekg(static_cast<std::streamoff>(fixture.file_offset));
-    if (!image.read(reinterpret_cast<char*>(original.data()), static_cast<std::streamsize>(original.size()))) {
+    image.seekg(static_cast<std::streamoff>(offset));
+    if (!image.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
         throw std::runtime_error("Could not read the verified shader range in the local image");
     }
-    const auto lowered = lower_native_pixel_shader(original, fixture.variant);
-    if (lowered.target_format != fixture.format_name) {
-        throw std::runtime_error("The matched shader did not select the fixture's scalar target");
-    }
+}
+
+std::vector<std::byte> translate_priv(std::span<const std::byte> original) {
     const auto inventory = inventory_shader_container(original);
     const auto priv = std::ranges::find_if(inventory.parts, [](const auto& part) {
         return part.priv_root_signature.has_value();
@@ -128,8 +131,27 @@ std::vector<std::byte> verified_root_signature(const char* image_path, const Pix
     if (priv == inventory.parts.end()) {
         throw std::runtime_error("The verified DXBC is missing its compact root signature");
     }
-    return serialize_d3d12_priv_direct_root_signature(
-        std::span<const std::byte>(original).subspan(priv->header_offset + 8, priv->size_bytes));
+    return serialize_d3d12_priv_direct_root_signature(original.subspan(priv->header_offset + 8, priv->size_bytes));
+}
+
+std::vector<std::byte> verified_root_signature(const char* image_path, const PixelFixture& fixture, bool paired) {
+    constexpr auto max_pixel_bytes = native_uint32_pixel_container_bytes;
+    static_assert(native_float32_pixel_container_bytes <= max_pixel_bytes);
+    std::array<std::byte, max_pixel_bytes> storage{};
+    const auto original_pixel = std::span(storage).first(fixture.container_bytes);
+    read_title_range(image_path, fixture.file_offset, original_pixel);
+    const auto lowered = lower_native_pixel_shader(original_pixel, fixture.variant);
+    if (lowered.target_format != fixture.format_name) {
+        throw std::runtime_error("The matched shader did not select the fixture's scalar target");
+    }
+    if (paired) {
+        std::array<std::byte, native_uint32_vertex_container_bytes> original_vertex{};
+        read_title_range(image_path, native_uint32_vertex_file_offset, original_vertex);
+        (void)lower_native_vertex_shader(original_vertex);
+        // Paired runs use the exact VS PRIV. The PS sibling enables IA.
+        return translate_priv(original_vertex);
+    }
+    return translate_priv(original_pixel);
 }
 
 ComPtr<ID3D12Device> create_warp_device() {
@@ -177,6 +199,59 @@ ComPtr<ID3D12Resource> allocate(ID3D12Device& device, const D3D12_RESOURCE_DESC&
     return resource;
 }
 
+D3D12_RESOURCE_DESC buffer_description(UINT64 size) {
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = size;
+    buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = 1;
+    buffer.SampleDesc.Count = 1;
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    return buffer;
+}
+
+struct PairedInput {
+    ComPtr<ID3D12Resource> vertices;
+    std::uint32_t value_bits;
+};
+
+PairedInput upload_paired_vertices(ID3D12Device& device, bool valid_varying) {
+    constexpr UINT position_base = 64;
+    constexpr UINT position_stride = 28;
+    constexpr UINT varying_base = 192;
+    constexpr UINT varying_stride = 40;
+    constexpr auto word = sizeof(std::uint32_t);
+    constexpr std::array<std::array<float, 3>, 3> positions{{
+        {-1.0f, 1.0f, 0.25f}, {3.0f, 1.0f, 0.25f}, {-1.0f, -3.0f, 0.25f},
+    }};
+    constexpr std::array<std::array<std::uint32_t, 4>, 3> varyings{{
+        {0x3f800123u, 0x3e000000u, 0x3f000000u, 0x3f800000u},
+        {0xbf800000u, 0x3e800000u, 0x3f800000u, 0x3f000000u},
+        {0x40200000u, 0x3f000000u, 0x3e800000u, 0x3e000000u},
+    }};
+
+    std::array<std::uint32_t, 128> data;
+    data.fill(0x7fc00000u);
+    data[0] = (position_base << 7) | (position_stride << 3) | 3u;
+    data[12 / word] = (varying_base << 7) | (varying_stride << 3) | (valid_varying ? 4u : 3u);
+    for (std::size_t i = 0; i < positions.size(); ++i) {
+        std::memcpy(data.data() + (position_base + i * position_stride) / word, positions[i].data(), sizeof(positions[i]));
+        std::memcpy(data.data() + (varying_base + i * varying_stride) / word, varyings[i].data(), sizeof(varyings[i]));
+    }
+    if (!validate_native_vertex_shader_backing(std::as_bytes(std::span(data)), 0, 3)) {
+        throw std::runtime_error("Authored vertex backing failed the verified VS bounds contract");
+    }
+
+    auto vertices = allocate(device, buffer_description(sizeof(data)), D3D12_HEAP_TYPE_UPLOAD,
+                             D3D12_RESOURCE_STATE_GENERIC_READ);
+    constexpr D3D12_RANGE no_read{0, 0};
+    constexpr D3D12_RANGE written{0, sizeof(data)};
+    void* mapped{};
+    check(vertices->Map(0, &no_read, &mapped), "Map authored raw vertex upload");
+    std::memcpy(mapped, data.data(), sizeof(data));
+    vertices->Unmap(0, &written);
+    return {std::move(vertices), valid_varying ? varyings[0][0] : 0u};
+}
+
 void submit_and_drain(ID3D12Device& device, ID3D12CommandQueue& queue, ID3D12CommandList& list) {
     ComPtr<ID3D12Fence> fence;
     check(device.CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())), "Create WARP fence");
@@ -197,24 +272,36 @@ void submit_and_drain(ID3D12Device& device, ID3D12CommandQueue& queue, ID3D12Com
     }
 }
 
-void verify_pixels(ID3D12Resource& readback, UINT64 data_offset, const PixelFixture& fixture) {
-    std::array<std::uint32_t, width> actual{};
-    constexpr auto size = sizeof(actual);
-    const auto offset = static_cast<SIZE_T>(data_offset);
-    const D3D12_RANGE bytes_read{offset, offset + size};
+void verify_pixels(ID3D12Resource& readback, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint,
+                   const PixelFixture& fixture, const PairedInput* paired) {
+    const auto row_width = footprint.Footprint.Width;
+    const auto row_count = footprint.Footprint.Height;
+    const auto row_bytes = static_cast<SIZE_T>(row_width) * sizeof(std::uint32_t);
+    const auto row_pitch = static_cast<SIZE_T>(footprint.Footprint.RowPitch);
+    const auto offset = static_cast<SIZE_T>(footprint.Offset);
+    std::vector<std::uint32_t> actual(static_cast<std::size_t>(row_width) * row_count);
+    const D3D12_RANGE bytes_read{offset, offset + row_pitch * (row_count - 1) + row_bytes};
     const D3D12_RANGE no_write{0, 0};
     void* mapped{};
     check(readback.Map(0, &bytes_read, &mapped), "Map WARP output readback");
-    std::memcpy(actual.data(), static_cast<const std::byte*>(mapped) + offset, size);
+    for (std::size_t row = 0; row < row_count; ++row) {
+        std::memcpy(actual.data() + row * row_width,
+                    static_cast<const std::byte*>(mapped) + offset + row * row_pitch, row_bytes);
+    }
     readback.Unmap(0, &no_write);
     for (std::size_t x = 0; x < actual.size(); ++x) {
-        const auto wanted_bits = fixture.value_bits[x];
+        const auto wanted_bits = paired ? paired->value_bits : fixture.value_bits[x];
         if (actual[x] != wanted_bits) {
             std::ostringstream error;
             error << fixture.format_name << " pixel " << x << " expected bits 0x" << std::hex << wanted_bits
                   << ", got 0x" << actual[x];
             throw std::runtime_error(error.str());
         }
+    }
+    if (paired) {
+        std::cout << "WARP paired original shader lowering with VS PRIV and authored vertex buffer matched all "
+                  << actual.size() << " R32_UINT pixels (0x" << std::hex << paired->value_bits << std::dec << ")\n";
+        return;
     }
     std::cout << "WARP bitwise " << fixture.format_name << " readback with original PRIV and authored geometry:";
     for (const auto bits : actual) {
@@ -227,17 +314,11 @@ void verify_pixels(ID3D12Resource& readback, UINT64 data_offset, const PixelFixt
     std::cout << '\n';
 }
 
-void verify(const char* pixel_path, const char* vertex_path, const char* image_path, const PixelFixture& fixture) {
-    const auto signature = verified_root_signature(image_path, fixture);
-    const auto pixel = read_shader(pixel_path);
-    const auto vertex = read_shader(vertex_path);
-    const auto device = create_warp_device();
-
-    ComPtr<ID3D12RootSignature> root;
-    check(device->CreateRootSignature(0, signature.data(), signature.size(), IID_PPV_ARGS(root.GetAddressOf())),
-          "Create the translated original root signature");
+ComPtr<ID3D12PipelineState> create_pipeline(ID3D12Device& device, ID3D12RootSignature* root,
+                                          std::span<const std::byte> pixel, std::span<const std::byte> vertex,
+                                          DXGI_FORMAT format) {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pipeline_desc{};
-    pipeline_desc.pRootSignature = root.Get();
+    pipeline_desc.pRootSignature = root;
     pipeline_desc.VS = {vertex.data(), vertex.size()};
     pipeline_desc.PS = {pixel.data(), pixel.size()};
     pipeline_desc.SampleMask = UINT_MAX;
@@ -254,61 +335,66 @@ void verify(const char* pixel_path, const char* vertex_path, const char* image_p
     pipeline_desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
     pipeline_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     pipeline_desc.NumRenderTargets = 1;
-    pipeline_desc.RTVFormats[0] = fixture.format;
+    pipeline_desc.RTVFormats[0] = format;
     pipeline_desc.SampleDesc.Count = 1;
     ComPtr<ID3D12PipelineState> pipeline;
-    const auto result = device->CreateGraphicsPipelineState(&pipeline_desc, IID_PPV_ARGS(pipeline.GetAddressOf()));
+    const auto result = device.CreateGraphicsPipelineState(&pipeline_desc, IID_PPV_ARGS(pipeline.GetAddressOf()));
     if (FAILED(result)) {
-        report_debug_messages(*device.Get());
+        report_debug_messages(device);
     }
     check(result, "Create WARP graphics pipeline from the lowered PC DXIL");
+    return pipeline;
+}
+
+void draw_and_verify(ID3D12Device& device, ID3D12RootSignature* root, ID3D12PipelineState* pipeline,
+                     const PixelFixture& fixture, const PairedInput* paired) {
+    const UINT render_width = paired ? paired_width : width;
+    const UINT render_height = paired ? paired_height : 1u;
 
     D3D12_RESOURCE_DESC image_desc{};
     image_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    image_desc.Width = width;
-    image_desc.Height = image_desc.DepthOrArraySize = image_desc.MipLevels = 1;
+    image_desc.Width = render_width;
+    image_desc.Height = render_height;
+    image_desc.DepthOrArraySize = image_desc.MipLevels = 1;
     image_desc.Format = fixture.format;
     image_desc.SampleDesc.Count = 1;
     image_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-    const auto image = allocate(*device.Get(), image_desc, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    const auto image = allocate(device, image_desc, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RENDER_TARGET);
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
     UINT64 byte_count{};
-    device->GetCopyableFootprints(&image_desc, 0, 1, 0, &footprint, nullptr, nullptr, &byte_count);
+    device.GetCopyableFootprints(&image_desc, 0, 1, 0, &footprint, nullptr, nullptr, &byte_count);
 
-    D3D12_RESOURCE_DESC buffer_desc{};
-    buffer_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    buffer_desc.Width = byte_count;
-    buffer_desc.Height = buffer_desc.DepthOrArraySize = buffer_desc.MipLevels = 1;
-    buffer_desc.SampleDesc.Count = 1;
-    buffer_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    const auto readback = allocate(*device.Get(), buffer_desc, D3D12_HEAP_TYPE_READBACK,
+    const auto readback = allocate(device, buffer_description(byte_count), D3D12_HEAP_TYPE_READBACK,
                                    D3D12_RESOURCE_STATE_COPY_DEST);
 
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
     ComPtr<ID3D12DescriptorHeap> heap;
-    check(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(heap.GetAddressOf())), "Create WARP RTV heap");
+    check(device.CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(heap.GetAddressOf())), "Create WARP RTV heap");
     const auto rtv = heap->GetCPUDescriptorHandleForHeapStart();
-    device->CreateRenderTargetView(image.Get(), nullptr, rtv);
+    device.CreateRenderTargetView(image.Get(), nullptr, rtv);
 
     const D3D12_COMMAND_QUEUE_DESC queue_desc{command_type};
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> commands;
-    check(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(queue.GetAddressOf())), "Create WARP graphics queue");
-    check(device->CreateCommandAllocator(command_type, IID_PPV_ARGS(allocator.GetAddressOf())),
+    check(device.CreateCommandQueue(&queue_desc, IID_PPV_ARGS(queue.GetAddressOf())), "Create WARP graphics queue");
+    check(device.CreateCommandAllocator(command_type, IID_PPV_ARGS(allocator.GetAddressOf())),
           "Create WARP graphics allocator");
-    check(device->CreateCommandList(0, command_type, allocator.Get(), pipeline.Get(),
+    check(device.CreateCommandList(0, command_type, allocator.Get(), pipeline,
                                      IID_PPV_ARGS(commands.GetAddressOf())), "Create WARP graphics commands");
-    commands->SetGraphicsRootSignature(root.Get());
-    constexpr D3D12_VIEWPORT viewport{0, 0, static_cast<float>(width), 1, 0, 1};
-    constexpr D3D12_RECT scissor{0, 0, static_cast<LONG>(width), 1};
+    commands->SetGraphicsRootSignature(root);
+    if (paired) {
+        commands->SetGraphicsRootShaderResourceView(0, paired->vertices->GetGPUVirtualAddress());
+    }
+    const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(render_width), static_cast<float>(render_height), 0, 1};
+    const D3D12_RECT scissor{0, 0, static_cast<LONG>(render_width), static_cast<LONG>(render_height)};
     commands->RSSetViewports(1, &viewport);
     commands->RSSetScissorRects(1, &scissor);
     commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     commands->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-    constexpr float clear[4]{};
+    constexpr float clear[4]{17.0f, 0.0f, 0.0f, 0.0f};
     commands->ClearRenderTargetView(rtv, clear, 0, nullptr);
-    commands->DrawInstanced(width * 6, 1, 0, 0);
+    commands->DrawInstanced(paired ? 3u : width * 6, 1, 0, 0);
 
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -320,8 +406,29 @@ void verify(const char* pixel_path, const char* vertex_path, const char* image_p
     destination.PlacedFootprint = footprint;
     commands->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
     check(commands->Close(), "Close WARP graphics commands");
-    submit_and_drain(*device.Get(), *queue.Get(), *commands.Get());
-    verify_pixels(*readback.Get(), footprint.Offset, fixture);
+    submit_and_drain(device, *queue.Get(), *commands.Get());
+    verify_pixels(*readback.Get(), footprint, fixture, paired);
+}
+
+void verify(const char* pixel_path, const char* vertex_path, const char* image_path, const PixelFixture& fixture,
+            bool paired) {
+    const auto signature = verified_root_signature(image_path, fixture, paired);
+    const auto pixel = read_shader(pixel_path);
+    const auto vertex = read_shader(vertex_path);
+    const auto device = create_warp_device();
+
+    ComPtr<ID3D12RootSignature> root;
+    check(device->CreateRootSignature(0, signature.data(), signature.size(), IID_PPV_ARGS(root.GetAddressOf())),
+          "Create the translated original root signature");
+    const auto pipeline = create_pipeline(*device.Get(), root.Get(), pixel, vertex, fixture.format);
+    if (paired) {
+        const auto input = upload_paired_vertices(*device.Get(), true);
+        draw_and_verify(*device.Get(), root.Get(), pipeline.Get(), fixture, &input);
+        const auto invalid_varying = upload_paired_vertices(*device.Get(), false);
+        draw_and_verify(*device.Get(), root.Get(), pipeline.Get(), fixture, &invalid_varying);
+    } else {
+        draw_and_verify(*device.Get(), root.Get(), pipeline.Get(), fixture, nullptr);
+    }
 }
 
 } // namespace
@@ -337,14 +444,16 @@ int main(int argc, char** argv) {
         std::cout << authored_vertex_hlsl;
         return 0;
     }
-    const bool uint32 = argc == 5 && std::string_view(argv[4]) == "--uint32";
-    if (argc != 4 && !uint32) {
-        std::cerr << "Usage: p6_d3d12_native_pixel_test <pixel.dxil> <vertex.dxil> <local_title_image> [--uint32]\n"
+    const bool uint32 = argc >= 5 && std::string_view(argv[4]) == "--uint32";
+    const bool paired = argc == 6 && uint32 && std::string_view(argv[5]) == "--paired";
+    if (argc != 4 && !(argc == 5 && uint32) && !paired) {
+        std::cerr << "Usage: p6_d3d12_native_pixel_test <pixel.dxil> <vertex.dxil> <local_title_image>"
+                     " [--uint32 [--paired]]\n"
                   << "       p6_d3d12_native_pixel_test --emit-vs [--uint32]\n";
         return 2;
     }
     try {
-        verify(argv[1], argv[2], argv[3], uint32 ? uint32_fixture : float32_fixture);
+        verify(argv[1], argv[2], argv[3], uint32 ? uint32_fixture : float32_fixture, paired);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

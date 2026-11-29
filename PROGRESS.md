@@ -46,7 +46,13 @@ hardware.
   passed exact R32_UINT readback with the original PRIV root signature and
   authored vertices. The fixture detected incorrect numeric conversion.
   All 20 strict CTest cases passed. The paired original vertex shader and
-  game-provided source resource remain open.
+  game-provided source resource were the next validation targets.
+- The exact paired original vertex shader now lowers to `vs_6_0`. It reads
+  `SV_VertexID` and two attribute regions from the original `t0, space3` raw
+  binding. Desktop WARP ran both lowered original shader stages with the VS
+  `PRIV`, recorded 10 by 12 target and authored root buffer. Both the valid
+  and missing-varying cases matched all 120 pixels. All 20 strict CTest cases
+  passed. The original game-provided backing and draw start are still needed.
 - Live acceptance still needs an authorized offline host event, a validated
   call path into `ScarlettRhiBridge`, shader execution and a native frame.
 

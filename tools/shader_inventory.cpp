@@ -2,6 +2,7 @@
 #include "project6/priv_root_signature.hpp"
 #if defined(_WIN32)
 #include "project6/native_pixel_lowering.hpp"
+#include "project6/native_vertex_lowering.hpp"
 #endif
 
 #include <charconv>
@@ -53,23 +54,27 @@ std::span<const std::byte> container_at(std::span<const std::byte> file, std::st
 int main(int argc, char** argv) {
     using project6::inspection::ShaderProgramEncoding;
     const auto option = argc == 4 ? std::string_view(argv[3]) : std::string_view{};
-    const bool lower_pixel = option == "--lower-32-r" || option == "--lower-32-uint";
-    if (argc != 2 && argc != 3 && !lower_pixel) {
-        std::cerr << "Usage: p6_shader_inventory <shader.cso|image.exe> [hex-container-offset [--lower-32-r|--lower-32-uint]]\n";
+    const bool lower_shader = option == "--lower-32-r" || option == "--lower-32-uint" || option == "--lower-vertex";
+    if (argc != 2 && argc != 3 && !lower_shader) {
+        std::cerr << "Usage: p6_shader_inventory <shader.cso|image.exe>"
+                     " [hex-container-offset [--lower-32-r|--lower-32-uint|--lower-vertex]]\n";
         return 2;
     }
     try {
         const auto file = read_container(argv[1]);
         const auto bytes = argc >= 3 ? container_at(file, argv[2]) : std::span<const std::byte>(file);
-        if (lower_pixel) {
+        if (lower_shader) {
 #if defined(_WIN32)
             using project6::inspection::NativePixelExport;
-            const auto shader = project6::inspection::lower_native_pixel_shader(bytes,
-                option == "--lower-32-uint" ? NativePixelExport::UInt32R : NativePixelExport::Float32R);
-            std::cout << shader.hlsl;
+            if (option == "--lower-vertex") {
+                std::cout << project6::inspection::lower_native_vertex_shader(bytes).hlsl;
+            } else {
+                std::cout << project6::inspection::lower_native_pixel_shader(bytes,
+                    option == "--lower-32-uint" ? NativePixelExport::UInt32R : NativePixelExport::Float32R).hlsl;
+            }
             return std::cout ? 0 : 1;
 #else
-            throw std::runtime_error("Exact-pixel lowering requires Windows SHA-256 support");
+            throw std::runtime_error("Native shader lowering requires Windows SHA-256 support");
 #endif
         }
         const auto inventory = project6::inspection::inventory_shader_container(bytes);

@@ -32,11 +32,17 @@ Review the latest shared backend branches before each integration round.
 - The trace-linked UInt32 32_R sibling now compiles to desktop DXIL. Its
   original root signature and authored geometry reproduced three bit-exact
   R32_UINT samples on WARP. All 20 strict CTest cases passed.
+- Both stages of the recorded UInt32 pipeline now lower to desktop DXIL.
+  Using the translated vertex-stage PRIV, WARP matched all pixels of the
+  10 by 12 pass for both an authored root buffer and an invalid varying
+  header. The raw SRV validator checks the full nonindexed vertex range before
+  binding. All 20 strict CTest cases passed again.
 
 ## Next integration proof
 
-Capture a typed engine-originated event from a verified offline host, and
-lower the original vertex shader paired with the verified UInt32 pixel shader.
+Capture a typed engine-originated event from a verified offline host, then
+pair a verified successful buffer lifetime with a native bridge resource.
+Capture the recorded UInt32 pipeline's original vertex bytes and draw range.
 Historical VIctory logs establish reference behavior. Inspected local
 launchers register a synthetic active-license provider. A fresh title
 session needs an entitlement-preserving offline host. Production resource
