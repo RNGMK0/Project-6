@@ -51,6 +51,45 @@ void verify_texture(const project6::rhi::Device& device, const project6::rhi::De
     }
 }
 
+void verify_blits(const project6::rhi::Device& device, const project6::rhi::Device& other) {
+    using project6::rhi::TextureUsage;
+    constexpr std::uint32_t width = 65;
+    constexpr std::uint32_t height = 7;
+    std::vector<std::byte> first(width * height * 4);
+    std::vector<std::byte> second(first.size());
+    for (std::size_t byte = 0; byte < first.size(); ++byte) {
+        first[byte] = static_cast<std::byte>((byte * 7 + byte / (width * 4)) % 256);
+        second[byte] = first[byte] ^ std::byte{0xff};
+    }
+    auto first_target = device.create_rgba8_texture(width, height, TextureUsage::RenderTarget);
+    auto second_target = device.create_rgba8_texture(width, height, TextureUsage::RenderTarget);
+    auto chained_target = device.create_rgba8_texture(width, height, TextureUsage::RenderTarget);
+    {
+        auto first_source = device.create_rgba8_texture(width, height);
+        auto second_source = device.create_rgba8_texture(width, height);
+        device.upload(first_source, first);
+        device.upload(second_source, second);
+        expect_error<std::invalid_argument>([&] { device.blit(first_source, first_source); },
+                                           "Accepted an aliased blit");
+        expect_error<std::invalid_argument>([&] { device.blit(first_source, second_source); },
+                                           "Accepted a sampled-only blit destination");
+        expect_error<std::invalid_argument>([&] { other.blit(first_source, first_target); },
+                                           "Accepted a blit from another device");
+        expect_error<std::invalid_argument>([&] {
+            device.blit(first_source, device.create_rgba8_texture(width - 1, height, TextureUsage::RenderTarget));
+        }, "Accepted mismatched blit extents");
+        device.blit(first_source, first_target);
+        device.blit(second_source, second_target);
+    }
+    // The third draw reuses the first descriptor slot and samples the earlier render target.
+    device.blit(first_target, chained_target);
+    if (device.readback(chained_target) != first || device.readback(first_target) != first ||
+        device.readback(second_target) != second) {
+        throw std::runtime_error("Queued blits did not preserve distinct bindings and render-target contents");
+    }
+    device.wait_idle();
+}
+
 void verify(project6::rhi::Adapter adapter) {
     using project6::rhi::Device;
 
@@ -94,7 +133,9 @@ void verify(project6::rhi::Adapter adapter) {
         throw std::runtime_error("Partial uploads failed to preserve untouched GPU bytes");
     }
     verify_texture(device, other);
-    std::wcout << L"Verified buffer transfers and a 65x7 RGBA8 texture on " << device.adapter_name() << L'\n';
+    verify_blits(device, other);
+    std::wcout << L"Verified transfers, descriptor reuse, and three textured draws on "
+               << device.adapter_name() << L'\n';
 }
 
 } // namespace
