@@ -16,6 +16,12 @@ translated shader and root digests, render-target formats, sample count and
 the original engine pipeline state. Establish these from a captured call
 before adapting Freebuff's interfaces.
 
+Resource pairing needs a successful original initializer, its verified
+storage extent and a lifetime identity in addition to any guest address.
+The bridge's address lookups resolve the latest registration. Scheduling
+retirement of a previous resource ID preserves the current lookup and
+retains the retired native handle through the existing fence path.
+
 ## Shared RTX lease
 
 Both worktrees can invoke the same wrapper by absolute path. Use it for

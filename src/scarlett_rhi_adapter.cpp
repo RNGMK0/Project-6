@@ -674,15 +674,25 @@ void ScarlettRhiBridge::schedule_retire(HostResourceId id, std::uint64_t complet
     throw std::invalid_argument("Cannot schedule retirement of unknown resource");
   }
   const std::uint64_t host_fence = host_device_.current_fence();
-  cpu_index_.erase(it->second.meta.guest_cpu.value);
-  if (it->second.meta.guest_gpu.has_value()) {
-    gpu_index_.erase(it->second.meta.guest_gpu->value);
+  const auto cpu_address = it->second.meta.guest_cpu;
+  const auto gpu_address = it->second.meta.guest_gpu;
+  pending_retirements_.emplace_back(completion_fence, host_fence, std::move(it->second));
+
+  // A newer resource may already own either address lookup.
+  const auto cpu = cpu_index_.find(cpu_address.value);
+  if (cpu != cpu_index_.end() && cpu->second == id) {
+    cpu_index_.erase(cpu);
+  }
+  if (gpu_address) {
+    const auto gpu = gpu_index_.find(gpu_address->value);
+    if (gpu != gpu_index_.end() && gpu->second == id) {
+      gpu_index_.erase(gpu);
+    }
   }
   pending_barriers_.erase(
       std::remove_if(pending_barriers_.begin(), pending_barriers_.end(),
                      [&](const PendingBarrier& pb) { return pb.id == id; }),
       pending_barriers_.end());
-  pending_retirements_.push_back(PendingRetirement{completion_fence, host_fence, std::move(it->second)});
   resources_.erase(it);
 }
 

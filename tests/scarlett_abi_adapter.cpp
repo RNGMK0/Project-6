@@ -169,6 +169,17 @@ void test_bridge_end_to_end(Device& dev) {
   std::vector<std::byte> buf_data(64, std::byte{0x3C});
   bridge.upload_buffer(buf_id, 0, buf_data);
   require(bridge.readback_buffer(buf_id, 0, 64) == buf_data, "Buffer roundtrip through bridge failed");
+  const auto replacement_id = bridge.create_buffer_from_raw(raw_buf, buf_cpu);
+  bridge.schedule_retire(buf_id, 1U);
+  require(bridge.find_by_guest_cpu(buf_cpu) == replacement_id &&
+              bridge.find_by_guest_gpu({0x9000010000ULL}) == replacement_id,
+          "Retiring the old buffer erased a newer address registration");
+  require(bridge.retire_completed_fences(1U) == 1U && bridge.resource_info(replacement_id).has_value(),
+          "Completing retirement affected the replacement buffer");
+  bridge.schedule_retire(replacement_id, 2U);
+  require(!bridge.find_by_guest_cpu(buf_cpu) && !bridge.find_by_guest_gpu({0x9000010000ULL}) &&
+              bridge.retire_completed_fences(2U) == 1U,
+          "Retiring the current address registration must unlink it");
 
   // 2. Raw 14-byte grcTexture (`tex+0x38..+0x45`): 64x64 RGBA8 7-mip streaming (`residency=0x10`),
   //    resident from mip 2 (`16x16`), Xbox tiled Sw4KBS detile -> mip-clamped blit -> RT readback!
