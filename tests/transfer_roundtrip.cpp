@@ -1,0 +1,116 @@
+#include "project6/rhi.hpp"
+
+#include <algorithm>
+#include <array>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <string_view>
+#include <utility>
+
+namespace {
+
+template <typename Error, typename Operation>
+void expect_error(Operation operation, const char* label) {
+    try {
+        operation();
+    } catch (const Error&) {
+        return;
+    }
+    throw std::runtime_error(label);
+}
+
+void verify_texture(const project6::rhi::Device& device, const project6::rhi::Device& other) {
+    constexpr std::uint32_t width = 65;
+    constexpr std::uint32_t height = 7;
+    auto texture = device.create_rgba8_texture(width, height);
+    // Each tight row is 260 bytes, which exercises padding in the D3D12 footprint.
+    std::vector<std::byte> pixels(width * height * 4);
+    for (std::size_t i = 0; i < pixels.size(); ++i) {
+        pixels[i] = static_cast<std::byte>((i + i / (width * 4u) * 17u) % 256);
+    }
+    device.upload(texture, pixels);
+    if (device.readback(texture) != pixels) {
+        throw std::runtime_error("Texture pixels differ after padded-row transfer");
+    }
+
+    expect_error<std::invalid_argument>([&] { (void)device.create_rgba8_texture(0, height); },
+                                        "Accepted a zero-width texture");
+    expect_error<std::invalid_argument>([&] { device.upload(texture, std::span(pixels).first(pixels.size() - 1)); },
+                                        "Accepted a truncated texture upload");
+    expect_error<std::invalid_argument>([&] { (void)other.readback(texture); },
+                                        "Accepted a texture from another RHI device");
+    if (device.readback(texture) != pixels) {
+        throw std::runtime_error("An invalid upload changed the texture");
+    }
+
+    std::reverse(pixels.begin(), pixels.end());
+    device.upload(texture, pixels);
+    if (device.readback(texture) != pixels) {
+        throw std::runtime_error("Texture pixels differ after a second upload");
+    }
+}
+
+void verify(project6::rhi::Adapter adapter) {
+    using project6::rhi::Device;
+
+    const Device device(adapter);
+    auto original = device.create_buffer(8197);
+    auto buffer = std::move(original);
+    std::vector<std::byte> expected(buffer.size());
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        expected[i] = static_cast<std::byte>((i * 37 + i / 251) % 256);
+    }
+
+    device.upload(buffer, 0, expected);
+    if (device.readback(buffer, 0, buffer.size()) != expected) {
+        throw std::runtime_error("Initial upload differs from GPU readback");
+    }
+
+    const std::array patch{std::byte{0xcf}, std::byte{0x27}, std::byte{0x69}};
+    const std::size_t first_patch = 4095;
+    const std::size_t last_patch = buffer.size() - patch.size();
+    for (const auto offset : {first_patch, last_patch}) {
+        device.upload(buffer, offset, patch);
+        std::copy(patch.begin(), patch.end(), expected.begin() + offset);
+    }
+    if (device.readback(buffer, first_patch, patch.size()) != std::vector(patch.begin(), patch.end())) {
+        throw std::runtime_error("Partial readback differs across the page boundary");
+    }
+
+    expect_error<std::invalid_argument>([&] { (void)device.create_buffer(0); }, "Accepted a zero-sized buffer");
+    expect_error<std::invalid_argument>([&] { device.upload(original, 0, patch); }, "Accepted a moved-from buffer");
+    expect_error<std::out_of_range>([&] { device.upload(buffer, buffer.size() - 1, patch); },
+                                   "Accepted an out-of-bounds upload");
+    expect_error<std::out_of_range>([&] { (void)device.readback(buffer, 0, 0); }, "Accepted an empty readback");
+    expect_error<std::out_of_range>([&] { (void)device.readback(buffer, 1, std::numeric_limits<std::size_t>::max()); },
+                                   "Accepted an overflowing readback");
+
+    const Device other(adapter);
+    expect_error<std::invalid_argument>([&] { device.upload(other.create_buffer(3), 0, patch); },
+                                        "Accepted a buffer from another RHI device");
+
+    if (device.readback(buffer, 0, buffer.size()) != expected) {
+        throw std::runtime_error("Partial uploads failed to preserve untouched GPU bytes");
+    }
+    verify_texture(device, other);
+    std::wcout << L"Verified buffer transfers and a 65x7 RGBA8 texture on " << device.adapter_name() << L'\n';
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    using project6::rhi::Adapter;
+
+    const auto option = argc == 2 ? std::string_view(argv[1]) : std::string_view{};
+    if (argc != 2 || (option != "--hardware" && option != "--warp")) {
+        std::cerr << "Usage: rhi_transfer_test --hardware | --warp\n";
+        return 2;
+    }
+    try {
+        verify(option == "--warp" ? Adapter::Warp : Adapter::Hardware);
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
