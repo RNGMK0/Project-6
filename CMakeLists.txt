@@ -69,6 +69,11 @@ if(WIN32)
     target_link_libraries(project6_rhi PUBLIC project6_descriptors project6_linear_texture
                           PRIVATE project6_constants d3d12 dxgi d3dcompiler user32)
 
+    add_library(project6_scarlett_abi STATIC src/scarlett_rhi_adapter.cpp)
+    target_include_directories(project6_scarlett_abi PUBLIC include)
+    target_compile_features(project6_scarlett_abi PUBLIC cxx_std_20)
+    target_link_libraries(project6_scarlett_abi PUBLIC project6_rhi project6_xbox_texture_layout)
+
     if(BUILD_TESTING)
         add_executable(rhi_root_signature_test tests/d3d12_root_signature.cpp)
         target_link_libraries(rhi_root_signature_test PRIVATE project6_rhi d3d12 dxgi)
@@ -99,9 +104,13 @@ if(WIN32)
         target_link_libraries(rhi_correctness_test PRIVATE project6_rhi project6_xbox_texture_layout)
         add_test(NAME rhi.warp.correctness COMMAND rhi_correctness_test --warp)
 
+        add_executable(p6_scarlett_abi_test tests/scarlett_abi_adapter.cpp)
+        target_link_libraries(p6_scarlett_abi_test PRIVATE project6_scarlett_abi)
+        add_test(NAME rhi.warp.scarlett_abi_adapter COMMAND p6_scarlett_abi_test --warp)
+
         set_tests_properties(rhi.warp.root_signature rhi.warp.descriptor_dispatch
                              rhi.warp.transfer_roundtrip rhi.warp.texture_replay rhi.warp.presentation rhi.warp.blit_stress
-                             rhi.warp.correctness
+                             rhi.warp.correctness rhi.warp.scarlett_abi_adapter
                              PROPERTIES TIMEOUT 60)
     endif()
 endif()
