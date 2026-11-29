@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 project(Project6RHI VERSION 0.1.0 LANGUAGES CXX)
 
 find_package(Threads REQUIRED)
-add_library(project6_descriptors STATIC src/descriptor_writes.cpp)
+add_library(project6_descriptors STATIC src/descriptor_writes.cpp src/descriptor_allocator.cpp)
 target_include_directories(project6_descriptors PUBLIC include)
 target_compile_features(project6_descriptors PUBLIC cxx_std_20)
 target_link_libraries(project6_descriptors PRIVATE Threads::Threads)
@@ -44,6 +44,10 @@ if(BUILD_TESTING)
     target_link_libraries(rhi_descriptor_test PRIVATE project6_descriptors)
     add_test(NAME rhi.descriptor_writes COMMAND rhi_descriptor_test)
 
+    add_executable(rhi_descriptor_allocator_test tests/descriptor_allocator.cpp)
+    target_link_libraries(rhi_descriptor_allocator_test PRIVATE project6_descriptors)
+    add_test(NAME rhi.descriptor_allocator COMMAND rhi_descriptor_allocator_test)
+
     add_executable(rhi_constant_ring_test tests/constant_ring.cpp)
     target_link_libraries(rhi_constant_ring_test PRIVATE project6_constants)
     add_test(NAME rhi.constant_ring COMMAND rhi_constant_ring_test)
@@ -67,6 +71,7 @@ endif()
 
 if(WIN32)
     add_library(project6_rhi STATIC src/d3d12_device.cpp src/d3d12_descriptor_slots.cpp
+                                    src/d3d12_descriptor_pool.cpp
                                     src/d3d12_root_signature.cpp src/memory_contracts.cpp
                                     src/texture_replay.cpp)
     target_include_directories(project6_rhi PUBLIC include)
@@ -124,6 +129,7 @@ if(WIN32)
         set_tests_properties(rhi.warp.root_signature rhi.warp.descriptor_dispatch
                              rhi.warp.transfer_roundtrip rhi.warp.texture_replay rhi.warp.presentation rhi.warp.blit_stress
                              rhi.warp.correctness rhi.warp.memory_manager rhi.heap_allocator
+                             rhi.descriptor_allocator
                              rhi.warp.scarlett_abi_adapter
                              PROPERTIES TIMEOUT 60)
     endif()

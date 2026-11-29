@@ -213,6 +213,15 @@ hardware.
     test's `--bench`: 15.7–16.6x on a 2048x2048 BC1 64KB_S layout, 6.9x on 1024x1024 RGBA8 4KB_S and
     4.1–4.7x on 1280x720 BC3 4KB_D versus the previous per-texel loop, with byte-identical output
     checked against a reference loop.
+  - **Native descriptor management**: `project6::rhi::DescriptorAllocator` (portable) and
+    `detail::DescriptorPool` (one shader-visible CBV/SRV/UAV heap) own descriptor memory: first-fit
+    allocation over a sorted free list for deterministic lowest-index reuse, adjacent-range
+    coalescing, generation-checked leases, and recycle only after the release fence completes. Each
+    texture caches its SRV with a `(epoch, mip, format, resource)` version; `blit`/`present` reuse the
+    cached view, rewrite it when the binding changed, and eviction/promotion bump the epoch so the
+    same slot rebinds to the tail or the new high-resolution resource without leaking or sampling a
+    freed resource. `MemoryStats` reports pool capacity/live/peak plus update/reuse/release counts.
+    Covered by the new `rhi.descriptor_allocator` case and `test_descriptor_pool_rebinding`.
   - **Residency policy and monitoring**: `trim_vram_to_budget` evicts unpinned streaming textures'
     high-resolution mips by LRU until live usage is at or below 85% of the budget, then falls back to
     the whole-heap trim; capacity is deliberately not the metric. `Device::performance_snapshot()`
@@ -223,8 +232,9 @@ hardware.
     a dereferenceable CPU pointer, `DirtyRegionTracker`, and `Device::create_mapped_upload_buffer` /
     `create_mapped_readback_buffer` / `readback(MappedBuffer)` for persistent CPU visibility. No CPU
     mirror of GPU-local memory and no fabricated CPU-side GPU addresses.
-  - **Verification**: clean `/W4 /WX /EHsc /GR` Release build; `ctest -C Release` **16/16** on WARP
-    with the new `rhi.heap_allocator` case and the extended `rhi.warp.memory_manager`;
+  - **Verification**: clean `/W4 /WX /EHsc /GR` Release build; `ctest -C Release` **17/17** on WARP
+    with the new `rhi.heap_allocator` and `rhi.descriptor_allocator` cases and the extended
+    `rhi.warp.memory_manager`;
     `rhi_memory_manager_test --hardware
     --validate` and `p6_scarlett_abi_test --hardware --validate` passed on the RTX 3050 Laptop with
     GPU-based validation. No new timing measurements were taken on this branch, so no speedup is

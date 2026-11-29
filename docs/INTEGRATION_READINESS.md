@@ -53,14 +53,18 @@ ctest --test-dir build-memory -C Release --output-on-failure
     'D:\Project 6\rhi-memory\build-memory\Release\p6_scarlett_abi_test.exe' --hardware --validate
 ```
 
-Recorded on this machine: `ctest -C Release` 16/16 on WARP; hardware memory-manager, correctness,
-transfer, Scarlett ABI and replay runs with GPU-based validation; soak 6,824 cycles in 30 s. The
-decoder benchmark is `p6_xbox_texture_layout_test.exe --bench`.
+Recorded on this machine: `ctest -C Release` 17/17 on WARP; hardware memory-manager, correctness,
+transfer, Scarlett ABI and replay runs with GPU-based validation; a 2,474-cycle validated 10 s soak
+(the mode takes any duration up to 3600 s). The decoder benchmark is
+`p6_xbox_texture_layout_test.exe --bench`.
 
 ## Open, explicitly
 
-- **M8 native descriptor management**: the existing `D3D12DescriptorSlots` / root-signature path is
-  what integration uses; no descriptor-versioning rework was done in this mission.
+- **M8 native descriptor management — shipped**: SRVs are allocated from a backend-managed
+  shader-visible pool (`DescriptorAllocator`/`DescriptorPool`), versioned per texture, reused while
+  unchanged, and rebound after evict/promote; `MemoryStats` reports pool usage. The pool is fixed at
+  256 descriptors and is not exposed as a caller-facing descriptor API (integration still goes
+  through the blit/root-signature path and `D3D12DescriptorSlots`).
 - **M9 persistent pipeline cache**: `ID3D12PipelineLibrary` export/reload with corrupt-blob fallback
   already exists (see `PROGRESS.md`); no new caching work here.
 - **M10 command submission**: COPY queue, cross-queue waits and fence-guarded retirement exist; no

@@ -20,7 +20,7 @@ through the shared GPU lease:
 - [x] **M5 — Asynchronous texture streaming**
 - [x] **M6 — RDNA2 texture decoding optimization**
 - [x] **M7 — Advanced VRAM residency management**
-- [ ] **M8 — Native descriptor management**
+- [x] **M8 — Native descriptor management**
 - [ ] **M9 — Persistent pipeline caching**
 - [ ] **M10 — Command submission optimization**
 - [ ] **M11 — Native resource correctness**
@@ -190,6 +190,44 @@ Still open: the policy has no visibility input (it uses LRU only), so a texture 
 but untouched since a previous frame is as cold as any other until the caller touches it; and the
 streamer that decides which mips to bring back is still the caller's.
 
+### M8 — Native descriptor management — DONE (verified)
+
+Descriptors now come from native descriptor memory the backend owns: `detail::DescriptorPool` is one
+shader-visible CBV/SRV/UAV heap whose slots are handed out by the portable
+`project6::rhi::DescriptorAllocator`. Allocation is first-fit over a sorted free list, so a released
+range is reused at the lowest free index deterministically; adjacent ranges coalesce; each release
+bumps its slot generation and is only recyclable after `retire(completed_fence)` observes the fence
+it was released with, so a descriptor a pending draw still reads is never overwritten, and a stale
+lease fails `is_live` instead of corrupting a live binding.
+
+Textures own their SRV lease and a version `(epoch, mip, format, resource)`. `blit`/`present` ask
+`State::source_srv` for the descriptor, which rewrites the view only when that version changes and
+returns the cached one otherwise. Eviction and promotion bump the texture's descriptor epoch, so a
+blit of an evicted texture rebinds the same slot to the resident tail resource (no leak, no stale
+handle), and a promoted texture rebinds to the newly allocated high-resolution resource. Streaming
+new mip contents into the same resource does not invalidate the binding. The per-draw blit ring is
+unchanged apart from borrowing that SRV, so the existing fence-gated command slots still protect the
+table until the draw completes. `MemoryStats` exposes pool capacity/live/peak and update/reuse/
+release counters.
+
+Tests: new portable `rhi.descriptor_allocator` (first-fit reuse, deterministic lowest-index reuse,
+generation staleness, adjacent-range coalescing, fence-gated recycle, bounds) and
+`test_descriptor_pool_rebinding` in `rhi.warp.memory_manager` (one descriptor per texture, repeated
+blits reuse without rewriting, evict rebinds without allocating, promote rewrites once, stream keeps
+the binding, and destruction returns every descriptor).
+
+Code: `include/project6/descriptor_allocator.hpp`, `src/descriptor_allocator.cpp`,
+`src/d3d12_descriptor_pool.{hpp,cpp}`, `src/d3d12_device.cpp`, `include/project6/rhi.hpp`,
+`tests/descriptor_allocator.cpp`, `tests/memory_manager.cpp`.
+Verified: clean `/W4 /WX /EHsc /GR` Release build; `ctest -C Release` **17/17** on WARP; under the
+shared GPU lease `rhi_memory_manager_test --hardware --validate` passed, `rhi_memory_manager_test
+--hardware --validate --soak 10` completed 2,474 streaming cycles with GPU validation, and
+`rhi_correctness_test --hardware` and `rhi_blit_stress --hardware 3 4` passed on the RTX 3050 Laptop.
+
+Still open: the pool is sized statically (256 descriptors) and grows no further; exhaustion drains
+the queue and then reports a clear error instead of allocating another heap. There is no public
+caller-facing descriptor API yet — only the backend's own SRV path uses the pool.
+
 ### M14 — Performance monitoring — DONE (verified)
 
 `Device::performance_snapshot()` reports deltas since the previous call: frame index and frames since
@@ -259,7 +297,7 @@ Codex's worktree.
 | `e6e6f72` | M14 performance snapshots; M15 blocked | ctest 16/16, hardware memory manager `--validate` |
 | `a04b71e` | M16 bounded soak | 4,780 WARP cycles / 5 s, 6,824 hardware cycles / 30 s with validation |
 
-**Next actionable milestone: M8 (native descriptor management).** M9–M11 already have shipped
+**Next actionable milestone: M9 (persistent pipeline caching).** M9–M11 already have shipped
 foundations recorded in `PROGRESS.md` but were not reworked in this mission; M12, M13 and M17 are not
 started; M15 is blocked on reference data.
 

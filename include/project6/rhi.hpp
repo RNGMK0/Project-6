@@ -93,6 +93,14 @@ struct MemoryStats {
     std::uint64_t eviction_count = 0;
     std::uint64_t promotion_count = 0;
     std::uint64_t direct_committed_allocations = 0;
+    // Native descriptor pool: shader-visible descriptor memory the backend allocates from,
+    // versions per texture, and recycles after the submission fence completes.
+    std::size_t descriptor_pool_capacity = 0;
+    std::size_t descriptor_pool_live = 0;
+    std::size_t descriptor_pool_peak = 0;
+    std::uint64_t descriptor_updates = 0;
+    std::uint64_t descriptor_reuses = 0;
+    std::uint64_t descriptor_releases = 0;
 };
 
 /// Counters relative to the previous snapshot (or to the baseline set by

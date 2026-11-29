@@ -5,6 +5,7 @@
 #include "project6/d3d12_root_signature.hpp"
 #include "project6/memory_contracts.hpp"
 #include "project6/vram_manager.hpp"
+#include "d3d12_descriptor_pool.hpp"
 #include "d3d12_descriptor_slots.hpp"
 
 #include <windows.h>
@@ -300,13 +301,11 @@ struct BlitPipeline {
 
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pipeline;
-    ComPtr<ID3D12DescriptorHeap> cpu_views;
     detail::D3D12DescriptorSlots descriptors;
     ComPtr<ID3D12DescriptorHeap> rtvs;
     ComPtr<ID3D12Resource> upload;
     ConstantRing constants{upload_capacity};
     std::byte* mapped_constants = nullptr;
-    UINT view_stride;
     UINT rtv_stride;
     bool loaded_from_library = false;
     std::array<Slot, slot_count> slots;
@@ -314,10 +313,8 @@ struct BlitPipeline {
     BlitPipeline(ID3D12Device& device, ComPtr<ID3D12Resource> constant_upload,
                  ID3D12PipelineLibrary* library, bool has_initial_library)
         : descriptors(device, slot_count, views_per_slot, 0), upload(std::move(constant_upload)),
-          view_stride(device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)),
           rtv_stride(device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)) {
         create_pipeline(device, library, has_initial_library);
-        cpu_views = create_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, views_per_slot);
         rtvs = create_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, slot_count);
         for (auto& slot : slots) {
             check(device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -336,27 +333,22 @@ struct BlitPipeline {
         upload->Unmap(0, nullptr);
     }
 
-    void record(ID3D12Device& device, UINT index, ID3D12Resource* source, ID3D12Resource* target,
-                UINT width, UINT height, DXGI_FORMAT source_format, const BlitOptions& options,
-                const ConstantAllocation& allocation, const BlitTimestamps* timestamps,
+    void record(ID3D12Device& device, UINT index, D3D12_CPU_DESCRIPTOR_HANDLE srv,
+                ID3D12Resource* source, ID3D12Resource* target, UINT width, UINT height,
+                const BlitOptions& options, const ConstantAllocation& allocation,
+                const BlitTimestamps* timestamps,
                 D3D12_RESOURCE_STATES source_before = D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATES target_before = D3D12_RESOURCE_STATE_COMMON) const {
-        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
-        view.Format = source_format;
-        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        view.Texture2D.MostDetailedMip = options.source_mip;
-        view.Texture2D.MipLevels = 1;
-        const auto cpu_srv = cpu_views->GetCPUDescriptorHandleForHeapStart();
-        device.CreateShaderResourceView(source, &view, cpu_srv);
+        // The SRV is owned and versioned by the device descriptor pool; this ring slot only borrows
+        // it for one submission and the pool recycles it after that submission's fence completes.
+        device.CopyDescriptorsSimple(1U, descriptors.resource_cpu(index, 0), srv,
+                                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         std::memcpy(mapped_constants + allocation.offset, options.color_multiplier.data(),
                     sizeof(options.color_multiplier));
         const D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{
             upload->GetGPUVirtualAddress() + allocation.offset, static_cast<UINT>(allocation.size)
         };
-        device.CreateConstantBufferView(&cbv, {cpu_srv.ptr + view_stride});
-        device.CopyDescriptorsSimple(views_per_slot, descriptors.resource_cpu(index), cpu_srv,
-                                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        device.CreateConstantBufferView(&cbv, descriptors.resource_cpu(index, 1));
         auto rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
         rtv.ptr += index * rtv_stride;
         device.CreateRenderTargetView(target, nullptr, rtv);
@@ -584,6 +576,19 @@ struct Device::State {
     ComPtr<ID3D12DescriptorHeap> clear_dsv_heap;
     std::unique_ptr<BlitPipeline> blits;
     std::unique_ptr<BlitTimestamps> blit_timestamps;
+    // Descriptor memory this backend owns and recycles. Texture SRVs are versioned per texture, so
+    // an unchanged binding is not rewritten and a changed resource is rebound before the draw.
+    std::unique_ptr<detail::DescriptorPool> descriptor_pool;
+    std::atomic<std::uint64_t> descriptor_updates{0};
+    std::atomic<std::uint64_t> descriptor_reuses{0};
+    std::atomic<std::uint64_t> descriptor_releases{0};
+    static constexpr std::uint32_t kInvalidDescriptor = 0xFFFFFFFFU;
+
+    [[nodiscard]] DescriptorLease acquire_source_descriptor();
+    [[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE source_srv(Device::Texture2D::Resource& texture,
+                                                         ID3D12Resource* resource, UINT mip,
+                                                         DXGI_FORMAT format);
+    void release_texture_srv(Device::Texture2D::Resource& texture);
     // Keep both resources alive until completion, including on a failed wait.
     ComPtr<ID3D12Resource> pending_resource;
     ComPtr<ID3D12Resource> pending_copy_peer;
@@ -674,6 +679,7 @@ struct Device::State {
                 (void)device1->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(pipeline_library.GetAddressOf()));
             }
         }
+        descriptor_pool = std::make_unique<detail::DescriptorPool>(*device.Get(), 256U);
     }
 
     ~State() {
@@ -1321,9 +1327,9 @@ struct Device::State {
         return out;
     }
 
-    HRESULT blit(const ComPtr<ID3D12Resource>& source, const ComPtr<ID3D12Resource>& target, UINT width, UINT height,
-                 DXGI_FORMAT source_format, const BlitOptions& options, IDXGISwapChain3* swap_chain = nullptr,
-                 UINT sync_interval = 0,
+    HRESULT blit(const ComPtr<ID3D12Resource>& source, const ComPtr<ID3D12Resource>& target,
+                 D3D12_CPU_DESCRIPTOR_HANDLE srv, UINT width, UINT height, const BlitOptions& options,
+                 IDXGISwapChain3* swap_chain = nullptr, UINT sync_interval = 0,
                  D3D12_RESOURCE_STATES source_before = D3D12_RESOURCE_STATE_COMMON,
                  D3D12_RESOURCE_STATES target_before = D3D12_RESOURCE_STATE_COMMON,
                  std::initializer_list<UINT64> copy_deps = {},
@@ -1339,7 +1345,7 @@ struct Device::State {
             throw std::logic_error("Blit constant ring still full after a descriptor slot retired");
         }
         try {
-            blits->record(*device.Get(), index, source.Get(), target.Get(), width, height, source_format, options,
+            blits->record(*device.Get(), index, srv, source.Get(), target.Get(), width, height, options,
                           *allocation, blit_timestamps.get(), source_before, target_before);
             const std::array resources{source.Get(), target.Get()};
             blits->descriptors.commit(complete, resources);
@@ -1599,6 +1605,15 @@ struct Device::Texture2D::Resource {
     bool head_resident = true;
     mutable UINT64 pending_copy_fence = 0;
     mutable UINT64 last_direct_fence = 0;
+    // Bumped whenever the bytes behind mip 0 change (evict/promote), so a cached descriptor is
+    // rewritten instead of sampling a freed or recycled resource.
+    std::uint64_t descriptor_epoch = 1ULL;
+    mutable std::uint32_t srv_index = 0xFFFFFFFFU;
+    mutable std::uint32_t srv_generation = 0;
+    mutable std::uint64_t srv_epoch = 0ULL;
+    mutable UINT srv_mip = 0xFFFFFFFFU;
+    mutable DXGI_FORMAT srv_format = DXGI_FORMAT_UNKNOWN;
+    mutable ID3D12Resource* srv_resource = nullptr;
 
     [[nodiscard]] bool streams_mips() const noexcept { return tail != nullptr; }
 
@@ -1618,6 +1633,9 @@ struct Device::Texture2D::Resource {
     void require_resident_mip(UINT mip) const;
 
     ~Resource() {
+        if (owner) {
+            owner->release_texture_srv(*this);
+        }
         const bool split = streams_mips();
         if (owner && vram_id != 0ULL) {
             owner->retire_resource(vram_id, last_direct_fence, pending_copy_fence);
@@ -1651,6 +1669,64 @@ void Device::Texture2D::Resource::require_resident_mip(UINT mip) const {
         throw std::logic_error(
             "Texture mip is evicted: call promote_texture_mips and re-upload the high-resolution mips");
     }
+}
+
+DescriptorLease Device::State::acquire_source_descriptor() {
+    const UINT64 completed = fence ? fence->GetCompletedValue() : 0ULL;
+    if (const auto lease = descriptor_pool->try_acquire(1U, completed)) {
+        return *lease;
+    }
+    // Nothing was recyclable: drain the direct queue, which also proves no recorded draw still
+    // reads a released descriptor, then retry once before reporting exhaustion.
+    wait_idle();
+    if (const auto lease = descriptor_pool->try_acquire(1U, fence->GetCompletedValue())) {
+        return *lease;
+    }
+    throw std::logic_error(
+        "Descriptor pool exhausted after draining the queue; raise the pool capacity or release textures");
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE Device::State::source_srv(Device::Texture2D::Resource& texture,
+                                                     ID3D12Resource* resource, UINT mip,
+                                                     DXGI_FORMAT format) {
+    if (!resource) {
+        throw std::logic_error("Descriptor source resource is null");
+    }
+    if (texture.srv_index != kInvalidDescriptor && texture.srv_epoch == texture.descriptor_epoch &&
+        texture.srv_mip == mip && texture.srv_format == format && texture.srv_resource == resource) {
+        descriptor_reuses.fetch_add(1ULL);
+        return descriptor_pool->cpu(texture.srv_index);
+    }
+    if (texture.srv_index == kInvalidDescriptor) {
+        const auto lease = acquire_source_descriptor();
+        texture.srv_index = lease.index;
+        texture.srv_generation = lease.generation;
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+    view.Format = format;
+    view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    view.Texture2D.MostDetailedMip = mip;
+    view.Texture2D.MipLevels = 1;
+    device->CreateShaderResourceView(resource, &view, descriptor_pool->cpu(texture.srv_index));
+    texture.srv_epoch = texture.descriptor_epoch;
+    texture.srv_mip = mip;
+    texture.srv_format = format;
+    texture.srv_resource = resource;
+    descriptor_updates.fetch_add(1ULL);
+    return descriptor_pool->cpu(texture.srv_index);
+}
+
+void Device::State::release_texture_srv(Device::Texture2D::Resource& texture) {
+    if (!descriptor_pool || texture.srv_index == kInvalidDescriptor) {
+        return;
+    }
+    descriptor_pool->release({texture.srv_index, 1U, texture.srv_generation},
+                             texture.last_direct_fence);
+    texture.srv_index = kInvalidDescriptor;
+    texture.srv_generation = 0U;
+    texture.srv_resource = nullptr;
+    descriptor_releases.fetch_add(1ULL);
 }
 
 struct Device::WindowSurface::Resource {
@@ -2477,11 +2553,15 @@ void Device::blit(const Texture2D& source, const Texture2D& destination, const B
         from.width != to.width || from.height != to.height) {
         throw std::invalid_argument("Blit requires distinct, equally sized textures and a render target destination");
     }
+    auto& descriptor_owner = check_texture_mutable(source);
+    const auto source_srv = state_->source_srv(descriptor_owner, source_location.resource,
+                                               source_location.subresource,
+                                               from.footprint.Footprint.Format);
     UINT64 df = 0;
     state_->ensure_resident(source_location.vram_id, *source_location.block);
-    state_->blit(source_location.resource, output.texture, from.width, from.height,
-                 from.footprint.Footprint.Format, blit_options, nullptr, 0, from.current_state,
-                 to.current_state, {input.pending_copy_fence, output.pending_copy_fence}, &df);
+    state_->blit(source_location.resource, output.texture, source_srv, from.width, from.height,
+                 blit_options, nullptr, 0, from.current_state, to.current_state,
+                 {input.pending_copy_fence, output.pending_copy_fence}, &df);
     input.pending_copy_fence = 0;
     output.pending_copy_fence = 0;
     input.last_direct_fence = df;
@@ -2544,9 +2624,13 @@ PresentStatus Device::present(const WindowSurface& surface, const Texture2D& sou
     input.require_resident_mip(0);
     const auto source_location = input.target_for(0);
     state_->ensure_resident(source_location.vram_id, *source_location.block);
+    auto& descriptor_owner = check_texture_mutable(source);
+    const auto source_srv = state_->source_srv(descriptor_owner, source_location.resource,
+                                               source_location.subresource,
+                                               DXGI_FORMAT_R8G8B8A8_UNORM);
     UINT64 df = 0;
-    const auto status = state_->blit(source_location.resource, target, output.width, output.height,
-                                    DXGI_FORMAT_R8G8B8A8_UNORM, {}, output.swap_chain.Get(), sync_interval,
+    const auto status = state_->blit(source_location.resource, target, source_srv, output.width,
+                                    output.height, {}, output.swap_chain.Get(), sync_interval,
                                     base.current_state, D3D12_RESOURCE_STATE_COMMON,
                                     {input.pending_copy_fence}, &df);
     input.pending_copy_fence = 0;
@@ -2816,6 +2900,7 @@ std::uint64_t Device::evict_streaming_head(Texture2D::Resource& tex) const {
     tex.block = {};
     tex.head_bytes = 0ULL;
     tex.head_resident = false;
+    ++tex.descriptor_epoch;
     state_->residency.set_first_resident_mip(tex.tail_vram_id, 0U);
     tex.pending_copy_fence = 0ULL;
     tex.last_direct_fence = 0ULL;
@@ -2879,6 +2964,7 @@ std::uint64_t Device::promote_texture_mips(const Texture2D& texture) const {
         tex.block, tex.vram_id, bytes);
     tex.head_bytes = bytes;
     tex.head_resident = true;
+    ++tex.descriptor_epoch;
     for (UINT m = 0; m < tex.head_mips; ++m) {
         tex.mips[m].current_state = D3D12_RESOURCE_STATE_COMMON;
     }
@@ -3019,6 +3105,15 @@ MemoryStats Device::memory_stats() const {
     stats.eviction_count = state_->eviction_count.load();
     stats.promotion_count = state_->promotion_count.load();
     stats.direct_committed_allocations = state_->direct_committed_allocations.load();
+    if (state_->descriptor_pool) {
+        const auto& pool = state_->descriptor_pool->allocator();
+        stats.descriptor_pool_capacity = pool.capacity();
+        stats.descriptor_pool_live = pool.live_count();
+        stats.descriptor_pool_peak = pool.peak_live_count();
+    }
+    stats.descriptor_updates = state_->descriptor_updates.load();
+    stats.descriptor_reuses = state_->descriptor_reuses.load();
+    stats.descriptor_releases = state_->descriptor_releases.load();
     return stats;
 }
 

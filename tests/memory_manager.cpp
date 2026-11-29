@@ -969,6 +969,135 @@ void test_performance_monitoring(Adapter adapter) {
             "Snapshots must carry the current heap allocation figure");
 }
 
+void test_descriptor_pool_rebinding(Adapter adapter) {
+    DeviceOptions opts;
+    opts.staging_ring_bytes = 256ULL * 1024ULL;
+    opts.heap_chunk_bytes = 2ULL * 1024ULL * 1024ULL;
+    Device dev(adapter, opts);
+
+    constexpr std::uint32_t size = 64U;
+    const auto solid = [](std::uint32_t value, std::uint32_t mip = 0U) {
+        const std::uint32_t extent = std::max(1U, size >> mip);
+        std::vector<std::byte> pixels(static_cast<std::size_t>(extent) * extent * 4U);
+        for (std::size_t p = 0; p < pixels.size(); p += 4U) {
+            pixels[p + 0] = static_cast<std::byte>(value);
+            pixels[p + 1] = static_cast<std::byte>(value);
+            pixels[p + 2] = static_cast<std::byte>(value);
+            pixels[p + 3] = std::byte{255};
+        }
+        return pixels;
+    };
+    const auto require_uniform = [](const std::vector<std::byte>& pixels, std::uint32_t value,
+                                    const char* msg) {
+        const auto expected = static_cast<std::byte>(value);
+        require(!pixels.empty() && pixels.size() % 4U == 0U, msg);
+        for (std::size_t p = 0; p < pixels.size(); p += 4U) {
+            if (pixels[p] != expected || pixels[p + 1] != expected || pixels[p + 2] != expected ||
+                pixels[p + 3] != std::byte{255}) {
+                throw std::runtime_error(msg);
+            }
+        }
+    };
+
+    const auto provisioned = dev.memory_stats();
+    require(provisioned.descriptor_pool_capacity >= 64U && provisioned.descriptor_pool_live == 0U,
+            "A fresh device must own a provisioned but empty descriptor pool");
+
+    {
+        auto first = dev.create_texture2d(size, size, TextureFormat::Rgba8Unorm,
+                                          TextureUsage::Sampled, 1U);
+        auto second = dev.create_texture2d(size, size, TextureFormat::Rgba8Unorm,
+                                           TextureUsage::Sampled, 1U);
+        auto target = dev.create_rgba8_texture(size, size, TextureUsage::RenderTarget);
+        // Mip 2 (the evicted texture's tail base) is 16x16, and a blit requires equal extents.
+        auto tail_target = dev.create_rgba8_texture(size / 4U, size / 4U, TextureUsage::RenderTarget);
+        dev.upload(first, solid(7U));
+        dev.upload(second, solid(9U));
+
+        dev.blit(first, target);
+        require_uniform(dev.readback(target, 0U), 7U, "First pooled descriptor blit mismatch");
+        auto stats = dev.memory_stats();
+        require(stats.descriptor_pool_live == 1U && stats.descriptor_updates == 1U &&
+                    stats.descriptor_reuses == 0U,
+                "The first blit must allocate one descriptor and write it exactly once");
+
+        for (std::uint32_t i = 0; i < 8U; ++i) {
+            dev.blit(first, target);
+        }
+        stats = dev.memory_stats();
+        require(stats.descriptor_pool_live == 1U && stats.descriptor_updates == 1U &&
+                    stats.descriptor_reuses == 8U,
+                "An unchanged texture binding must reuse its descriptor without rewriting it");
+
+        dev.blit(second, target);
+        require_uniform(dev.readback(target, 0U), 9U, "Second pooled descriptor blit mismatch");
+        stats = dev.memory_stats();
+        require(stats.descriptor_pool_live == 2U && stats.descriptor_updates == 2U,
+                "A different texture must allocate and write its own descriptor");
+
+        // Create -> evict -> promote -> stream, all sampled through the same pooled descriptor.
+        auto streamed = dev.create_streaming_texture2d(size, size, TextureFormat::Rgba8Unorm, 2U, 4U);
+        for (std::uint32_t mip = 0; mip < 4U; ++mip) {
+            dev.upload(streamed, solid(20U + mip, mip), mip);
+        }
+        dev.blit(streamed, target);
+        require_uniform(dev.readback(target, 0U), 20U,
+                        "A streaming texture must sample mip 0 through a pooled descriptor");
+        stats = dev.memory_stats();
+        require(stats.descriptor_pool_live == 3U && stats.descriptor_updates == 3U,
+                "The streaming texture must get a third pooled descriptor");
+
+        // Eviction frees the resource behind mip 0: the draw must rebind the descriptor to the
+        // resident tail, reusing the same slot but rewriting it rather than leaving it stale.
+        (void)dev.evict_texture_mips(streamed);
+        dev.blit(streamed, tail_target);
+        require_uniform(dev.readback(tail_target, 0U), 22U,
+                        "An evicted texture must rebind its descriptor to the resident tail mip");
+        stats = dev.memory_stats();
+        require(stats.descriptor_pool_live == 3U,
+                "Rebinding after eviction must reuse the texture descriptor, not allocate another");
+        require(stats.descriptor_updates == 4U,
+                "Rebinding after eviction must rewrite the descriptor for the new resource");
+
+        const std::uint64_t updates_after_eviction = stats.descriptor_updates;
+        dev.blit(streamed, tail_target);
+        require(dev.memory_stats().descriptor_updates == updates_after_eviction,
+                "Sampling the resident tail twice must not rewrite an unchanged binding");
+
+        (void)dev.promote_texture_mips(streamed);
+        dev.upload(streamed, solid(40U), 0U);
+        dev.blit(streamed, target);
+        require_uniform(dev.readback(target, 0U), 40U,
+                        "A promoted texture must rebind to the new high-resolution resource");
+        stats = dev.memory_stats();
+        require(stats.descriptor_updates == updates_after_eviction + 1U,
+                "Promotion must rewrite the descriptor once for the new resource");
+        require(stats.descriptor_pool_live == 3U,
+                "Promotion must not leak or duplicate the texture descriptor");
+
+        // Streaming replaces mip contents inside the same resource, so the descriptor is reused
+        // and the new pixels are sampled without a rewrite.
+        const auto streamed_pixels = solid(60U);
+        const std::array<TextureMipUpload, 1> streamed_upload{{{0U, streamed_pixels}}};
+        dev.wait_copy_fence(dev.stream_texture_mips(streamed, streamed_upload));
+        const std::uint64_t updates_before_stream = stats.descriptor_updates;
+        dev.blit(streamed, target);
+        require_uniform(dev.readback(target, 0U), 60U,
+                        "A streamed mip must sample the new contents through the cached descriptor");
+        require(dev.memory_stats().descriptor_updates == updates_before_stream,
+                "Streaming new mip contents must not invalidate an unchanged descriptor binding");
+    }
+
+    // Destroying every texture must return its descriptor to the pool so the memory is reusable.
+    const auto final_stats = dev.memory_stats();
+    require(final_stats.descriptor_pool_live == 0U,
+            "Destroying every texture must return all pooled descriptors");
+    require(final_stats.descriptor_releases >= 3U,
+            "Every texture descriptor must be released exactly once");
+    require(final_stats.descriptor_pool_peak == 3U,
+            "Peak descriptor use must match the number of distinct sampled textures");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1024,6 +1153,7 @@ int main(int argc, char** argv) {
         test_async_texture_streaming(adapter);
         test_budget_driven_mip_eviction(adapter);
         test_performance_monitoring(adapter);
+        test_descriptor_pool_rebinding(adapter);
         test_mapped_memory_contract(adapter);
         if (validate) {
             // Device inside test_async_copy_ring_and_eviction destructs after GPU work, also verify fresh device validation:
