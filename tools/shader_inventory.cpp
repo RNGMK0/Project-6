@@ -1,4 +1,5 @@
 #include "project6/shader_container.hpp"
+#include "project6/priv_root_signature.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -73,6 +74,24 @@ int main(int argc, char** argv) {
                           << " priv_samplers=" << static_cast<unsigned>(part.priv_root_signature->static_sampler_count)
                           << " priv_flags=0x" << std::hex << part.priv_root_signature->flags
                           << " priv_hash=0x" << part.priv_root_signature->cache_hash_key << std::dec;
+                const auto payload = std::span<const std::byte>(bytes).subspan(
+                    static_cast<std::size_t>(part.header_offset) + 8, part.size_bytes);
+                try {
+                    const auto root = project6::inspection::decode_priv_direct_root_signature(payload);
+                    using project6::inspection::PrivDirectParameterKind;
+                    for (const auto& parameter : root.parameters) {
+                        char prefix = 'b';
+                        if (parameter.kind == PrivDirectParameterKind::ShaderResource) prefix = 't';
+                        if (parameter.kind == PrivDirectParameterKind::UnorderedAccess) prefix = 'u';
+                        std::cout << " priv_direct=" << prefix << parameter.shader_register
+                                  << "/space" << parameter.register_space;
+                        if (parameter.kind == PrivDirectParameterKind::Constants32) {
+                            std::cout << "/" << parameter.constant_count << "dwords";
+                        }
+                    }
+                } catch (const std::invalid_argument&) {
+                    std::cout << " priv_direct=unsupported";
+                }
             }
             if (part.signature) {
                 std::cout << " elements=" << part.signature->element_count;

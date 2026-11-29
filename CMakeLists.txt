@@ -22,7 +22,7 @@ target_compile_features(project6_pe_imports PUBLIC cxx_std_20)
 add_executable(p6_pe_import_inventory tools/pe_import_inventory.cpp)
 target_link_libraries(p6_pe_import_inventory PRIVATE project6_pe_imports)
 
-add_library(project6_shader_container STATIC src/shader_container.cpp)
+add_library(project6_shader_container STATIC src/shader_container.cpp src/priv_root_signature.cpp)
 target_include_directories(project6_shader_container PUBLIC include)
 target_compile_features(project6_shader_container PUBLIC cxx_std_20)
 
@@ -56,6 +56,10 @@ if(BUILD_TESTING)
     target_link_libraries(p6_shader_container_test PRIVATE project6_shader_container)
     add_test(NAME rhi.shader_container COMMAND p6_shader_container_test)
 
+    add_executable(p6_priv_root_signature_test tests/priv_root_signature.cpp)
+    target_link_libraries(p6_priv_root_signature_test PRIVATE project6_shader_container)
+    add_test(NAME rhi.priv_root_signature COMMAND p6_priv_root_signature_test)
+
     add_executable(rhi_linear_texture_test tests/linear_texture.cpp)
     target_link_libraries(rhi_linear_texture_test PRIVATE project6_linear_texture)
     add_test(NAME rhi.linear_texture COMMAND rhi_linear_texture_test)
@@ -66,13 +70,13 @@ if(BUILD_TESTING)
 endif()
 
 if(WIN32)
-    add_library(project6_rhi STATIC src/d3d12_device.cpp src/d3d12_descriptor_slots.cpp
+    add_library(project6_rhi STATIC src/d3d12_device.cpp src/d3d12_descriptor_slots.cpp src/d3d12_priv_root_signature.cpp
                                     src/d3d12_root_signature.cpp src/texture_replay.cpp)
     target_include_directories(project6_rhi PUBLIC include)
     target_compile_features(project6_rhi PUBLIC cxx_std_20)
     target_compile_definitions(project6_rhi PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_link_libraries(project6_rhi PUBLIC project6_descriptors project6_linear_texture project6_vram
-                          PRIVATE project6_constants d3d12 dxgi d3dcompiler user32)
+                          PRIVATE project6_constants project6_shader_container d3d12 dxgi d3dcompiler user32)
 
     add_library(project6_scarlett_abi STATIC src/scarlett_rhi_adapter.cpp)
     target_include_directories(project6_scarlett_abi PUBLIC include)
@@ -92,6 +96,10 @@ if(WIN32)
 
     if(BUILD_TESTING)
         add_test(NAME rhi.rage_runtime_rejects_unrelated_image COMMAND p6_rage_probe --self-test)
+
+        add_executable(p6_d3d12_priv_root_signature_test tests/d3d12_priv_root_signature.cpp)
+        target_link_libraries(p6_d3d12_priv_root_signature_test PRIVATE project6_rhi d3d12)
+        add_test(NAME rhi.d3d12.priv_root_signature COMMAND p6_d3d12_priv_root_signature_test)
 
         add_executable(rhi_root_signature_test tests/d3d12_root_signature.cpp)
         target_link_libraries(rhi_root_signature_test PRIVATE project6_rhi d3d12 dxgi)

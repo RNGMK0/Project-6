@@ -15,6 +15,16 @@ hardware.
 - The actual draw call sites pass `RenderCtx` and a dirty-bit mask. Their
   command-list helper takes the embedded pool address and publishes through
   the outer context. See [RAGE runtime diagnostics](docs/RAGE_RUNTIME_DIAGNOSTICS.md).
+- Compact `PRIV` direct records now decode constants, root SRVs and root UAVs
+  and serialize to desktop D3D12 root signature 1.1. All 18 strict MSVC CTest
+  cases passed. A read-only native round trip covered all ten compact records
+  in the pinned EXE. Each binds `t0, space3` with visibility ALL and with no
+  static samplers. Tables and static samplers still need verified records.
+- SDK DXC `10.0.26100.0` rejected the same ten original SM 6.6 shader containers
+  and their claimed bitcode. Each contains an Xbox XDAT extension and declares
+  a four-byte LLVM payload without the bitcode magic. Desktop root translation
+  succeeded independently. Execution of these programs requires native shader
+  lowering or a separately verified intact DXIL source.
 - Live acceptance still needs an authorized offline host event, a validated
   call path into `ScarlettRhiBridge`, shader execution and a native frame.
 

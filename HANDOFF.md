@@ -14,6 +14,12 @@ All 20 entry prefixes matched in a non-executing Windows image mapping.
 The probe and corrections to the `RenderCtx` contract are documented in
 [RAGE runtime diagnostics](docs/RAGE_RUNTIME_DIAGNOSTICS.md).
 
+The compact `PRIV` direct-parameter translator round-tripped ten original root
+descriptions through desktop D3D12 1.1. The ten accompanying programs lack valid
+LLVM bitcode and failed the SDK DXIL validator. Work from XDAT native programs
+for this set. The integration PR targets `rhi-replacement`.
+[Integration PR #5](https://github.com/RNGMK0/Project-6/pull/5)
+
 Next capture a typed boundary event from a cooperative authorized offline
 host. Keep genuine title execution, passive mapping, and WARP regression
 results separately identified.
