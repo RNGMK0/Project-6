@@ -510,6 +510,7 @@ void test_async_copy_ring_and_eviction(Adapter adapter) {
 int main(int argc, char** argv) {
     Adapter adapter = Adapter::Warp;
     bool validate = false;
+    bool allocator_only = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--hardware") {
@@ -518,6 +519,9 @@ int main(int argc, char** argv) {
             adapter = Adapter::Warp;
         } else if (arg == "--validate") {
             validate = true;
+        } else if (arg == "--allocator-only") {
+            // Portable allocator coverage (size classes, quiescence matrix, hardening): no device.
+            allocator_only = true;
         } else {
             std::cerr << "Unknown option: " << arg << '\n';
             return 2;
@@ -526,6 +530,16 @@ int main(int argc, char** argv) {
     try {
         if (validate) {
             Device::enable_gpu_validation();
+        }
+        if (allocator_only) {
+            test_portable_vram_structures();
+            test_heap_allocator_hardening();
+            test_heap_size_classes();
+            test_empty_chunk_reclamation();
+            test_dirty_region_tracker();
+            test_cpu_owned_memory();
+            std::wcout << L"rhi_heap_allocator_test passed\n";
+            return 0;
         }
         test_portable_vram_structures();
         test_heap_allocator_hardening();

@@ -74,10 +74,11 @@ Full contract table and ordering rules: `docs/MEMORY_ARCHITECTURE.md` §5.
 ## Verification recorded for this branch
 
 - Clean `/W4 /WX /EHsc /GR` Release build of the whole tree.
-- `ctest -C Release`: **15/15 passed** on WARP, including the extended `rhi.warp.memory_manager`
-  (allocator hardening, exact size-class placement and per-class accounting, the fence-quiescence
-  matrix for withholding vs. allowing reclamation, dirty tracking, CPU-owned pages and guard page,
-  mapped-buffer GPU visibility, heap accounting reconciliation).
+- `ctest -C Release`: **16/16 passed** on WARP. `rhi.heap_allocator` covers the portable allocator
+  rules (hardening, exact size-class placement and per-class accounting, the fence-quiescence matrix
+  for withholding vs. allowing reclamation, dirty tracking, CPU-owned pages and guard page); the
+  extended `rhi.warp.memory_manager` adds mapped-buffer GPU visibility, heap accounting
+  reconciliation and device-level empty-chunk reclamation.
 - Hardware on RTX 3050 Laptop (PCI `10de:25a2`, subsystem `13b61462`):
   `rhi_memory_manager_test --hardware --validate` (run twice, including the device-level case that a
   chunk is withheld while a 32 MiB upload is outstanding and reclaimed after `wait_idle`),

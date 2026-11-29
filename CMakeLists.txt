@@ -115,6 +115,7 @@ if(WIN32)
         target_compile_definitions(rhi_memory_manager_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
         target_link_libraries(rhi_memory_manager_test PRIVATE project6_rhi)
         add_test(NAME rhi.warp.memory_manager COMMAND rhi_memory_manager_test --warp)
+        add_test(NAME rhi.heap_allocator COMMAND rhi_memory_manager_test --allocator-only)
 
         add_executable(p6_scarlett_abi_test tests/scarlett_abi_adapter.cpp)
         target_link_libraries(p6_scarlett_abi_test PRIVATE project6_scarlett_abi)
@@ -122,7 +123,8 @@ if(WIN32)
 
         set_tests_properties(rhi.warp.root_signature rhi.warp.descriptor_dispatch
                              rhi.warp.transfer_roundtrip rhi.warp.texture_replay rhi.warp.presentation rhi.warp.blit_stress
-                             rhi.warp.correctness rhi.warp.memory_manager rhi.warp.scarlett_abi_adapter
+                             rhi.warp.correctness rhi.warp.memory_manager rhi.heap_allocator
+                             rhi.warp.scarlett_abi_adapter
                              PROPERTIES TIMEOUT 60)
     endif()
 endif()
