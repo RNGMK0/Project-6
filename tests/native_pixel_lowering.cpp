@@ -11,6 +11,8 @@ using project6::inspection::lower_native_pixel_shader;
 using project6::inspection::NativePixelExport;
 using project6::inspection::native_float32_pixel_container_bytes;
 using project6::inspection::native_float32_pixel_file_offset;
+using project6::inspection::native_uint32_pixel_container_bytes;
+using project6::inspection::native_uint32_pixel_file_offset;
 
 template<typename Operation>
 void rejects(Operation operation, const char* message) {
@@ -25,31 +27,36 @@ void rejects(Operation operation, const char* message) {
 void verify_guards() {
     rejects([] { (void)lower_native_pixel_shader({}, NativePixelExport::Float32R); },
             "Lowered an empty shader container");
-    std::array<std::byte, native_float32_pixel_container_bytes> unrelated{};
-    rejects([&] { (void)lower_native_pixel_shader(unrelated, NativePixelExport::Float32R); },
-            "Lowered an unrelated same-size shader container");
-    rejects([&] { (void)lower_native_pixel_shader(unrelated, static_cast<NativePixelExport>(1)); },
+    const std::array<std::byte, native_float32_pixel_container_bytes> unrelated_float{};
+    const std::array<std::byte, native_uint32_pixel_container_bytes> unrelated_uint{};
+    rejects([&] { (void)lower_native_pixel_shader(unrelated_float, NativePixelExport::Float32R); },
+            "Lowered an unrelated same-size Float32 shader container");
+    rejects([&] { (void)lower_native_pixel_shader(unrelated_uint, NativePixelExport::UInt32R); },
+            "Lowered an unrelated same-size UInt32 shader container");
+    rejects([&] { (void)lower_native_pixel_shader(unrelated_float, static_cast<NativePixelExport>(255)); },
             "Lowered an unsupported native export variant");
 }
 
-void verify_local_shader(const char* path) {
-    std::array<std::byte, native_float32_pixel_container_bytes> container{};
+template<std::size_t ContainerBytes>
+void verify_local_shader(const char* path, std::size_t file_offset, NativePixelExport variant,
+                         NativePixelExport other_variant, std::string_view target_format) {
+    std::array<std::byte, ContainerBytes> container{};
     std::ifstream image(path, std::ios::binary);
-    image.seekg(static_cast<std::streamoff>(native_float32_pixel_file_offset));
+    image.seekg(static_cast<std::streamoff>(file_offset));
     if (!image.read(reinterpret_cast<char*>(container.data()), static_cast<std::streamsize>(container.size()))) {
         throw std::runtime_error("Could not read the expected DXBC range from the local title image");
     }
-    const auto shader = lower_native_pixel_shader(container, NativePixelExport::Float32R);
+    const auto shader = lower_native_pixel_shader(container, variant);
     if (shader.hlsl.empty() || shader.entry_point != "main" || shader.profile != "ps_6_0" ||
-        shader.target_format != "R32_FLOAT") {
-        throw std::runtime_error("Unexpected PC target for the verified Float32R shader");
+        shader.target_format != target_format) {
+        throw std::runtime_error("Unexpected PC target for the verified shader");
     }
-    rejects([&] { (void)lower_native_pixel_shader(container, static_cast<NativePixelExport>(1)); },
-            "Lowered an unsupported export for the exact shader");
+    rejects([&] { (void)lower_native_pixel_shader(container, other_variant); },
+            "Lowered the exact shader with the other typed export");
     container.back() ^= std::byte{1};
-    rejects([&] { (void)lower_native_pixel_shader(container, NativePixelExport::Float32R); },
+    rejects([&] { (void)lower_native_pixel_shader(container, variant); },
             "Lowered a mutated exact shader container");
-    std::cout << "Verified exact local Float32R shader digest and emitted PC HLSL metadata\n";
+    std::cout << "Verified exact local " << target_format << " shader digest and emitted PC HLSL metadata\n";
 }
 
 } // namespace
@@ -62,7 +69,10 @@ int main(int argc, char** argv) {
     try {
         verify_guards();
         if (argc == 2) {
-            verify_local_shader(argv[1]);
+            verify_local_shader<native_float32_pixel_container_bytes>(argv[1], native_float32_pixel_file_offset,
+                NativePixelExport::Float32R, NativePixelExport::UInt32R, "R32_FLOAT");
+            verify_local_shader<native_uint32_pixel_container_bytes>(argv[1], native_uint32_pixel_file_offset,
+                NativePixelExport::UInt32R, NativePixelExport::Float32R, "R32_UINT");
         }
         std::cout << "Verified native pixel lowering rejects unsupported variants and inputs\n";
     } catch (const std::exception& error) {

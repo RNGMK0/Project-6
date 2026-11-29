@@ -8,9 +8,12 @@ namespace project6::inspection {
 
 inline constexpr std::size_t native_float32_pixel_file_offset = 0x688f535;
 inline constexpr std::size_t native_float32_pixel_container_bytes = 0x39c;
+inline constexpr std::size_t native_uint32_pixel_file_offset = 0x688d66f;
+inline constexpr std::size_t native_uint32_pixel_container_bytes = 0x3a4;
 
 enum class NativePixelExport {
     Float32R,
+    UInt32R,
 };
 
 struct NativePixelLowering {

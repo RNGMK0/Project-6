@@ -52,9 +52,10 @@ std::span<const std::byte> container_at(std::span<const std::byte> file, std::st
 
 int main(int argc, char** argv) {
     using project6::inspection::ShaderProgramEncoding;
-    const bool lower_pixel = argc == 4 && std::string_view(argv[3]) == "--lower-32-r";
+    const auto option = argc == 4 ? std::string_view(argv[3]) : std::string_view{};
+    const bool lower_pixel = option == "--lower-32-r" || option == "--lower-32-uint";
     if (argc != 2 && argc != 3 && !lower_pixel) {
-        std::cerr << "Usage: p6_shader_inventory <shader.cso|image.exe> [hex-container-offset [--lower-32-r]]\n";
+        std::cerr << "Usage: p6_shader_inventory <shader.cso|image.exe> [hex-container-offset [--lower-32-r|--lower-32-uint]]\n";
         return 2;
     }
     try {
@@ -62,8 +63,9 @@ int main(int argc, char** argv) {
         const auto bytes = argc >= 3 ? container_at(file, argv[2]) : std::span<const std::byte>(file);
         if (lower_pixel) {
 #if defined(_WIN32)
-            const auto shader = project6::inspection::lower_native_pixel_shader(
-                bytes, project6::inspection::NativePixelExport::Float32R);
+            using project6::inspection::NativePixelExport;
+            const auto shader = project6::inspection::lower_native_pixel_shader(bytes,
+                option == "--lower-32-uint" ? NativePixelExport::UInt32R : NativePixelExport::Float32R);
             std::cout << shader.hlsl;
             return std::cout ? 0 : 1;
 #else

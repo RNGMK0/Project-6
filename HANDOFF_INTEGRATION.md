@@ -29,10 +29,14 @@ Review the latest shared backend branches before each integration round.
   bit-exact `-2.5`, `0.125`, and `1.75` readbacks. All 19 strict CTests passed.
   [Native shader bring-up](docs/NATIVE_SHADER_BRINGUP.md)
 
+- The trace-linked UInt32 32_R sibling now compiles to desktop DXIL. Its
+  original root signature and authored geometry reproduced three bit-exact
+  R32_UINT samples on WARP. All 20 strict CTest cases passed.
+
 ## Next integration proof
 
 Capture a typed engine-originated event from a verified offline host, and
-verify the trace-linked UInt32 sibling shader against its recorded PSO.
+lower the original vertex shader paired with the verified UInt32 pixel shader.
 Historical VIctory logs establish reference behavior. Inspected local
 launchers register a synthetic active-license provider. A fresh title
 session needs an entitlement-preserving offline host. Production resource

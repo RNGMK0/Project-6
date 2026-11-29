@@ -28,15 +28,40 @@ using project6::inspection::lower_native_pixel_shader;
 using project6::inspection::NativePixelExport;
 using project6::inspection::native_float32_pixel_container_bytes;
 using project6::inspection::native_float32_pixel_file_offset;
+using project6::inspection::native_uint32_pixel_container_bytes;
+using project6::inspection::native_uint32_pixel_file_offset;
 using project6::rhi::serialize_d3d12_priv_direct_root_signature;
 
-constexpr std::array expected{-2.5f, 0.125f, 1.75f};
-constexpr UINT width = static_cast<UINT>(expected.size());
+constexpr UINT width = 3;
 constexpr auto command_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+
+struct PixelFixture {
+    NativePixelExport variant;
+    std::size_t file_offset;
+    std::size_t container_bytes;
+    DXGI_FORMAT format;
+    std::string_view format_name;
+    std::array<std::uint32_t, width> value_bits;
+};
+
+constexpr PixelFixture float32_fixture{
+    NativePixelExport::Float32R, native_float32_pixel_file_offset, native_float32_pixel_container_bytes,
+    DXGI_FORMAT_R32_FLOAT, "R32_FLOAT", {std::bit_cast<std::uint32_t>(-2.5f), std::bit_cast<std::uint32_t>(0.125f),
+                                      std::bit_cast<std::uint32_t>(1.75f)},
+};
+constexpr PixelFixture uint32_fixture{
+    NativePixelExport::UInt32R, native_uint32_pixel_file_offset, native_uint32_pixel_container_bytes,
+    DXGI_FORMAT_R32_UINT, "R32_UINT", {0xbf800000u, 0x40200000u, 0x3f800123u},
+};
+
 constexpr char authored_vertex_hlsl[] = R"hlsl(
 struct VertexOutput {
     float4 position : SV_Position;
+#ifdef P6_UINT32_TEST
+    nointerpolation float4 sample_value : TEXCOORD0;
+#else
     nointerpolation float sample_value : TEXCOORD0;
+#endif
 };
 
 VertexOutput main(uint id : SV_VertexID) {
@@ -44,12 +69,18 @@ VertexOutput main(uint id : SV_VertexID) {
         float2(0, 0), float2(0, 1), float2(1, 0),
         float2(1, 0), float2(0, 1), float2(1, 1)
     };
-    const float samples[3] = {-2.5f, 0.125f, 1.75f};
     uint cell = id / 6;
     float2 corner = corners[id % 6];
     VertexOutput vertex;
     vertex.position = float4((cell + corner.x) * (2.0f / 3.0f) - 1.0f, 1.0f - 2.0f * corner.y, 0.0f, 1.0f);
+#ifdef P6_UINT32_TEST
+    const uint sample_bits[3] = {0xbf800000u, 0x40200000u, 0x3f800123u};
+    float flat_source = id % 3 == 0 ? asfloat(sample_bits[cell]) : -42.0f;
+    vertex.sample_value = float4(flat_source, 0.5f, 0.25f, 1.0f);
+#else
+    const float samples[3] = {-2.5f, 0.125f, 1.75f};
     vertex.sample_value = samples[cell];
+#endif
     return vertex;
 }
 )hlsl";
@@ -76,16 +107,19 @@ std::vector<std::byte> read_shader(const char* path) {
     return bytes;
 }
 
-std::vector<std::byte> verified_root_signature(const char* image_path) {
-    std::array<std::byte, native_float32_pixel_container_bytes> original{};
+std::vector<std::byte> verified_root_signature(const char* image_path, const PixelFixture& fixture) {
+    constexpr auto max_container_bytes = native_uint32_pixel_container_bytes;
+    static_assert(native_float32_pixel_container_bytes <= max_container_bytes);
+    std::array<std::byte, max_container_bytes> storage{};
+    const auto original = std::span(storage).first(fixture.container_bytes);
     std::ifstream image(image_path, std::ios::binary);
-    image.seekg(static_cast<std::streamoff>(native_float32_pixel_file_offset));
+    image.seekg(static_cast<std::streamoff>(fixture.file_offset));
     if (!image.read(reinterpret_cast<char*>(original.data()), static_cast<std::streamsize>(original.size()))) {
         throw std::runtime_error("Could not read the verified shader range in the local image");
     }
-    const auto lowered = lower_native_pixel_shader(original, NativePixelExport::Float32R);
-    if (lowered.target_format != "R32_FLOAT") {
-        throw std::runtime_error("The matched shader did not select the scalar float target");
+    const auto lowered = lower_native_pixel_shader(original, fixture.variant);
+    if (lowered.target_format != fixture.format_name) {
+        throw std::runtime_error("The matched shader did not select the fixture's scalar target");
     }
     const auto inventory = inventory_shader_container(original);
     const auto priv = std::ranges::find_if(inventory.parts, [](const auto& part) {
@@ -163,8 +197,8 @@ void submit_and_drain(ID3D12Device& device, ID3D12CommandQueue& queue, ID3D12Com
     }
 }
 
-void verify_pixels(ID3D12Resource& readback, UINT64 data_offset) {
-    std::array<std::uint32_t, expected.size()> actual{};
+void verify_pixels(ID3D12Resource& readback, UINT64 data_offset, const PixelFixture& fixture) {
+    std::array<std::uint32_t, width> actual{};
     constexpr auto size = sizeof(actual);
     const auto offset = static_cast<SIZE_T>(data_offset);
     const D3D12_RANGE bytes_read{offset, offset + size};
@@ -174,23 +208,27 @@ void verify_pixels(ID3D12Resource& readback, UINT64 data_offset) {
     std::memcpy(actual.data(), static_cast<const std::byte*>(mapped) + offset, size);
     readback.Unmap(0, &no_write);
     for (std::size_t x = 0; x < actual.size(); ++x) {
-        const auto wanted_bits = std::bit_cast<std::uint32_t>(expected[x]);
+        const auto wanted_bits = fixture.value_bits[x];
         if (actual[x] != wanted_bits) {
             std::ostringstream error;
-            error << "R32_FLOAT pixel " << x << " expected bits 0x" << std::hex << wanted_bits
+            error << fixture.format_name << " pixel " << x << " expected bits 0x" << std::hex << wanted_bits
                   << ", got 0x" << actual[x];
             throw std::runtime_error(error.str());
         }
     }
-    std::cout << "WARP bitwise R32_FLOAT readback with original PRIV and authored geometry:";
+    std::cout << "WARP bitwise " << fixture.format_name << " readback with original PRIV and authored geometry:";
     for (const auto bits : actual) {
-        std::cout << ' ' << std::bit_cast<float>(bits);
+        if (fixture.variant == NativePixelExport::UInt32R) {
+            std::cout << " 0x" << std::hex << bits;
+        } else {
+            std::cout << ' ' << std::bit_cast<float>(bits);
+        }
     }
     std::cout << '\n';
 }
 
-void verify(const char* pixel_path, const char* vertex_path, const char* image_path) {
-    const auto signature = verified_root_signature(image_path);
+void verify(const char* pixel_path, const char* vertex_path, const char* image_path, const PixelFixture& fixture) {
+    const auto signature = verified_root_signature(image_path, fixture);
     const auto pixel = read_shader(pixel_path);
     const auto vertex = read_shader(vertex_path);
     const auto device = create_warp_device();
@@ -208,7 +246,7 @@ void verify(const char* pixel_path, const char* vertex_path, const char* image_p
     blend.DestBlend = blend.DestBlendAlpha = D3D12_BLEND_ZERO;
     blend.BlendOp = blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
     blend.LogicOp = D3D12_LOGIC_OP_NOOP;
-    blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED;
     pipeline_desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     pipeline_desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
     pipeline_desc.RasterizerState.DepthClipEnable = TRUE;
@@ -216,7 +254,7 @@ void verify(const char* pixel_path, const char* vertex_path, const char* image_p
     pipeline_desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
     pipeline_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     pipeline_desc.NumRenderTargets = 1;
-    pipeline_desc.RTVFormats[0] = DXGI_FORMAT_R32_FLOAT;
+    pipeline_desc.RTVFormats[0] = fixture.format;
     pipeline_desc.SampleDesc.Count = 1;
     ComPtr<ID3D12PipelineState> pipeline;
     const auto result = device->CreateGraphicsPipelineState(&pipeline_desc, IID_PPV_ARGS(pipeline.GetAddressOf()));
@@ -229,7 +267,7 @@ void verify(const char* pixel_path, const char* vertex_path, const char* image_p
     image_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     image_desc.Width = width;
     image_desc.Height = image_desc.DepthOrArraySize = image_desc.MipLevels = 1;
-    image_desc.Format = DXGI_FORMAT_R32_FLOAT;
+    image_desc.Format = fixture.format;
     image_desc.SampleDesc.Count = 1;
     image_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     const auto image = allocate(*device.Get(), image_desc, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -268,7 +306,7 @@ void verify(const char* pixel_path, const char* vertex_path, const char* image_p
     commands->RSSetScissorRects(1, &scissor);
     commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     commands->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-    constexpr float clear[4]{-99.0f, 0.0f, 0.0f, 0.0f};
+    constexpr float clear[4]{};
     commands->ClearRenderTargetView(rtv, clear, 0, nullptr);
     commands->DrawInstanced(width * 6, 1, 0, 0);
 
@@ -283,23 +321,30 @@ void verify(const char* pixel_path, const char* vertex_path, const char* image_p
     commands->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
     check(commands->Close(), "Close WARP graphics commands");
     submit_and_drain(*device.Get(), *queue.Get(), *commands.Get());
-    verify_pixels(*readback.Get(), footprint.Offset);
+    verify_pixels(*readback.Get(), footprint.Offset, fixture);
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc == 2 && std::string_view(argv[1]) == "--emit-vs") {
+    const bool emit_float_vs = argc == 2 && std::string_view(argv[1]) == "--emit-vs";
+    const bool emit_uint_vs = argc == 3 && std::string_view(argv[1]) == "--emit-vs" &&
+                              std::string_view(argv[2]) == "--uint32";
+    if (emit_float_vs || emit_uint_vs) {
+        if (emit_uint_vs) {
+            std::cout << "#define P6_UINT32_TEST 1\n";
+        }
         std::cout << authored_vertex_hlsl;
         return 0;
     }
-    if (argc != 4) {
-        std::cerr << "Usage: p6_d3d12_native_pixel_test <lowered_pixel.dxil> <authored_vertex.dxil> <local_title_image>\n"
-                  << "       p6_d3d12_native_pixel_test --emit-vs\n";
+    const bool uint32 = argc == 5 && std::string_view(argv[4]) == "--uint32";
+    if (argc != 4 && !uint32) {
+        std::cerr << "Usage: p6_d3d12_native_pixel_test <pixel.dxil> <vertex.dxil> <local_title_image> [--uint32]\n"
+                  << "       p6_d3d12_native_pixel_test --emit-vs [--uint32]\n";
         return 2;
     }
     try {
-        verify(argv[1], argv[2], argv[3]);
+        verify(argv[1], argv[2], argv[3], uint32 ? uint32_fixture : float32_fixture);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

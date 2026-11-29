@@ -42,6 +42,11 @@ hardware.
   map and authored contexts passed positive and denial checks, and the strict
   CTest suite passed 20/20. The buffer and texture creation contracts now
   distinguish failed creation, borrowed backing and ownership before pairing.
+- The recorded UInt32 pixel shader also lowers to desktop DXIL. WARP
+  passed exact R32_UINT readback with the original PRIV root signature and
+  authored vertices. The fixture detected incorrect numeric conversion.
+  All 20 strict CTest cases passed. The paired original vertex shader and
+  game-provided source resource remain open.
 - Live acceptance still needs an authorized offline host event, a validated
   call path into `ScarlettRhiBridge`, shader execution and a native frame.
 
