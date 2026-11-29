@@ -1,0 +1,20 @@
+cmake_minimum_required(VERSION 3.20)
+project(Project6RHI VERSION 0.1.0 LANGUAGES CXX)
+
+if(NOT WIN32)
+    message(FATAL_ERROR "The D3D12 backend requires a Windows target and D3D12 headers and libraries.")
+endif()
+
+add_library(project6_rhi STATIC src/d3d12_device.cpp)
+target_include_directories(project6_rhi PUBLIC include)
+target_compile_features(project6_rhi PUBLIC cxx_std_20)
+target_compile_definitions(project6_rhi PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(project6_rhi PRIVATE d3d12 dxgi)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(rhi_transfer_test tests/transfer_roundtrip.cpp)
+    target_link_libraries(rhi_transfer_test PRIVATE project6_rhi)
+    add_test(NAME rhi.warp.transfer_roundtrip COMMAND rhi_transfer_test --warp)
+    set_tests_properties(rhi.warp.transfer_roundtrip PROPERTIES TIMEOUT 60)
+endif()
