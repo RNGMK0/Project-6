@@ -109,28 +109,47 @@ void verify_atlas_replay(const Device& device) {
     expected[12] = tile[4];
     expected[13] = tile[5];
 
-    const std::array<TextureReplayCommand, 12> commands{
+    const std::array<TextureReplayCommand, 16> commands{
         ReplayCreateTexture{1, 12, 8, usage, format},
         ReplayCreateTexture{2, 20, 12, usage, format},
         ReplayCreateTexture{3, 20, 12, usage, format},
+        ReplayCreateTexture{4, 20, 12, TextureUsage::RenderTarget},
         ReplayUploadPackedTexture{1, std::as_bytes(std::span(tile))},
         ReplayUploadPackedTexture{2, std::as_bytes(std::span(untouched))},
         ReplayCopyTextureRegion{1, 2, {4, 0, 8, 8}, 8, 4},
         ReplayReleaseTexture{1},
         ReplayCaptureTexture{2},
+        ReplayBlitTexture{2, 4},
         ReplayCopyTextureRegion{2, 3, {0, 0, 20, 12}, 0, 0},
         ReplayReleaseTexture{2},
         ReplayCaptureTexture{3},
+        ReplayCaptureTexture{4},
         ReplayReleaseTexture{3},
+        ReplayReleaseTexture{4},
     };
     const auto captures = replay_texture_commands(device, commands);
-    require(captures.size() == 2 && captures[0].id == 2 && captures[1].id == 3,
+    require(captures.size() == 3 && captures[0].id == 2 && captures[1].id == 3 && captures[2].id == 4,
             "Atlas replay captures were lost or reordered");
     const auto expected_bytes = std::as_bytes(std::span(expected));
-    for (const auto& capture : captures) {
-        require(std::ranges::equal(capture.pixels, expected_bytes),
-                "Atlas replay changed copied or sentinel BC1 blocks");
+    require(std::ranges::equal(captures[0].pixels, expected_bytes) &&
+            std::ranges::equal(captures[1].pixels, expected_bytes),
+            "Atlas replay changed copied or sentinel BC1 blocks");
+
+    using Pixel = std::array<std::uint8_t, 4>;
+    std::array<Pixel, 15> colors{};
+    colors.fill({255, 255, 255, 255});
+    colors[7] = {0, 255, 0, 255};
+    colors[8] = {0, 0, 255, 255};
+    colors[12] = {255, 0, 255, 255};
+    colors[13] = {0, 255, 255, 255};
+    std::array<Pixel, 20 * 12> decoded{};
+    for (std::size_t y = 0; y < 12; ++y) {
+        for (std::size_t x = 0; x < 20; ++x) {
+            decoded[y * 20 + x] = colors[y / 4 * 5 + x / 4];
+        }
     }
+    require(std::ranges::equal(captures[2].pixels, std::as_bytes(std::span(decoded))),
+            "BC1 atlas shader output differs from the authored block colors");
 }
 
 void rejects(const Device& device, std::span<const TextureReplayCommand> commands,

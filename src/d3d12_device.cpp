@@ -241,10 +241,10 @@ struct BlitPipeline {
     }
 
     void record(ID3D12Device& device, UINT index, ID3D12Resource* source, ID3D12Resource* target,
-                UINT width, UINT height, const BlitOptions& options, const ConstantAllocation& allocation,
-                const BlitTimestamps* timestamps) const {
+                UINT width, UINT height, DXGI_FORMAT source_format, const BlitOptions& options,
+                const ConstantAllocation& allocation, const BlitTimestamps* timestamps) const {
         D3D12_SHADER_RESOURCE_VIEW_DESC view{};
-        view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        view.Format = source_format;
         view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         view.Texture2D.MipLevels = 1;
@@ -521,7 +521,8 @@ struct Device::State {
     }
 
     HRESULT blit(const ComPtr<ID3D12Resource>& source, const ComPtr<ID3D12Resource>& target, UINT width, UINT height,
-                 const BlitOptions& options, IDXGISwapChain3* swap_chain = nullptr, UINT sync_interval = 0) {
+                 DXGI_FORMAT source_format, const BlitOptions& options, IDXGISwapChain3* swap_chain = nullptr,
+                 UINT sync_interval = 0) {
         const std::lock_guard lock(queue_mutex);
         const auto complete = next_completion();
         if (!blits) {
@@ -536,8 +537,8 @@ struct Device::State {
             throw std::logic_error("Blit constant ring still full after a descriptor slot retired");
         }
         try {
-            blits->record(*device.Get(), index, source.Get(), target.Get(), width, height, options, *allocation,
-                          blit_timestamps.get());
+            blits->record(*device.Get(), index, source.Get(), target.Get(), width, height, source_format, options,
+                          *allocation, blit_timestamps.get());
             const std::array resources{source.Get(), target.Get()};
             blits->descriptors.commit(complete, resources);
         } catch (...) {
@@ -928,14 +929,17 @@ void Device::copy_texture_region(const Texture2D& source, TextureRegion2D region
 void Device::blit(const Texture2D& source, const Texture2D& destination, const BlitOptions& options) const {
     const auto& input = check_texture(source);
     const auto& output = check_texture(destination);
-    if (input.format != TextureFormat::Rgba8Unorm || output.format != TextureFormat::Rgba8Unorm) {
-        throw std::invalid_argument("Blit requires RGBA8 UNORM textures");
+    if ((input.format != TextureFormat::Rgba8Unorm && input.format != TextureFormat::Bc1Unorm) ||
+        output.format != TextureFormat::Rgba8Unorm) {
+        throw std::invalid_argument("Blit requires an RGBA8 or BC1 UNORM source and an RGBA8 UNORM destination");
     }
+    const auto& from = input.footprint.Footprint;
+    const auto& to = output.footprint.Footprint;
     if (&input == &output || output.usage != TextureUsage::RenderTarget ||
-        input.row_bytes != output.row_bytes || input.rows != output.rows) {
+        from.Width != to.Width || from.Height != to.Height) {
         throw std::invalid_argument("Blit requires distinct, equally sized textures and a render target destination");
     }
-    state_->blit(input.texture, output.texture, input.footprint.Footprint.Width, input.rows, options);
+    state_->blit(input.texture, output.texture, from.Width, from.Height, from.Format, options);
 }
 
 Device::WindowSurface Device::create_window_surface(void* hwnd, std::uint32_t width, std::uint32_t height) const {
@@ -989,8 +993,8 @@ PresentStatus Device::present(const WindowSurface& surface, const Texture2D& sou
     ComPtr<ID3D12Resource> target;
     const auto index = output.swap_chain->GetCurrentBackBufferIndex();
     check(output.swap_chain->GetBuffer(index, IID_PPV_ARGS(target.GetAddressOf())), "Get current swap-chain buffer");
-    const auto status = state_->blit(input.texture, target, output.width, output.height, {}, output.swap_chain.Get(),
-                                    sync_interval);
+    const auto status = state_->blit(input.texture, target, output.width, output.height,
+                                    DXGI_FORMAT_R8G8B8A8_UNORM, {}, output.swap_chain.Get(), sync_interval);
     check(status, "Present D3D12 window surface");
     return status == DXGI_STATUS_OCCLUDED ? PresentStatus::Occluded : PresentStatus::Submitted;
 }

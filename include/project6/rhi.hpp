@@ -154,8 +154,8 @@ public:
     void copy_texture_region(const Texture2D& source, TextureRegion2D region, const Texture2D& destination,
                              std::uint32_t destination_x, std::uint32_t destination_y) const;
 
-    // Enqueue a shader blit between distinct, equally sized textures. Destination requires
-    // RenderTarget usage. Transfers submitted afterward on this device observe the result.
+    // Enqueue a shader blit from RGBA8 or BC1 UNORM to a distinct, equally sized RGBA8
+    // UNORM render target. Later transfers on this device observe the result.
     void blit(const Texture2D& source, const Texture2D& destination, const BlitOptions& options = {}) const;
 
     // Wrap a live Windows HWND with a fixed-size flip swap chain. Create and present on its window thread.

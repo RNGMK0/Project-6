@@ -63,12 +63,15 @@ hardware.
   RTX GPU validation passed a 20×12 BC1 atlas replay with nonzero copy offsets,
   preserved sentinel blocks, ordered captures after source release, and a full
   copy into a fresh texture. All ten CTest cases passed again.
+- Typed replay also submits a BC1 shader resource view through the native
+  fullscreen draw. WARP and RTX GPU validation passed. All 240 decoded RGBA8
+  pixels matched the authored interior colors and untouched white blocks.
 
 ## Backlog
 
 | Priority | Work | Acceptance evidence |
 | --- | --- | --- |
-| 3 | Connect BC1 atlas textures to the host shader path. | Sample authored BC1 blocks through a native SRV and verify exact RGBA8 output on WARP and RTX. |
+| 3 | Add mip-specific BC1 transfers. | Check per-mip footprints, block-rounded edge copies, small tail mips, and independent subresource contents on WARP and RTX. |
 | 3 | Capture the remaining BC1 parameters. | Resolve the observed 66×66 copy’s source mip extent and layout before reproducing it. |
 | 3 | Decode the verified title's tiled texture and graphics command contracts. | Record the exact resource layout, subresource data and command lifetimes, then compare a decoded texture with a linear reference. |
 | 3 | Build the guest-facing graphics adapter and shader translation path. | Run an original fixture through guest input, host command recording, and pixel readback. |
