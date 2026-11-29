@@ -12,10 +12,11 @@ future queue and allocator changes a byte-for-byte reference. The texture path
 accepts tightly packed RGBA8 rows and uses the device's copy footprint to
 transfer them between staging memory and a GPU texture.
 
-A same-size texture blit records a full-screen draw on the same queue. It copies
-an SRV from a CPU heap into one of two shader-visible slots. A slot and its
-command allocator become reusable after their queue fence completes. Each
-submission retains its source and target textures until completion.
+A same-size texture blit records a full-screen draw on the same queue. Each
+draw binds a texture SRV and a CBV for its color multiplier. The backend
+copies the views into a shader-visible table and writes the constants into
+a persistently mapped upload ring. The submitting fence protects the
+descriptor table, constant range, command allocator, and texture references.
 
 ## Build and test on Windows
 
@@ -32,9 +33,10 @@ ctest --test-dir build -C Release --output-on-failure
 CTest uses Microsoft's WARP software adapter. The hardware command selects a
 D3D12-capable GPU using DXGI's high-performance preference when available. Both
 tests verify partial buffer uploads and a 65×7 RGBA8 texture whose rows require
-staging padding. Three queued draws use distinct textures and reuse a descriptor
-slot before all output pixels are checked. The test also rejects invalid
-transfers and blit bindings. GitHub Actions runs these checks on Windows.
+staging padding. Three queued draws use distinct textures and constants,
+then check every output byte after descriptor and constant reuse. The test
+also rejects invalid transfers and blit bindings. GitHub Actions runs these
+checks on Windows.
 
 ## Validate descriptor notifications
 
@@ -47,7 +49,7 @@ C++20 compiler and CMake.
 ```sh
 cmake -S . -B build
 cmake --build build
-ctest --test-dir build -R descriptor_writes --output-on-failure
+ctest --test-dir build --output-on-failure
 ```
 
 ## Xbox renderer integration
@@ -64,9 +66,9 @@ Addresses and data layouts require verification against the exact executable.
 2. **Descriptor notifications.** The host tracker, reference scan, and
    fence-protected texture SRV slots are in place. Next, connect verified guest
    writers and add the other view types required by the guest adapter.
-3. **Transient constants and commands.** Track the lifetimes of constant-ring
-   ranges before moving them into host upload memory. Handle command recording
-   after the resource and descriptor paths are verified.
+3. **Transient constants and commands.** The host upload ring binds and
+   retires per-draw constants with queue fences. Verify guest constant
+   layout and timelines before connecting guest writes and command recording.
 
 [D3D12 heap types](https://learn.microsoft.com/windows/win32/api/d3d12/ne-d3d12-d3d12_heap_type) ·
 [Texture staging layouts](https://learn.microsoft.com/windows/win32/direct3d12/upload-and-readback-of-texture-data) ·
