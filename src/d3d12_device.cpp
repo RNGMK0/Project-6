@@ -114,6 +114,63 @@ ComPtr<ID3DBlob> compile_shader(const char* entry, const char* target) {
     return code;
 }
 
+struct BlitTimestamps {
+    static constexpr UINT queries_per_draw = 2;
+    static constexpr auto bytes_per_draw = queries_per_draw * sizeof(UINT64);
+
+    ComPtr<ID3D12QueryHeap> queries;
+    ComPtr<ID3D12Resource> readback;
+    const std::byte* mapped = nullptr;
+    UINT64 frequency = 0;
+    UINT64 ticks = 0;
+    UINT64 count = 0;
+
+    BlitTimestamps(ID3D12Device& device, ID3D12CommandQueue& queue, UINT slots, ComPtr<ID3D12Resource> storage)
+        : readback(std::move(storage)) {
+        check(queue.GetTimestampFrequency(&frequency), "Get direct queue timestamp frequency");
+        if (frequency == 0) {
+            throw std::runtime_error("D3D12 reported a zero timestamp frequency");
+        }
+        const D3D12_QUERY_HEAP_DESC desc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, slots * queries_per_draw, 0};
+        check(device.CreateQueryHeap(&desc, IID_PPV_ARGS(queries.GetAddressOf())), "Create blit timestamp query heap");
+        const D3D12_RANGE read{0, slots * bytes_per_draw};
+        void* data = nullptr;
+        check(readback->Map(0, &read, &data), "Map blit timestamp readback buffer");
+        mapped = static_cast<const std::byte*>(data);
+    }
+
+    ~BlitTimestamps() {
+        const D3D12_RANGE no_writes{0, 0};
+        readback->Unmap(0, &no_writes);
+    }
+
+    void begin(ID3D12GraphicsCommandList& list, UINT slot) const {
+        list.EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * queries_per_draw);
+    }
+
+    void end(ID3D12GraphicsCommandList& list, UINT slot) const {
+        const auto first = slot * queries_per_draw;
+        list.EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first + 1);
+        list.ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first, queries_per_draw,
+                              readback.Get(), slot * bytes_per_draw);
+    }
+
+    void retire(UINT slot) {
+        std::array<UINT64, queries_per_draw> values;
+        std::memcpy(values.data(), mapped + slot * bytes_per_draw, bytes_per_draw);
+        if (values[1] < values[0]) {
+            throw std::runtime_error("D3D12 blit timestamps are out of order");
+        }
+        ticks += values[1] - values[0];
+        ++count;
+    }
+
+    BlitGpuTiming take() noexcept {
+        return {std::exchange(count, 0), 1000.0 * static_cast<double>(std::exchange(ticks, 0)) /
+                                            static_cast<double>(frequency)};
+    }
+};
+
 struct BlitPipeline {
     static constexpr UINT slot_count = 2;
     static constexpr UINT views_per_slot = 2;
@@ -168,7 +225,8 @@ struct BlitPipeline {
     }
 
     void record(ID3D12Device& device, UINT index, ID3D12Resource* source, ID3D12Resource* target,
-                UINT width, UINT height, const BlitOptions& options, const ConstantAllocation& allocation) const {
+                UINT width, UINT height, const BlitOptions& options, const ConstantAllocation& allocation,
+                const BlitTimestamps* timestamps) const {
         D3D12_SHADER_RESOURCE_VIEW_DESC view{};
         view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -196,6 +254,9 @@ struct BlitPipeline {
         auto* list = slot.commands.Get();
         check(slot.allocator->Reset(), "Reset blit command allocator");
         check(list->Reset(slot.allocator.Get(), pipeline.Get()), "Reset blit command list");
+        if (timestamps) {
+            timestamps->begin(*list, index);
+        }
         const std::array before{
             transition(source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
             transition(target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET),
@@ -217,6 +278,9 @@ struct BlitPipeline {
             transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON),
         };
         list->ResourceBarrier(static_cast<UINT>(after.size()), after.data());
+        if (timestamps) {
+            timestamps->end(*list, index);
+        }
         check(list->Close(), "Close blit command list");
     }
 
@@ -286,6 +350,7 @@ struct Device::State {
     UINT64 sequence = 0;
     HRESULT queue_error = S_OK;
     std::unique_ptr<BlitPipeline> blits;
+    std::unique_ptr<BlitTimestamps> blit_timestamps;
     // Keep both resources alive until completion, including on a failed wait.
     ComPtr<ID3D12Resource> pending_resource;
     ComPtr<ID3D12Resource> pending_staging;
@@ -387,8 +452,12 @@ struct Device::State {
         }
         if (blits) {
             blits->constants.retire(completed);
-            for (auto& slot : blits->slots) {
+            for (UINT i = 0; i < BlitPipeline::slot_count; ++i) {
+                auto& slot = blits->slots[i];
                 if (slot.fence != 0 && slot.fence <= completed) {
+                    if (blit_timestamps) {
+                        blit_timestamps->retire(i);
+                    }
                     slot.source.Reset();
                     slot.target.Reset();
                     slot.fence = 0;
@@ -442,7 +511,8 @@ struct Device::State {
             throw std::logic_error("Blit constant ring still full after a descriptor slot retired");
         }
         try {
-            blits->record(*device.Get(), index, source.Get(), target.Get(), width, height, options, *allocation);
+            blits->record(*device.Get(), index, source.Get(), target.Get(), width, height, options, *allocation,
+                          blit_timestamps.get());
         } catch (...) {
             blits->constants.cancel();
             throw;
@@ -459,6 +529,28 @@ struct Device::State {
         const std::lock_guard lock(queue_mutex);
         check(queue_error, "D3D12 queue submission");
         wait_for(sequence);
+    }
+
+    void enable_blit_gpu_timing() {
+        const std::lock_guard lock(queue_mutex);
+        if (blit_timestamps) {
+            return;
+        }
+        check(queue_error, "D3D12 queue submission");
+        wait_for(sequence);
+        const auto bytes = BlitPipeline::slot_count * BlitTimestamps::bytes_per_draw;
+        blit_timestamps = std::make_unique<BlitTimestamps>(*device.Get(), *queue.Get(), BlitPipeline::slot_count,
+            allocate_buffer(bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST));
+    }
+
+    BlitGpuTiming take_blit_gpu_timing() {
+        const std::lock_guard lock(queue_mutex);
+        if (!blit_timestamps) {
+            throw std::logic_error("Enable D3D12 blit GPU timing before collecting it");
+        }
+        check(queue_error, "D3D12 queue submission");
+        wait_for(sequence);
+        return blit_timestamps->take();
     }
 
     void copy_texture(const ComPtr<ID3D12Resource>& texture, const ComPtr<ID3D12Resource>& staging,
@@ -526,6 +618,14 @@ LocalVideoMemory Device::local_video_memory() const {
     DXGI_QUERY_VIDEO_MEMORY_INFO info{};
     check(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info), "Query DXGI local video memory");
     return {info.Budget, info.CurrentUsage};
+}
+
+void Device::enable_blit_gpu_timing() const {
+    state_->enable_blit_gpu_timing();
+}
+
+BlitGpuTiming Device::take_blit_gpu_timing() const {
+    return state_->take_blit_gpu_timing();
 }
 
 void Device::enable_gpu_validation() {

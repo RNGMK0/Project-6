@@ -32,6 +32,8 @@ Linear texture uploads now accept bounded padded source rows. All eight CTest
 cases pass. `rhi_blit_stress --hardware 120 16` verified 1,920 synthetic 1080p
 blits per run on the RTX across three runs. See `PROGRESS.md` for timings and
 DXGI memory samples.
+Use `--gpu-timing` to include queue timestamps around the draws and barriers.
+The WARP and RTX runs collected one timestamp pair per measured blit.
 The queued upload path retains staging through its fence. The transfer test
 overwrites the CPU source after enqueue and checks the subsequent draws on both
 adapters. GPU validation and 20 repeated RTX runs passed.

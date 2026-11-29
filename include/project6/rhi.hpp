@@ -31,6 +31,11 @@ struct LocalVideoMemory {
     std::uint64_t usage_bytes;
 };
 
+struct BlitGpuTiming {
+    std::uint64_t draw_count;
+    double total_milliseconds;
+};
+
 enum class TextureUsage {
     Sampled,
     RenderTarget,
@@ -82,6 +87,10 @@ public:
     [[nodiscard]] std::wstring adapter_name() const;
     [[nodiscard]] const AdapterInfo& adapter_info() const noexcept;
     [[nodiscard]] LocalVideoMemory local_video_memory() const;
+    // Enables timestamp queries for subsequent blits on this device.
+    void enable_blit_gpu_timing() const;
+    // Waits for the queue and consumes the timestamps collected since the last call.
+    [[nodiscard]] BlitGpuTiming take_blit_gpu_timing() const;
 
     // Process-wide D3D12 diagnostic mode. Enable before creating any device.
     static void enable_gpu_validation();

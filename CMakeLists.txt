@@ -64,7 +64,7 @@ if(WIN32)
 
         add_executable(rhi_blit_stress tests/blit_stress.cpp)
         target_link_libraries(rhi_blit_stress PRIVATE project6_rhi)
-        add_test(NAME rhi.warp.blit_stress COMMAND rhi_blit_stress --warp 3 4)
+        add_test(NAME rhi.warp.blit_stress COMMAND rhi_blit_stress --warp 3 4 --gpu-timing)
 
         set_tests_properties(rhi.warp.root_signature rhi.warp.descriptor_dispatch
                              rhi.warp.transfer_roundtrip rhi.warp.blit_stress PROPERTIES TIMEOUT 60)

@@ -36,6 +36,9 @@ hardware.
   median queue-completion times were 1.78–2.03 ms and p95 was 2.86–3.33 ms.
   The two local-memory samples in each run returned 29,122,560 bytes of usage
   against a 3,531,289,396-byte budget.
+- A separate profiled run verified all 1,920 RTX timestamp pairs and pixels.
+  The sum of GPU intervals around draws and barriers was 206.675 ms, or
+  107.643 µs per blit. The WARP stress test also verifies timestamp retirement.
 - Queued texture uploads keep both the staging and target resources alive
   through the copy fence. D3D12 validation passed on WARP and RTX, and the
   complete round trip passed 20 more times on RTX. The draw test replaces the

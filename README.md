@@ -56,6 +56,9 @@ verify the resulting pixels, run the stress executable in Release mode.
 
 The output includes CPU enqueue and queue-completion percentiles and two DXGI
 local-memory snapshots. It reports synthetic blit throughput.
+Append `--gpu-timing` to collect D3D12 timestamps around each draw and its
+resource barriers. The WARP stress test also checks that every measured draw
+produces a timestamp pair.
 
 ## Validate descriptor notifications
 

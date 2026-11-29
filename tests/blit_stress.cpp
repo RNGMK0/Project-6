@@ -25,12 +25,13 @@ constexpr std::uint32_t width = 1920;
 constexpr std::uint32_t height = 1080;
 constexpr std::uint32_t warmup_draws = 4;
 constexpr std::size_t rgba_pixel_bytes = 4;
-constexpr auto usage = "Usage: rhi_blit_stress [--warp | --hardware] [batches] [draws_per_batch]\n";
+constexpr auto usage = "Usage: rhi_blit_stress [--warp | --hardware] [batches] [draws_per_batch] [--gpu-timing]\n";
 
 struct Options {
     Adapter adapter = Adapter::Warp;
     std::uint32_t batches = 8;
     std::uint32_t draws_per_batch = 8;
+    bool gpu_timing = false;
 };
 
 std::uint32_t positive_count(std::string_view argument) {
@@ -45,6 +46,10 @@ std::uint32_t positive_count(std::string_view argument) {
 
 Options read_options(int argc, char** argv) {
     Options options;
+    if (argc > 1 && std::string_view(argv[argc - 1]) == "--gpu-timing") {
+        options.gpu_timing = true;
+        --argc;
+    }
     int index = 1;
     if (index < argc) {
         const std::string_view adapter(argv[index]);
@@ -97,6 +102,9 @@ void run(const Options& options) {
     completion_times.reserve(options.batches);
 
     const Device device(options.adapter);
+    if (options.gpu_timing) {
+        device.enable_blit_gpu_timing();
+    }
     const auto& info = device.adapter_info();
     std::wcout << L"Adapter " << info.name << L" (PCI " << std::hex << info.vendor_id << L':' << info.device_id
                << L", LUID 0x" << info.luid << std::dec << L", dedicated VRAM "
@@ -121,6 +129,9 @@ void run(const Options& options) {
 
     enqueue(warmup_draws);
     device.wait_idle();
+    if (options.gpu_timing && device.take_blit_gpu_timing().draw_count != warmup_draws) {
+        throw std::runtime_error("D3D12 did not return a timestamp pair for each warmup draw");
+    }
     // The readback must reflect a measured draw even if the warmup succeeded.
     for (auto& byte : expected) {
         byte ^= std::byte{0xff};
@@ -151,6 +162,16 @@ void run(const Options& options) {
                << std::fixed << std::setprecision(3);
     report_quantiles(L"CPU enqueue batches, including descriptor-slot waits", submission_times);
     report_quantiles(L"CPU batches through queue completion", completion_times);
+    if (options.gpu_timing) {
+        const auto gpu = device.take_blit_gpu_timing();
+        if (gpu.draw_count != total_draws || gpu.total_milliseconds <= 0.0 ||
+            device.take_blit_gpu_timing().draw_count != 0) {
+            throw std::runtime_error("D3D12 blit GPU timing did not match the measured draws");
+        }
+        std::wcout << L"GPU timestamp intervals around " << gpu.draw_count << L" draws and barriers total "
+                   << gpu.total_milliseconds << L" ms (mean "
+                   << gpu.total_milliseconds * 1000.0 / static_cast<double>(gpu.draw_count) << L" us per blit)\n";
+    }
     std::wcout << L"Completed " << total_draws << L" measured blits in " << total_ms << L" ms, "
                << static_cast<double>(total_draws) * 1000.0 / total_ms << L" synthetic blits/second\n"
                << L"Verified all " << expected.size() * 2 << L" readback bytes across both textures\n";
