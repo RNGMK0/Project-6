@@ -15,10 +15,16 @@ footprint and returns tightly packed rows on readback.
 Tightly packed transfers also support sRGB RGBA8, R32 float, and RGBA32 float.
 The transfer test exercises five copy shapes from a local reference trace with
 authored payloads. [DXGI format definitions](https://learn.microsoft.com/en-us/windows/win32/api/dxgiformat/ne-dxgiformat-dxgi_format)
-`Device::enqueue_upload` copies the source bytes into staging and submits the
-transfer without waiting for that submission. Later graphics and readback
-operations on the device observe the upload in queue order. The copy allocator
-waits for its previous submission before reuse.
+`Device::enqueue_upload` copies the source bytes into a bounded, fence-reclaimed
+upload staging ring and submits the transfer on a dedicated D3D12 COPY queue
+without waiting for that submission. Graphics and readback operations record a
+GPU-side wait on the copy fence only when they touch a resource with
+outstanding copy work. Uploads larger than the ring use a transient committed
+staging buffer, and the copy allocator waits for its previous submission before
+reuse. Device-local resources are suballocated from placed `ID3D12Heap` chunks
+with `MakeResident`/`Evict` residency under the DXGI local-memory budget;
+`Device::memory_stats`, `trim_vram_to_budget`, and `advance_frame` expose that
+state for a 4 GB target.
 
 A same-size texture blit records a full-screen draw on the same queue. Each
 draw binds a texture SRV and a CBV for its color multiplier. The backend

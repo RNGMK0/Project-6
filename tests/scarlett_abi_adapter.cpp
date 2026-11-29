@@ -1,10 +1,13 @@
 #include "project6/scarlett_rhi_adapter.hpp"
 
 #include <array>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -18,6 +21,17 @@ void require(bool cond, const char* msg) {
   if (!cond) {
     throw std::runtime_error(msg);
   }
+}
+
+template <typename Fn>
+void require_throws(const char* msg, Fn&& fn) {
+  bool threw = false;
+  try {
+    fn();
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  require(threw, msg);
 }
 
 void put_u16(std::vector<std::byte>& buf, std::size_t off, std::uint16_t v) {
@@ -37,6 +51,7 @@ AdapterActivationOptions valid_options() {
   opt.opt_in_enabled = true;
   opt.build_identity.time_date_stamp = ScarlettBuildConstants::kTimeDateStamp;
   opt.build_identity.image_base = ScarlettBuildConstants::kImageBase;
+  opt.build_identity.image_size = ScarlettBuildConstants::kImageSize;
   opt.build_identity.sha256_hex = std::string(ScarlettBuildConstants::kSha256);
   return opt;
 }
@@ -55,7 +70,7 @@ void test_build_lock_and_address_translation() {
   }
   require(rejected_disabled, "Bridge must remain opt-in");
 
-  // Wrong timestamp or SHA must reject.
+  // Wrong timestamp, image size, or empty/wrong SHA-256 must reject.
   AdapterActivationOptions wrong_stamp = valid_options();
   wrong_stamp.build_identity.time_date_stamp = 0x12345678U;
   bool rejected_stamp = false;
@@ -65,6 +80,32 @@ void test_build_lock_and_address_translation() {
     rejected_stamp = true;
   }
   require(rejected_stamp, "Bridge must reject mismatched timestamp");
+
+  AdapterActivationOptions empty_sha = valid_options();
+  empty_sha.build_identity.sha256_hex.clear();
+  bool rejected_empty_sha = false;
+  try {
+    ScarlettRhiBridge bridge(dev, empty_sha);
+  } catch (const std::runtime_error&) {
+    rejected_empty_sha = true;
+  }
+  require(rejected_empty_sha, "Bridge must reject empty SHA-256");
+
+  AdapterActivationOptions wrong_size = valid_options();
+  wrong_size.build_identity.image_size = 0x1000U;
+  bool rejected_size = false;
+  try {
+    ScarlettRhiBridge bridge(dev, wrong_size);
+  } catch (const std::runtime_error&) {
+    rejected_size = true;
+  }
+  require(rejected_size, "Bridge must reject mismatched image size");
+
+  const auto& info = dev.adapter_info();
+  if (info.vendor_id == 0x10DEU && info.device_id == 0x25A2U) {
+    require(info.canonical_name == L"NVIDIA GeForce RTX 3050 Laptop GPU", "Canonical PCI name mismatch");
+    require(!info.is_uma, "Discrete RTX 3050 must not report UMA");
+  }
 
   // Format compatibility matrix checks (B5G5R5A1, R9G9B9E5, D+UAV twins).
   const auto b5a1 = map_console_dxgi_format(86U, true, false);
@@ -92,6 +133,11 @@ void test_build_lock_and_address_translation() {
 }
 
 void test_bridge_end_to_end(Device& dev) {
+  const auto& info = dev.adapter_info();
+  if (info.vendor_id == 0x10DEU && info.device_id == 0x25A2U) {
+    require(info.canonical_name == L"NVIDIA GeForce RTX 3050 Laptop GPU", "Hardware canonical PCI name mismatch");
+    require(!info.is_uma, "Discrete RTX 3050 must report !is_uma");
+  }
   ScarlettRhiBridge bridge(dev, valid_options());
   bridge.set_linear_pool({{0x2000000000ULL}, 0x10000000ULL, {0x9000000000ULL}});
 
@@ -265,13 +311,460 @@ void test_bridge_end_to_end(Device& dev) {
   put_u32(dce7_shader, 4, static_cast<std::uint32_t>(dce7_shader.size()));
   put_u32(dce7_shader, 8, static_cast<std::uint32_t>(dxbc_payload.size()));
   std::copy(dxbc_payload.begin(), dxbc_payload.end(), dce7_shader.begin() + 12);
-  const auto& cached_sh = bridge.unpack_and_register_shader(0xCAFE0001ULL, dce7_shader);
+  const auto cached_sh = bridge.unpack_and_register_shader(0xCAFE0001ULL, dce7_shader);
   require(cached_sh.inventory.parts.size() == 1U &&
               cached_sh.inventory.parts[0].priv_root_signature.has_value() &&
               cached_sh.inventory.parts[0].priv_root_signature->parameter_count == 2U,
           "Bridge runtime 0xDCE7 shader unpack/inventory failed");
-  require(bridge.find_cached_shader(0xCAFE0001ULL) == &cached_sh,
+  const auto lookup = bridge.find_cached_shader(0xCAFE0001ULL);
+  require(lookup.has_value() && lookup->shader_key == 0xCAFE0001ULL,
           "Bridge shader cache lookup failed");
+
+  // 7. Real D3D12 resource barrier flush + subsequent draw/readback compatibility under GPU validation.
+  bridge.transition_resource(r67_id, EngineResourceState::ShaderResource);
+  bridge.transition_resource(rt4_id, EngineResourceState::RenderTarget);
+  require(bridge.pending_barrier_count() == 2U, "Expected 2 queued resource barriers");
+  require(bridge.flush_barriers() == 2U && bridge.pending_barrier_count() == 0U,
+          "Real D3D12 barrier flush mismatch");
+  bridge.blit_resident(r67_id, rt4_id);
+  const auto post_barrier_out = bridge.readback_texture_mip(rt4_id, 0U);
+  require(post_barrier_out == e5_out, "Post-barrier blit altered pixel output");
+
+  // 8. Bounded shader LRU cache + bounded transfer ring + concurrent access safety.
+  AdapterActivationOptions bounded_opts = valid_options();
+  bounded_opts.max_cached_shaders = 2U;
+  bounded_opts.max_transfer_log_entries = 4U;
+  ScarlettRhiBridge bounded_bridge(dev, bounded_opts);
+  bounded_bridge.unpack_and_register_shader(1ULL, dce7_shader);
+  bounded_bridge.unpack_and_register_shader(2ULL, dce7_shader);
+  require(bounded_bridge.find_cached_shader(1ULL).has_value(), "Key 1 should be MRU");
+  bounded_bridge.unpack_and_register_shader(3ULL, dce7_shader);  // Must evict LRU key 2, keeping 1 and 3.
+  require(bounded_bridge.shader_cache_size() == 2U &&
+              !bounded_bridge.find_cached_shader(2ULL).has_value() &&
+              bounded_bridge.find_cached_shader(1ULL).has_value() &&
+              bounded_bridge.find_cached_shader(3ULL).has_value(),
+          "Bounded shader LRU eviction mismatch");
+
+  std::vector<std::byte> concurrent_raw_buf(9, std::byte{0});
+  put_u32(concurrent_raw_buf, 0, 16U);
+  concurrent_raw_buf[4] = std::byte{4};
+  concurrent_raw_buf[6] = std::byte{4};
+  std::vector<std::thread> workers;
+  for (int t = 0; t < 4; ++t) {
+    workers.emplace_back([&, t] {
+      const auto base_va = static_cast<std::uint64_t>(0x3000000000ULL + t * 0x10000ULL);
+      const auto id = bounded_bridge.create_buffer_from_raw(concurrent_raw_buf, GuestCpuAddress{base_va});
+      std::array<std::byte, 64> payload{};
+      payload.fill(static_cast<std::byte>(0x20 + t));
+      bounded_bridge.upload_buffer(id, 0U, payload);
+      bounded_bridge.transition_resource(id, EngineResourceState::ShaderResource);
+      bounded_bridge.flush_barriers();
+      const auto rb = bounded_bridge.readback_buffer(id, 0U, 64U);
+      require(rb == std::vector<std::byte>(payload.begin(), payload.end()), "Concurrent buffer roundtrip mismatch");
+      bounded_bridge.schedule_retire(id, static_cast<std::uint64_t>(t + 1));
+    });
+  }
+  for (auto& w : workers) {
+    w.join();
+  }
+  require(bounded_bridge.retire_completed_fences(4ULL) == 4U && bounded_bridge.pending_retirement_count() == 0U,
+          "Concurrent scheduled retirements failed");
+  require(bounded_bridge.transfer_log().size() == 4U, "Bounded transfer log cap failed");
+}
+
+void test_xmem_uma_adaptation(Adapter adapter, bool validate) {
+  constexpr std::size_t kPage = static_cast<std::size_t>(XmemPageGeometry::kPhysicalPageBytes);
+  constexpr std::uint64_t kReservedPages = 24U;  // 1.5 MiB of guest VA.
+  constexpr std::uint64_t kVramBudget = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+
+  project6::rhi::DeviceOptions options;
+  options.staging_ring_bytes = 256U * 1024U;  // Small ring so writes must wrap and reuse slices.
+  options.heap_chunk_bytes = 1024U * 1024U;
+  options.enable_heap_suballocation = true;
+  options.budget_override_bytes = kVramBudget;
+  Device dev(adapter, options);
+  ScarlettRhiBridge bridge(dev, valid_options());
+
+  // 1. Virtual reservation: 4 KiB granularity, explicit page-aligned base, overlaps rejected.
+  const GuestCpuAddress reserve{0x3000000000ULL};
+  const auto reserved = bridge.xmem_virtual_alloc(reserve, kReservedPages * kPage);
+  require(reserved.value == reserve.value, "XMemVirtualAlloc did not return the reserved base");
+  require_throws("XMemVirtualAlloc accepted an overlapping reservation", [&] {
+    (void)bridge.xmem_virtual_alloc(GuestCpuAddress{reserve.value + kPage}, kPage);
+  });
+  require_throws("XMemVirtualAlloc accepted a page-unaligned base", [&] {
+    (void)bridge.xmem_virtual_alloc(GuestCpuAddress{reserve.value + 0x100000000ULL + 0x800ULL}, kPage);
+  });
+  require_throws("XMemVirtualAlloc accepted a null base without a guest allocator", [&] {
+    (void)bridge.xmem_virtual_alloc(GuestCpuAddress{0}, kPage);
+  });
+
+  // 2. Physical pages become real placed resources inside suballocated heap chunks.
+  const auto before_pools = dev.memory_stats();
+  const auto pool_a = bridge.xmem_allocate_physical_pages(2U * kPage);   // 128 KiB
+  const auto pool_b = bridge.xmem_allocate_physical_pages(16U * kPage);  // 1 MiB
+  const auto after_pools = dev.memory_stats();
+  require(after_pools.placed_resource_count == before_pools.placed_resource_count + 2U,
+          "XMem physical pages must be placed suballocated resources");
+  require(after_pools.heap_allocated_bytes == before_pools.heap_allocated_bytes + 18U * kPage,
+          "XMem physical pages did not consume suballocated heap bytes");
+  require(after_pools.heap_chunk_count == before_pools.heap_chunk_count + 2U,
+          "XMem physical pages were expected to span two heap chunks");
+
+  // 3. Mapping, zero-fill semantics, and staged writes across page and mapping boundaries.
+  const GuestCpuAddress map_a{reserve.value};
+  const GuestCpuAddress map_b{reserve.value + 2U * kPage};
+  bridge.xmem_map_physical_pages(map_a, pool_a, 0ULL, 2U * kPage);
+  bridge.xmem_map_physical_pages(map_b, pool_b, 0ULL, 16U * kPage);
+  require(bridge.xmem_read_mapped(map_a, 2U * kPage) == std::vector<std::byte>(2U * kPage, std::byte{0}),
+          "XMemAllocatePhysicalPages must zero-fill newly committed pages");
+  require_throws("XMemMapPhysicalPages accepted an overlapping mapping", [&] {
+    bridge.xmem_map_physical_pages(map_a, pool_b, 0ULL, kPage);
+  });
+  require_throws("XMemMapPhysicalPages accepted a page-unaligned length", [&] {
+    bridge.xmem_map_physical_pages(GuestCpuAddress{reserve.value + 20U * kPage}, pool_b, 0ULL, 0x800ULL);
+  });
+  require_throws("XMemMapPhysicalPages accepted a destination outside the reservation", [&] {
+    bridge.xmem_map_physical_pages(GuestCpuAddress{reserve.value + kReservedPages * kPage}, pool_b, 0ULL, kPage);
+  });
+  require_throws("XMemMapPhysicalPages accepted a range beyond the committed pool", [&] {
+    bridge.xmem_map_physical_pages(GuestCpuAddress{reserve.value + 20U * kPage}, pool_a, 0ULL, 4U * kPage);
+  });
+
+  std::vector<std::byte> payload_a(2U * kPage);
+  for (std::size_t i = 0; i < payload_a.size(); ++i) {
+    payload_a[i] = static_cast<std::byte>((i * 7U) & 0xFFU);
+  }
+  std::vector<std::byte> payload_b(16U * kPage);
+  for (std::size_t i = 0; i < payload_b.size(); ++i) {
+    payload_b[i] = static_cast<std::byte>(0xA5U ^ (i & 0xFFU));
+  }
+  bridge.xmem_write_mapped(map_a, payload_a);
+  bridge.xmem_write_mapped(map_b, payload_b);
+  require(bridge.xmem_read_mapped(map_a, payload_a.size()) == payload_a,
+          "Mapped guest write/read round-trip mismatch for the small pool");
+  require(bridge.xmem_read_mapped(GuestCpuAddress{map_b.value + kPage}, kPage) ==
+              std::vector<std::byte>(payload_b.begin() + static_cast<std::ptrdiff_t>(kPage),
+                                     payload_b.begin() + static_cast<std::ptrdiff_t>(2U * kPage)),
+          "Mapped guest read at a page offset mismatch for the large pool");
+
+  // One guest write spanning the tail of pool A and the head of pool B must split by mapping.
+  const GuestCpuAddress cross_base{map_b.value - kPage};
+  std::vector<std::byte> cross(3U * kPage, std::byte{0x11});
+  bridge.xmem_write_mapped(cross_base, cross);
+  require(bridge.xmem_read_mapped(cross_base, cross.size()) == cross,
+          "Cross-mapping guest write was not routed per mapped range");
+  // The cross write replaced pool B's first two pages, so that is its expected content from here on.
+  std::vector<std::byte> expected_b = payload_b;
+  std::fill(expected_b.begin(), expected_b.begin() + static_cast<std::ptrdiff_t>(2U * kPage), std::byte{0x11});
+  require_throws("Mapped write to an unmapped guest range succeeded", [&] {
+    bridge.xmem_write_mapped(GuestCpuAddress{reserve.value + 20U * kPage},
+                             std::vector<std::byte>(16U, std::byte{0}));
+  });
+
+  // 4. Working-set statistics are live native counters in bytes and 64 KiB pages.
+  const auto staged = bridge.xmem_working_set_statistics();
+  require(staged.reserved_virtual_bytes == kReservedPages * kPage, "Working set reserved VA mismatch");
+  require(staged.committed_virtual_bytes == 18U * kPage && staged.mapped_range_count == 2U,
+          "Working set committed VA/mapping count mismatch");
+  require(staged.physical_bytes == 18U * kPage && staged.physical_page_count == 18U && staged.pool_count == 2U,
+          "Working set physical page accounting mismatch");
+  require(staged.budget_bytes == kVramBudget, "Working set did not report the 4 GB budget profile");
+  require(staged.staging_ring_bytes == 256U * 1024U, "Working set must report the real staging ring capacity");
+  require(staged.staging_fallback_allocations == 0ULL,
+          "XMem staging path fell back to per-allocation committed buffers");
+  require(staged.copy_queue_submissions >= 12ULL, "XMem staging path did not use the dedicated COPY queue");
+  require(staged.staging_used_bytes <= staged.staging_ring_bytes, "Working set staging usage exceeds capacity");
+  require(staged.staged_upload_bytes == 39U * kPage, "Working set staged byte accounting mismatch");
+
+  // 5. Page locks pin their heap; budget trim evicts only the cold pool, which promotes on reuse.
+  bridge.xmem_lock_pages(map_a, 2U * kPage);
+  const auto locked = bridge.xmem_working_set_statistics();
+  require(locked.locked_bytes == 2U * kPage && locked.locked_page_count == 2U,
+          "XMem page-lock accounting mismatch");
+
+  dev.advance_frame();
+  dev.advance_frame();
+  const auto evicted = bridge.xmem_trim_to_budget(1024U * 1024U);
+  require(evicted >= 1U, "Budget trim did not evict the cold XMem heap chunk");
+  const auto pressured = bridge.xmem_working_set_statistics();
+  require(pressured.eviction_count >= 1ULL, "Budget trim did not record an eviction");
+  require(pressured.resident_physical_bytes == 2U * kPage && pressured.resident_page_count == 2U,
+          "Locked XMem pages must stay resident under budget pressure");
+  require(pressured.evicted_physical_bytes == 16U * kPage && pressured.evicted_page_count == 16U,
+          "Cold XMem physical pages were not evicted under a 1 MiB budget target");
+
+  require(bridge.xmem_read_mapped(map_b, expected_b.size()) == expected_b,
+          "Re-promoted mapped pages lost their contents");
+  const auto promoted = bridge.xmem_working_set_statistics();
+  require(promoted.evicted_physical_bytes == 0ULL && promoted.promotion_count >= 1ULL,
+          "Evicted XMem pages must promote through MakeResident on access");
+
+  bridge.xmem_unlock_pages(map_a, 2U * kPage);
+  require(bridge.xmem_working_set_statistics().locked_bytes == 0ULL, "Unlock did not clear the page lock");
+  bridge.xmem_flush_pages(map_a, 2U * kPage);
+  require(bridge.xmem_working_set_statistics().flush_count == 1ULL, "XMem flush accounting mismatch");
+  require_throws("XMem flush of an unmapped range succeeded", [&] {
+    bridge.xmem_flush_pages(GuestCpuAddress{reserve.value + 20U * kPage}, kPage);
+  });
+
+  // 6. Teardown returns every suballocated block and reservation; unsafe frees are rejected.
+  require_throws("Freeing a mapped physical page pool succeeded", [&] { bridge.xmem_free_physical_pages(pool_b); });
+  require_throws("Virtual free with live mappings succeeded", [&] { bridge.xmem_virtual_free(reserve); });
+  require_throws("Unmapping a range that was never mapped succeeded", [&] {
+    bridge.xmem_unmap_physical_pages(GuestCpuAddress{reserve.value + 20U * kPage}, kPage);
+  });
+
+  const auto before_release = dev.memory_stats();
+  bridge.xmem_unmap_physical_pages(map_b, 16U * kPage);
+  bridge.xmem_unmap_physical_pages(map_a, 2U * kPage);
+  bridge.xmem_free_physical_pages(pool_b);
+  bridge.xmem_free_physical_pages(pool_a);
+  const auto released = dev.memory_stats();
+  require(released.heap_allocated_bytes + 18U * kPage == before_release.heap_allocated_bytes,
+          "Freed XMem pools did not return their suballocated heap blocks");
+  require(released.placed_resource_count + 2U == before_release.placed_resource_count,
+          "Freed XMem pools left live placed allocations");
+
+  bridge.xmem_virtual_free(reserve);
+  const auto final_stats = bridge.xmem_working_set_statistics();
+  require(final_stats.pool_count == 0U && final_stats.mapped_range_count == 0U &&
+              final_stats.reserved_virtual_bytes == 0ULL && final_stats.physical_bytes == 0ULL,
+          "XMem teardown did not release every native reservation and page");
+  require_throws("Double free of a physical page pool succeeded", [&] { bridge.xmem_free_physical_pages(pool_a); });
+
+  if (validate) {
+    dev.check_gpu_validation();
+  }
+}
+
+/// G1/G2/G3: scatter mapping, the devkit tools working set and the CRT-style allocation arena all
+/// run on the same page table, bounded staging ring and placed-heap suballocator.
+void test_xmem_scatter_tools_and_crt(Adapter adapter, bool validate) {
+  constexpr std::size_t kPage = static_cast<std::size_t>(XmemPageGeometry::kPhysicalPageBytes);
+  constexpr std::uint64_t kArenaBase = 0x5000000000ULL;
+  constexpr std::uint64_t kArenaSpan = 4ULL * 1024ULL * 1024ULL;
+  constexpr std::uint64_t kToolsBytes = 1024ULL * 1024ULL;
+
+  project6::rhi::DeviceOptions options;
+  options.staging_ring_bytes = 128U * 1024U;
+  options.heap_chunk_bytes = 1024U * 1024U;
+  options.enable_heap_suballocation = true;
+  options.budget_override_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+  Device dev(adapter, options);
+
+  // Unconfigured gaps keep signalling deterministically instead of inventing capacity.
+  ScarlettRhiBridge retail(dev, valid_options());
+  require(!retail.xmem_tools_memory_available(), "Tools memory must report unavailable by default");
+  require(retail.xmem_tools_working_set_bytes() == 0ULL, "Default tools working set must be zero bytes");
+  require_throws("XMemTransferMemory succeeded without a tools working set", [&] {
+    retail.xmem_transfer_tools_memory(GuestCpuAddress{kArenaBase}, 64U);
+  });
+  require_throws("A devkit tools write succeeded without a tools working set", [&] {
+    const std::array<std::byte, 8> probe{};
+    retail.xmem_fill_tools_memory(probe);
+  });
+  require_throws("XMemAlloc succeeded without a configured guest arena", [&] { (void)retail.xmem_alloc(4096ULL); });
+  require_throws("XMemVirtualAlloc with a null base succeeded without a guest arena", [&] {
+    (void)retail.xmem_virtual_alloc(GuestCpuAddress{0}, kPage);
+  });
+
+  AdapterActivationOptions configured = valid_options();
+  configured.xmem_arena_base = kArenaBase;
+  configured.xmem_arena_span = kArenaSpan;
+  configured.xmem_tools_working_set_bytes = kToolsBytes;
+  ScarlettRhiBridge bridge(dev, configured);
+  require(bridge.xmem_tools_memory_available(), "Configured tools working set must report available");
+  require(bridge.xmem_tools_working_set_bytes() == kToolsBytes, "Tools working set size mismatch");
+
+  // ---- G1: scatter tiles committed runs from three pools into one reserved guest range.
+  const auto scatter = bridge.xmem_virtual_alloc(GuestCpuAddress{0}, 8U * kPage);
+  const auto pool_a = bridge.xmem_allocate_physical_pages(2U * kPage);
+  const auto pool_b = bridge.xmem_allocate_physical_pages(4U * kPage);
+  const auto pool_c = bridge.xmem_allocate_physical_pages(2U * kPage);
+
+  std::vector<std::byte> tile_head(2U * kPage);
+  std::vector<std::byte> tile_mid(2U * kPage);
+  std::vector<std::byte> tile_tail(2U * kPage);
+  for (std::size_t i = 0; i < tile_head.size(); ++i) {
+    tile_head[i] = static_cast<std::byte>((i * 3U) & 0xFFU);
+    tile_mid[i] = static_cast<std::byte>((i * 5U + 0x40U) & 0xFFU);
+    tile_tail[i] = static_cast<std::byte>((i * 11U + 0x80U) & 0xFFU);
+  }
+
+  const std::array<XmemScatterRange, 3> tiles{{
+      XmemScatterRange{pool_a, 0ULL, 2U * kPage},
+      XmemScatterRange{pool_b, kPage, 2U * kPage},  // non-zero pool offset must tile, not copy
+      XmemScatterRange{pool_c, 0ULL, 2U * kPage},
+  }};
+  bridge.xmem_map_physical_pages_scatter(scatter, tiles);
+  const auto scattered = bridge.xmem_working_set_statistics();
+  require(scattered.committed_virtual_bytes == 6U * kPage && scattered.mapped_range_count == 3U,
+          "Scatter mapping must add one page-table entry per committed run");
+  require_throws("Scatter accepted an empty range list", [&] {
+    bridge.xmem_map_physical_pages_scatter(GuestCpuAddress{scatter.value + 6U * kPage},
+                                           std::span<const XmemScatterRange>());
+  });
+  require_throws("Scatter accepted a page-unaligned destination", [&] {
+    const std::array<XmemScatterRange, 1> run{{XmemScatterRange{pool_a, 0ULL, kPage}}};
+    bridge.xmem_map_physical_pages_scatter(GuestCpuAddress{scatter.value + 0x800ULL}, run);
+  });
+  require_throws("Scatter accepted a sub-page run length", [&] {
+    const std::array<XmemScatterRange, 1> run{{XmemScatterRange{pool_a, 0ULL, 0x800ULL}}};
+    bridge.xmem_map_physical_pages_scatter(GuestCpuAddress{scatter.value + 6U * kPage}, run);
+  });
+  require_throws("Scatter accepted an unknown pool", [&] {
+    const std::array<XmemScatterRange, 1> run{{XmemScatterRange{0xFFFFU, 0ULL, kPage}}};
+    bridge.xmem_map_physical_pages_scatter(GuestCpuAddress{scatter.value + 6U * kPage}, run);
+  });
+  require_throws("Scatter accepted a run beyond the committed pool", [&] {
+    const std::array<XmemScatterRange, 1> run{{XmemScatterRange{pool_a, 0ULL, 4U * kPage}}};
+    bridge.xmem_map_physical_pages_scatter(GuestCpuAddress{scatter.value + 6U * kPage}, run);
+  });
+  require_throws("Scatter accepted a destination outside the reservation", [&] {
+    const std::array<XmemScatterRange, 1> run{{XmemScatterRange{pool_a, 0ULL, kPage}}};
+    bridge.xmem_map_physical_pages_scatter(GuestCpuAddress{scatter.value + 8U * kPage}, run);
+  });
+  require_throws("Scatter overlapped an existing mapping", [&] {
+    const std::array<XmemScatterRange, 1> run{{XmemScatterRange{pool_a, 0ULL, kPage}}};
+    bridge.xmem_map_physical_pages_scatter(scatter, run);
+  });
+  require(bridge.xmem_working_set_statistics().mapped_range_count == 3U,
+          "A rejected scatter mutated the page table");
+
+  bridge.xmem_write_mapped(scatter, tile_head);
+  bridge.xmem_write_mapped(GuestCpuAddress{scatter.value + 2U * kPage}, tile_mid);
+  bridge.xmem_write_mapped(GuestCpuAddress{scatter.value + 4U * kPage}, tile_tail);
+  std::vector<std::byte> expected_scatter;
+  expected_scatter.insert(expected_scatter.end(), tile_head.begin(), tile_head.end());
+  expected_scatter.insert(expected_scatter.end(), tile_mid.begin(), tile_mid.end());
+  expected_scatter.insert(expected_scatter.end(), tile_tail.begin(), tile_tail.end());
+  require(bridge.xmem_read_mapped(scatter, expected_scatter.size()) == expected_scatter,
+          "Scatter write/read round-trip mismatch");
+
+  // Routing proof: pool B alone must hold the tile written into its offset.
+  bridge.xmem_unmap_physical_pages(scatter, 6U * kPage);
+  bridge.xmem_map_physical_pages(scatter, pool_b, kPage, 2U * kPage);
+  require(bridge.xmem_read_mapped(scatter, 2U * kPage) == tile_mid,
+          "Scatter did not route the second run into its pool offset");
+  bridge.xmem_unmap_physical_pages(scatter, 2U * kPage);
+
+  // ---- G2: the devkit tools working set moves through the same bounded staging ring.
+  std::vector<std::byte> tool_block(kPage);
+  for (std::size_t i = 0; i < tool_block.size(); ++i) {
+    tool_block[i] = static_cast<std::byte>((i ^ 0x5AU) & 0xFFU);
+  }
+  bridge.xmem_fill_tools_memory(tool_block);
+  bridge.xmem_map_physical_pages(scatter, pool_a, 0ULL, 2U * kPage);
+  bridge.xmem_transfer_tools_memory(scatter, kPage);
+  require(bridge.xmem_read_mapped(scatter, kPage) == tool_block,
+          "XMemTransferMemory did not stage the tools block into guest pages");
+  const auto tools_stats = bridge.xmem_working_set_statistics();
+  require(tools_stats.tools_available && tools_stats.tools_working_set_bytes == kToolsBytes,
+          "Working set statistics did not report the configured tools buffer");
+  require(tools_stats.tools_transferred_bytes == kPage, "Tools transferred byte accounting mismatch");
+  require(tools_stats.staging_fallback_allocations == 0ULL,
+          "Tools transfer fell back to a per-allocation committed staging buffer");
+  require_throws("XMemTransferMemory exceeded the verified 16 MiB tools block", [&] {
+    bridge.xmem_transfer_tools_memory(scatter, 16ULL * 1024ULL * 1024ULL + kPage);
+  });
+  require_throws("XMemTransferMemory exceeded the configured tools working set", [&] {
+    bridge.xmem_transfer_tools_memory(scatter, 2ULL * kToolsBytes);
+  });
+  bridge.xmem_unmap_physical_pages(scatter, 2U * kPage);
+  require_throws("XMemTransferMemory wrote into an unmapped guest range", [&] {
+    bridge.xmem_transfer_tools_memory(scatter, kPage);
+  });
+  require_throws("XMemFree accepted a non-crt guest range", [&] { bridge.xmem_free(scatter); });
+
+  // ---- G3: CRT-style allocations reserve arena VA, commit a pool and map it like any guest range.
+  const auto heap_before_crt = dev.memory_stats();
+  const auto crt = bridge.xmem_alloc(100000ULL, 4096ULL);
+  require((crt.value % static_cast<std::uint64_t>(kPage)) == 0ULL,
+          "XMemAlloc must return a 64 KiB page-aligned guest address");
+  require(crt.value >= kArenaBase && crt.value + 2ULL * kPage <= kArenaBase + kArenaSpan,
+          "XMemAlloc returned an address outside the configured arena");
+  require(bridge.xmem_read_mapped(crt, 100000U) == std::vector<std::byte>(100000U, std::byte{0}),
+          "XMemAlloc must zero-fill its committed pages");
+  std::vector<std::byte> crt_payload(4096U, std::byte{0x7E});
+  bridge.xmem_write_mapped(crt, crt_payload);
+  require(bridge.xmem_read_mapped(crt, crt_payload.size()) == crt_payload,
+          "XMemAlloc allocation is not addressed through the page table");
+  const auto crt_stats = bridge.xmem_working_set_statistics();
+  require(crt_stats.crt_allocation_count == 1U && crt_stats.crt_allocated_bytes == 100000ULL,
+          "XMemAlloc statistics mismatch");
+  require(dev.memory_stats().heap_allocated_bytes == heap_before_crt.heap_allocated_bytes + 2U * kPage,
+          "XMemAlloc did not commit exactly two 64 KiB pages through the suballocator");
+
+  const auto wide = bridge.xmem_alloc(kPage, 2ULL * 1024ULL * 1024ULL);
+  require((wide.value % (2ULL * 1024ULL * 1024ULL)) == 0ULL,
+          "XMemAlloc did not honour a 2 MiB alignment request");
+  require_throws("XMemAlloc accepted a non-power-of-two alignment", [&] {
+    (void)bridge.xmem_alloc(kPage, 3ULL * kPage);
+  });
+
+  bridge.xmem_free(wide);
+  bridge.xmem_free(crt);
+  const auto after_crt = bridge.xmem_working_set_statistics();
+  require(after_crt.crt_allocation_count == 0U && after_crt.crt_allocated_bytes == 0ULL,
+          "XMemFree did not release the CRT allocation accounting");
+  require(dev.memory_stats().heap_allocated_bytes == heap_before_crt.heap_allocated_bytes,
+          "XMemFree did not return the suballocated heap block");
+  require_throws("Double free of an XMemAlloc address succeeded", [&] { bridge.xmem_free(crt); });
+
+  // The arena must hand the exact released range back, proving VA reuse rather than growth.
+  const auto reused = bridge.xmem_alloc(100000ULL, 4096ULL);
+  require(reused.value == crt.value, "XMemAlloc did not reuse the released arena range");
+  bridge.xmem_free(reused);
+
+  bridge.xmem_free_physical_pages(pool_c);
+  bridge.xmem_free_physical_pages(pool_b);
+  bridge.xmem_free_physical_pages(pool_a);
+  bridge.xmem_virtual_free(scatter);
+  require(bridge.xmem_working_set_statistics().reserved_virtual_bytes == 0ULL,
+          "G1-G3 teardown left guest reservations behind");
+
+  if (validate) {
+    dev.check_gpu_validation();
+  }
+}
+
+/// Opt-in measurement of the adapted XMem staging path (not part of CTest): streams a fixed
+/// 16 MiB guest range through mapped physical pages and reports wall time and fallbacks.
+void run_xmem_throughput(Adapter adapter) {
+  constexpr std::size_t kChunk = 1024U * 1024U;
+  constexpr std::size_t kTotal = 16U * kChunk;
+  Device dev(adapter);
+  ScarlettRhiBridge bridge(dev, valid_options());
+  const GuestCpuAddress base{0x3100000000ULL};
+  const auto reserved = bridge.xmem_virtual_alloc(base, kTotal);
+  require(reserved.value == base.value, "Throughput reservation mismatch");
+  const auto pool = bridge.xmem_allocate_physical_pages(kTotal);
+  bridge.xmem_map_physical_pages(base, pool, 0ULL, kTotal);
+
+  std::vector<std::byte> chunk(kChunk);
+  for (std::size_t i = 0; i < chunk.size(); ++i) {
+    chunk[i] = static_cast<std::byte>(i & 0xFFU);
+  }
+  const auto start = std::chrono::steady_clock::now();
+  for (std::size_t offset = 0; offset < kTotal; offset += kChunk) {
+    bridge.xmem_write_mapped(GuestCpuAddress{base.value + offset}, chunk);
+  }
+  bridge.xmem_flush_pages(base, kTotal);
+  const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  const auto stats = bridge.xmem_working_set_statistics();
+  const auto tail = bridge.xmem_read_mapped(GuestCpuAddress{base.value + kTotal - kChunk}, kChunk);
+  require(tail == chunk, "XMem throughput write verification failed");
+  const double seconds = elapsed > 0.0 ? elapsed : 1e-9;
+  std::wcout << L"XMem staged " << kTotal / kChunk << L" MiB through a " << stats.staging_ring_bytes / 1024U
+             << L" KiB ring in " << elapsed * 1000.0 << L" ms (" << (static_cast<double>(kTotal) / kChunk) / seconds
+             << L" MiB/s), staged_bytes=" << stats.staged_upload_bytes
+             << L", fallbacks=" << stats.staging_fallback_allocations
+             << L", budget=" << stats.budget_bytes << L" bytes\n";
+
+  bridge.xmem_unmap_physical_pages(base, kTotal);
+  bridge.xmem_free_physical_pages(pool);
+  bridge.xmem_virtual_free(base);
 }
 
 }  // namespace
@@ -279,6 +772,7 @@ void test_bridge_end_to_end(Device& dev) {
 int main(int argc, char** argv) {
   Adapter adapter = Adapter::Warp;
   bool validate = false;
+  bool throughput = false;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
     if (arg == "--hardware") {
@@ -287,6 +781,8 @@ int main(int argc, char** argv) {
       adapter = Adapter::Warp;
     } else if (arg == "--validate") {
       validate = true;
+    } else if (arg == "--xmem-throughput") {
+      throughput = true;
     } else {
       std::cerr << "Unknown option: " << arg << '\n';
       return 2;
@@ -299,6 +795,11 @@ int main(int argc, char** argv) {
     test_build_lock_and_address_translation();
     Device dev(adapter);
     test_bridge_end_to_end(dev);
+    test_xmem_uma_adaptation(adapter, validate);
+    test_xmem_scatter_tools_and_crt(adapter, validate);
+    if (throughput) {
+      run_xmem_throughput(adapter);
+    }
     if (validate) {
       dev.check_gpu_validation();
     }

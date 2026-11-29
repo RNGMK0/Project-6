@@ -24,11 +24,56 @@ struct AdapterInfo {
     std::uint32_t subsystem_id;
     std::uint64_t luid;
     std::uint64_t dedicated_video_memory;
+    bool is_uma = false;
+    bool is_cache_coherent_uma = false;
+    std::uint32_t wave_lane_count_min = 0;
+    std::uint32_t wave_lane_count_max = 0;
+    std::wstring canonical_name;
+};
+
+enum class ResourceState : std::uint8_t {
+    Common = 0,
+    CopyDest,
+    CopySource,
+    ShaderResource,
+    UnorderedAccess,
+    RenderTarget,
+    DepthWrite,
+    DepthRead,
 };
 
 struct LocalVideoMemory {
     std::uint64_t budget_bytes;
     std::uint64_t usage_bytes;
+};
+
+struct DeviceOptions {
+    std::size_t staging_ring_bytes = 16ULL * 1024ULL * 1024ULL;
+    std::size_t heap_chunk_bytes = 16ULL * 1024ULL * 1024ULL;
+    bool enable_heap_suballocation = true;
+    std::uint64_t budget_override_bytes = 0ULL;
+};
+
+struct MemoryStats {
+    std::uint64_t local_budget_bytes = 0;
+    std::uint64_t local_usage_bytes = 0;
+    std::size_t staging_ring_capacity_bytes = 0;
+    std::size_t staging_ring_used_bytes = 0;
+    std::uint64_t staging_ring_reused_allocations = 0;
+    std::uint64_t staging_fallback_allocations = 0;
+    std::uint64_t copy_queue_submissions = 0;
+    std::uint64_t direct_queue_wait_on_copy_count = 0;
+    std::uint64_t copy_queue_wait_on_direct_count = 0;
+    std::size_t heap_chunk_count = 0;
+    std::uint64_t heap_allocated_bytes = 0;
+    std::uint64_t heap_capacity_bytes = 0;
+    std::size_t placed_resource_count = 0;
+    std::size_t resident_resource_count = 0;
+    std::size_t evicted_resource_count = 0;
+    std::size_t mip_clamped_texture_count = 0;
+    std::uint64_t eviction_count = 0;
+    std::uint64_t promotion_count = 0;
+    std::uint64_t direct_committed_allocations = 0;
 };
 
 struct BlitGpuTiming {
@@ -130,6 +175,8 @@ public:
 
     explicit Device(Adapter adapter = Adapter::Hardware);
     Device(Adapter adapter, std::span<const std::byte> initial_pipeline_cache);
+    Device(Adapter adapter, const DeviceOptions& options,
+           std::span<const std::byte> initial_pipeline_cache = {});
     ~Device();
     Device(const Device&) = delete;
     Device& operator=(const Device&) = delete;
@@ -154,8 +201,10 @@ public:
     // Fresh buffers have unspecified contents until initialized by upload().
     [[nodiscard]] Buffer create_buffer(std::size_t bytes) const;
 
-    // Transfers are synchronous and reject empty or out-of-bounds ranges.
+    // Synchronous transfers block the caller only for their own copy fence;
+    // enqueue_upload submits asynchronously on the dedicated D3D12 COPY queue using the staging ring.
     void upload(const Buffer& destination, std::size_t offset, std::span<const std::byte> bytes) const;
+    void enqueue_upload(const Buffer& destination, std::size_t offset, std::span<const std::byte> bytes) const;
     [[nodiscard]] std::vector<std::byte> readback(
         const Buffer& source, std::size_t offset, std::size_t bytes) const;
 
@@ -168,8 +217,9 @@ public:
         std::uint32_t width, std::uint32_t height, TextureUsage usage = TextureUsage::Sampled) const;
     void upload(const Texture2D& destination, std::span<const std::byte> pixels, std::uint32_t mip = 0) const;
     void upload(const Texture2D& destination, const LinearRgba8View& pixels) const;
-    // Copies the CPU rows into retained staging memory, then submits without waiting for this copy.
-    // Later draws and readbacks on this device observe the upload in queue order.
+    void enqueue_upload(const Texture2D& destination, std::span<const std::byte> pixels, std::uint32_t mip = 0) const;
+    // Copies the CPU rows into retained staging ring memory, then submits on COPY queue without waiting.
+    // Later draws and readbacks on this device synchronize only when touching this resource.
     void enqueue_upload(const Texture2D& destination, const LinearRgba8View& pixels) const;
     [[nodiscard]] std::vector<std::byte> readback(const Texture2D& source, std::uint32_t mip = 0) const;
 
@@ -192,12 +242,46 @@ public:
     // Draw a same-size RGBA8 UNORM texture to the current back buffer and present it.
     [[nodiscard]] PresentStatus present(const WindowSurface& surface, const Texture2D& source,
                                        std::uint32_t sync_interval = 1) const;
+    [[nodiscard]] std::uint64_t current_fence() const noexcept;
+    [[nodiscard]] std::uint64_t completed_fence() const;
+    void wait_fence(std::uint64_t value) const;
+
+    static constexpr std::uint32_t kAllMips = 0xFFFFFFFFU;
+    struct TextureBarrier {
+        const Texture2D* texture = nullptr;
+        ResourceState state = ResourceState::Common;
+        std::uint32_t mip = kAllMips;
+    };
+    struct BufferBarrier {
+        const Buffer* buffer = nullptr;
+        ResourceState state = ResourceState::Common;
+    };
+    void transition_texture(const Texture2D& texture, ResourceState new_state, std::uint32_t mip = kAllMips) const;
+    void transition_buffer(const Buffer& buffer, ResourceState new_state) const;
+    void transition_barriers(std::span<const TextureBarrier> textures,
+                             std::span<const BufferBarrier> buffers = {}) const;
+
+    void advance_frame() const;
+    void set_vram_budget_override(std::uint64_t bytes) const;
+    std::size_t trim_vram_to_budget(std::uint64_t target_budget_bytes = 0ULL) const;
+    void touch_resource(const Texture2D& texture) const;
+    void touch_resource(const Buffer& buffer) const;
+    void set_texture_pinned(const Texture2D& texture, bool pinned) const;
+    void set_buffer_pinned(const Buffer& buffer, bool pinned) const;
+    [[nodiscard]] bool is_buffer_resident(const Buffer& buffer) const;
+    void set_texture_first_resident_mip(const Texture2D& texture, std::uint32_t mip) const;
+    [[nodiscard]] std::uint32_t texture_first_resident_mip(const Texture2D& texture) const;
+    [[nodiscard]] bool is_texture_resident(const Texture2D& texture) const;
+    [[nodiscard]] MemoryStats memory_stats() const;
+
     void wait_idle() const;
 
 private:
     [[nodiscard]] const Buffer::Resource& check_range(
         const Buffer& buffer, std::size_t offset, std::size_t bytes) const;
     [[nodiscard]] const Texture2D::Resource& check_texture(const Texture2D& texture) const;
+    void upload_buffer_range(const Buffer& destination, std::size_t offset,
+                             std::span<const std::byte> bytes, bool synchronous) const;
     void upload_texture(const Texture2D::Resource& texture, const LinearRgba8View& pixels, bool synchronous) const;
     void upload_texture_rows(const Texture2D::Resource& texture, const std::byte* pixels,
                              std::size_t pitch, bool synchronous, std::uint32_t mip) const;
