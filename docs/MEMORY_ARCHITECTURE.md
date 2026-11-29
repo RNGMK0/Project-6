@@ -1,0 +1,69 @@
+# Project 6 — Native PC Memory Architecture vs. Xbox Scarlett UMA
+
+**Target Hardware Profile**
+- **CPU**: Intel Core i7-13720H
+- **GPU**: NVIDIA GeForce RTX 3050 Laptop GPU (`PCI\VEN_10DE&DEV_25A2&SUBSYS_13B61462`, 3962 MiB dedicated VRAM, discrete non-UMA, Wave32 native)
+- **System RAM**: 16 GB DDR5
+- **OS / Graphics API**: Windows 11 + Native Direct3D 12
+
+> **Note on Adapter Display Name (`DXGI_ADAPTER_DESC1::Description`)**:  
+> On this machine, Windows Registry `HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000` has `DriverDesc = "NVIDIA GeForce RTX 4090"` paired with `MatchingDeviceId = "pci\ven_10de&dev_25a2&subsys_13b61462"`. Project 6 therefore treats PCI `(vendor_id, device_id, subsystem_id)`, `DedicatedVideoMemory`, and `D3D12_FEATURE_DATA_ARCHITECTURE1` as authoritative rather than trusting DXGI string names.
+
+---
+
+## 1. Verified Xbox Scarlett UMA Inventory in `game_scarlett_master.exe`
+
+Static PE `.text`/`.pdata`/IAT analysis of `game_scarlett_master.exe` (`TimeDateStamp = 0x6af783d4`, `ImageBase = 0x140000000`, `SizeOfImage = 0x0b06d000`) shows that **all** Xbox unified-memory (`xmem.dll`), virtual-memory configuration (`d3d12_xs.dll`), and console texture swizzle (`xg_xs.dll`) dependencies are concentrated into a small, enumerable set of engine sites:
+
+| API / Import | Thunk VA | Call Sites | Functions Using It | Verified Behavior & Purpose | PC Native Disposition |
+|---|---|---|---|---|---|
+| `d3d12_xs.dll!D3D12ConfigureVirtualMemoryX` | `0x145F3FD60` | 1 | `0x141e1cf60..0x141e1d5ed` (`0x1e1cfe0`) | Sizes Xbox GPU/CPU page tables (`8 GiB` / `12 GiB` virtual range shifted `<< 33`, `4 KiB -> 2 MiB` PDE calc) | **REMOVE** (WDDM/D3D12 owns page tables) |
+| `xmem.dll!XMemVirtualAlloc` | `0x145F3FCC0` | 23 | `0x14193de10` (1), `0x141d6e620` (2), `0x141e1cf60` (6), `0x141e6c110` (4), `0x141e86440` (6), `0x142216390` (1), `0x142478440` (1), `0x145ba6c10` (1), `0x145eb1fa0` (1) | Reserves huge UMA VA ranges (`0x1471BF970`/`0x1471BF978` `8/12 GiB`, `0x1471C13A8..0x1471C1428` 9 RAGE virtual heaps, `[0x149E1DAC0..0x149E1DAD0]` GPU physical VA base, `[0x1478CB800]` `20 MiB` pool, `[0x14ABCE1C0]`, texture VA `[0x14193de10]`) | **REPLACE AT RHI** (`DEFAULT` heaps for GPU, ordinary `VirtualAlloc`/C++ heaps for CPU metadata, D3D12 `UPLOAD` ring for streaming) |
+| `xmem.dll!XMemAllocatePhysicalPages` | `0x145F3FCD0` | 4 | `0x141e6c110`, `0x141e86440`, `0x1422163d0`, `0x145eb2780` | Allocates 64 KiB physical pages (`size >> 16`) for GPU heap (`0x1475DF180`), descriptor/ring pools (`0x1475DF140..90`), title page pools (`0x1471B63B8`, `0x1475EAEE0`) | **REMOVE / REPLACE WITH D3D12 HEAPS** (`CreateHeap` / suballocated `DEFAULT` pools) |
+| `xmem.dll!XMemMapPhysicalPages` | `0x145F3FCE0` | 12 | `0x141e6c110` (1), `0x141e86440` (5), `0x142216940` (1), `0x142473090` (4 tear-down unmaps), `0x142474660` (1) | Maps physical pages into reserved CPU+GPU UMA virtual addresses | **REMOVE / REPLACE** (no physical page remapping on discrete GPU) |
+| `xmem.dll!XMemMapPhysicalPagesScatter` | `0x145F3FD20` | 2 | `0x140b18dc0`, `0x140f2c470` | Scatter-maps/unmaps `[0x1471BFF00]` & streamed resource pages onto `[0x149E1DAC0]/[0x149E1DAD0]` | **REPLACE AT RHI** (async copy queue upload / discrete VRAM suballocation + tiled detile on upload) |
+| `xmem.dll!XMemFreePhysicalPages` | `0x145F3FD10` | 3 | `0x141e6c110`, `0x141e86440`, `0x142473090` | Releases 64 KiB physical pages on shutdown/free | **REMOVE / REPLACE** (`ID3D12Heap::Release` after fence completion) |
+| `xmem.dll!XMemGetWorkingSetStatistics` | `0x145F3FCF0` | 3 | `0x142215fd0` (2), `0x142474500` (1) | Tools working-set query & crash-handler telemetry | **SHIM** (`IDXGIAdapter3::QueryVideoMemoryInfo` / `PROCESS_MEMORY_COUNTERS_EX`) |
+| `xmem.dll!XMemIsToolsMemAvailable` | `0x145F3FD00` | 1 | `0x142215fd0` | Checks devkit extended tools RAM | **SHIM** (return `FALSE` in retail PC port) |
+| `xmem.dll!XMemTransferMemory` | `0x145F3FD70` | 1 | `0x142215fd0` (`0x221608e`) | Transfers devkit/tools working-set block (`<= 16 MiB`) | **SHIM** (no-op when tools mem unavailable) |
+| `xmem.dll!XMemAlloc` / `XMemFree` | `0x145F3FD90` / `0x145F3FDA0` | 3 / 2 | `0x141d6bdf0`, `0x142474500`, `0x145b52510` / `0x142474500`, `0x1443ae950` | Telemetry (`30 MiB` Anaconda / `10 MiB` Lockhart capture buffer) and allocator fallback | **SHIM** (`_aligned_malloc` / `HeapAlloc` or telemetry disable) |
+| `xmem.dll!XMemAllocDefault` / `FreeDefault` | `0x145F3FD40` / `0x145F3FD50` | 0 / 0 direct `.text` E8 | IAT slots `0x6793a08`, `0x6793a20` | Exported/CRT hook slots only | **SHIM** (`malloc`/`free`) |
+| `xg_xs.dll!XGCreateTextureComputer` | `0x145F3FF40` | 4 | `0x1403441f0`, `0x140979c40`, `0x1416f7100`, `0x145121980` | Computes Xbox RDNA2 `256B_S` / `64KB_S_X` layout, subresource offsets, and CPU-side swizzled `CopyIntoSubresource` | **REPLACE AT RHI** (`ID3D12Device::GetCopyableFootprints` + Project 6 `xbox_texture_layout` detiler on pre-tiled disk textures) |
+| `xg_xs.dll!XGSuggestSwizzleMode` | `0x145F3FF50` | 2 | `0x140c4b030`, `0x144ecc940` | Suggests Scarlett micro-tile swizzle mode for `grcTexture` | **REMOVE / REPLACE** (`D3D12_TEXTURE_LAYOUT_UNKNOWN` native GPU swizzle) |
+
+---
+
+## 2. Classification of UMA Memory Contracts
+
+Every CPU/GPU memory interaction in `sga` and `grc` maps cleanly onto one of three strategies—**never** recreating a shadow mirror of system RAM across all allocations:
+
+1. **CPU-accessible GPU buffers (dynamic constants, transient vertex/index streams, upload buffers)**  
+   - **Original behavior**: Title allocates UMA VA via `0x141e6c110` / `0x141e86440` or lock-maps `[+0x44] & 8` resources and writes directly via CPU pointers (`grcBuffer::cpu_va`).  
+   - **PC RHI Strategy (*Narrow Compatibility + Streaming Ring*)**: Permanent static resources reside exclusively in GPU `D3D12_HEAP_TYPE_DEFAULT` heaps with **no permanent CPU mirror**. CPU writes go into a bounded, fence-reclaimed **`D3D12_HEAP_TYPE_UPLOAD` staging ring** (or transient ring allocation for dynamic constant/vertex draws) copied asynchronously via the dedicated **`D3D12_COMMAND_LIST_TYPE_COPY`** queue and synchronized to Direct/Compute with a lightweight GPU-to-GPU fence wait.
+
+2. **Pre-tiled disk-streamed textures & mip tails (`[+0x44] & 0x10`)**  
+   - **Original behavior**: Disk packages contain pre-swizzled RDNA2 data (`Display` / `64KB_S_X` / `Thin`), scatter-mapped (`0x140f2c470`) onto physical UMA pages so the Xbox GPU reads them in place.  
+   - **PC RHI Strategy (*Replace at RHI*)**: Decode/detile each streamed mip once at upload time using `project6_xbox_texture_layout` into the bounded `UPLOAD` staging ring, upload via `CopyTextureRegion` on the Copy queue, and immediately recycle the staging slice. Under 4 GB VRAM budget pressure, drop highest-detail mip levels cleanly via `ID3D12Device::MakeResident`/`Evict` or mip-tail residency clamping (`MostDetailedMip`).
+
+3. **Descriptor & Inline Constant Storage (`0x141e86440`, `0x14501f530`)**  
+   - **Original behavior**: Allocates shader-visible descriptor rings and 32-byte Xbox hardware descriptors in write-combined UMA virtual memory, tempting emulators into per-draw 4 KB page hashing.  
+   - **PC RHI Strategy (*Remove UMA Scanning*)**: Do not store or scan 32-byte Xbox descriptors. Translate RAGE root-table / `PRIV` descriptor slots directly to native D3D12 `ID3D12DescriptorHeap` handles + 64 KB-aligned `ConstantBufferRing`.
+
+4. **Render Targets, Depth Stencil, & UAVs**  
+   - **Original behavior**: Placed inside pooled UMA VA ranges (`0x149E1DAC0..0x149E1DAD0`).  
+   - **PC RHI Strategy (*Replace with Suballocated DEFAULT `ID3D12Heap`*)**: Placed inside budget-tracked `D3D12_HEAP_TYPE_DEFAULT` heaps (`D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES` / `ALLOW_ONLY_NON_RT_DS_TEXTURES` / `ALLOW_ONLY_BUFFERS` where Tier 1 heap separation applies, or unified Tier 2 heaps), with explicit D3D12 `ResourceBarrier` transitions driven by `0x4dbce00` state tracking.
+
+5. **GPU-Generated Readbacks (`occlusion queries`, `frame capture`, `telemetry`)**  
+   - **Original behavior**: CPU reads directly from UMA pointer after fence waits.  
+   - **PC RHI Strategy (*Narrow Explicit Readback*)**: Only allocate `D3D12_HEAP_TYPE_READBACK` transiently or in small bounded ring slots for explicit `Device::readback(...)` / query resolution—never for regular textures or buffers.
+
+---
+
+## 3. Native PC VRAM Manager Design (RTX 3050 4 GB Budget)
+
+To run smoothly inside a 3962 MiB DXGI local budget shared with Windows DWM and OS processes:
+- **Dynamic DXGI Budget Polling**: Query `IDXGIAdapter3::QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, ...)` to observe live `Budget` and `CurrentUsage`, enforcing a conservative watermark (e.g., `85%` soft eviction threshold, `95%` hard ceiling) rather than hardcoding 4096 MiB.
+- **Dedicated Async Copy Engine**: Use `D3D12_COMMAND_LIST_TYPE_COPY` + `copy_fence_` decoupled from `D3D12_COMMAND_LIST_TYPE_DIRECT`, emitting `direct_queue->Wait(copy_fence, value)` **only** when a resource with pending copy work is consumed on Graphics/Compute, eliminating idle pipeline stalls between unrelated uploads and rendering.
+- **Bounded Reusable Staging Ring**: Pre-allocated persistent `D3D12_HEAP_TYPE_UPLOAD` ring buffer (zero per-upload `CreateCommittedResource` calls on streaming paths) with fence-tracked head/tail reclamation and overflow fallback only for oversized single-shot allocations.
+- **Heap Suballocation & LRU Residency/Mip Eviction**: Group discrete resources inside medium-sized `ID3D12Heap` chunks (e.g., 16–32 MiB) so evicting idle assets (`ID3D12Device::Evict`) frees real WDDM memory under pressure and promotes them (`MakeResident`) before re-use, alongside dynamic mip-tail residency clamp metadata.
+- **Thread-Safe Ownership & Ordered Fence Retirement**: All resource tables, CPU/GPU VA maps, staging ring cursors, and bounded LRU caches (`shader_cache_`, transfer log) are guarded by mutexes, and fence retirement **always** confirms GPU completion before destroying or recycling backing `ID3D12Resource` objects.
