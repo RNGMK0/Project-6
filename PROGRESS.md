@@ -132,7 +132,7 @@ hardware.
   `read_as=67` (`R9G9B9E5_SHAREDEXP`) GPU reinterpret copies, and `0xDCE7` runtime shader
   unpack + caching into `ScarlettRhiBridge`, verified on both WARP and hardware `--validate`.
 
-- **Milestone I (`project6_vram`, `src/vram_manager.cpp`)**: Native PC memory manager.
+- **`d3d1569`** (`project6_vram`, `src/vram_manager.cpp`)**: Native PC memory manager.
   [vram_manager.hpp](include/project6/vram_manager.hpp) / [vram_manager.cpp](src/vram_manager.cpp)
   add `BoundedStagingRing` (aligned contiguous slices, fence-tracked head/tail reclamation,
   wrap-around), `HeapSuballocator` (per-`HeapKind` chunk free-lists with coalescing frees), and
