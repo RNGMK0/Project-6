@@ -67,6 +67,15 @@ struct AdapterActivationOptions {
   BuildIdentityProbe build_identity;
   std::size_t max_cached_shaders = 4096U;
   std::size_t max_transfer_log_entries = 4096U;
+  // Guest virtual-address arena owned by the bridge for CRT-style `XMemAlloc` and a null-base
+  // `XMemVirtualAlloc`. Only address space lives here; every byte is committed through the single
+  // native suballocator. Zero (the default) leaves the arena absent, so those paths signal
+  // unavailable explicitly (gap G3) instead of inventing a guest address range.
+  std::uint64_t xmem_arena_base = 0ULL;
+  std::uint64_t xmem_arena_span = 0ULL;
+  // Devkit tools working set modeled as an explicitly configured host buffer. A retail PC has no
+  // tools partition, so zero (the default) reports tools memory unavailable (gap G2).
+  std::uint64_t xmem_tools_working_set_bytes = 0ULL;
 };
 
 [[nodiscard]] bool verify_build_identity(const BuildIdentityProbe& probe) noexcept;
@@ -209,6 +218,14 @@ constexpr XmemPageFlags operator|(XmemPageFlags a, XmemPageFlags b) noexcept {
   return static_cast<XmemPageFlags>(static_cast<std::uint32_t>(a) | static_cast<std::uint32_t>(b));
 }
 
+/// One contiguous committed page run of an `XMemMapPhysicalPagesScatter` request. Ranges tile the
+/// destination guest range in call order at 64 KiB physical page granularity.
+struct XmemScatterRange {
+  std::uint32_t pool = 0;
+  std::uint64_t pool_offset_bytes = 0;
+  std::uint64_t bytes = 0;
+};
+
 /// Native working-set report for the adapted `XMemGetWorkingSetStatistics` path.
 /// Byte fields are bytes; `*_page_count` fields count 64 KiB physical pages.
 struct XmemWorkingSetStatistics {
@@ -234,6 +251,11 @@ struct XmemWorkingSetStatistics {
   std::uint32_t evicted_page_count = 0;
   std::uint32_t mapped_range_count = 0;
   std::uint32_t locked_page_count = 0;
+  bool tools_available = false;
+  std::uint64_t tools_working_set_bytes = 0;
+  std::uint64_t tools_transferred_bytes = 0;
+  std::uint64_t crt_allocated_bytes = 0;
+  std::uint32_t crt_allocation_count = 0;
 };
 
 /// Build-locked, opt-in ABI adapter bridging RAGE Scarlett objects onto `project6::rhi::Device`.
@@ -316,8 +338,8 @@ class ScarlettRhiBridge {
 
   /// Adapts `XMemVirtualAlloc`: reserves guest UMA virtual address space on 4 KiB boundaries.
   /// Returns the reservation base the caller must keep and pass back to `xmem_virtual_free`.
-  /// An explicit nonzero, page-aligned base is required; the shim has no guest address-space
-  /// allocator, so a null "anywhere" request is rejected instead of inventing a VA range.
+  /// A null base is served from the configured guest arena; without one it raises an explicit
+  /// error (gap G3) instead of inventing an address range.
   [[nodiscard]] GuestCpuAddress xmem_virtual_alloc(GuestCpuAddress requested_base,
                                                    std::uint64_t bytes,
                                                    XmemPageFlags flags = XmemPageFlags::Reserve);
@@ -333,9 +355,12 @@ class ScarlettRhiBridge {
   /// Adapts `XMemMapPhysicalPages`: maps committed pages into a reserved guest range at 64 KiB granularity.
   void xmem_map_physical_pages(GuestCpuAddress destination, std::uint32_t pool,
                                std::uint64_t pool_offset_bytes, std::uint64_t bytes);
-  /// Adapts `XMemUnmapPhysicalPages`: removes exactly one previously created mapping.
+  /// Adapts `XMemUnmapPhysicalPages`: removes every mapping that the range fully covers.
   void xmem_unmap_physical_pages(GuestCpuAddress destination, std::uint64_t bytes);
-  /// Adapts `XMemMapPhysicalPagesScatter` is not served natively; see RAGE_NON_RHI_DEPENDENCIES.md.
+  /// Adapts `XMemMapPhysicalPagesScatter`: tiles committed page runs from any pools into one
+  /// destination range, using the same page table as single-range mapping (no copy, no extra heap).
+  void xmem_map_physical_pages_scatter(GuestCpuAddress destination,
+                                       std::span<const XmemScatterRange> ranges);
 
   /// Writes guest bytes into mapped pages through the bounded staging ring (COPY queue, fenced).
   void xmem_write_mapped(GuestCpuAddress destination, std::span<const std::byte> bytes);
@@ -348,6 +373,22 @@ class ScarlettRhiBridge {
   /// Flushes staged CPU writes for a mapped range. D3D12 has no scoped flush for the persistent
   /// upload ring, so this waits for the device queues to drain and reports the flushed bytes.
   void xmem_flush_pages(GuestCpuAddress base, std::uint64_t bytes);
+
+  /// Adapts `XMemIsToolsMemAvailable`: true only when a tools working set is configured.
+  [[nodiscard]] bool xmem_tools_memory_available() const;
+  /// Size of the configured devkit tools working set in bytes (0 when absent).
+  [[nodiscard]] std::uint64_t xmem_tools_working_set_bytes() const;
+  /// Models the tool/debugger side writing its working set (the only way bytes enter that buffer).
+  void xmem_fill_tools_memory(std::span<const std::byte> bytes);
+  /// Adapts `XMemTransferMemory`: moves a verified `<= 16 MiB` tools block into mapped guest pages
+  /// through the bounded staging ring. Raises explicitly when no tools working set is configured.
+  void xmem_transfer_tools_memory(GuestCpuAddress destination, std::uint64_t bytes);
+
+  /// Adapts `XMemAlloc`: CRT-style aligned allocation served from the configured guest arena,
+  /// committed through the single native suballocator and zero-filled via the staging ring.
+  [[nodiscard]] GuestCpuAddress xmem_alloc(std::uint64_t bytes, std::uint64_t alignment = 16ULL);
+  /// Adapts `XMemFree`: releases a CRT-style allocation and returns its arena range and heap block.
+  void xmem_free(GuestCpuAddress address);
 
   /// Adapts `XMemGetWorkingSetStatistics` with live native counters instead of devkit tool figures.
   [[nodiscard]] XmemWorkingSetStatistics xmem_working_set_statistics() const;
@@ -376,6 +417,15 @@ class ScarlettRhiBridge {
     std::uint64_t base = 0;
     std::uint64_t bytes = 0;
     XmemPageFlags flags = XmemPageFlags::None;
+    bool arena_owned = false;
+  };
+  struct XmemVaRange {
+    std::uint64_t base = 0;
+    std::uint64_t bytes = 0;
+  };
+  struct XmemCrtAllocation {
+    std::uint64_t bytes = 0;
+    std::uint32_t pool = 0;
   };
   struct XmemPagePool {
     XmemPagePool(project6::rhi::Device::Buffer buffer, std::uint64_t bytes_in)
@@ -420,6 +470,9 @@ class ScarlettRhiBridge {
   void resolve_xmem_segments_locked(GuestCpuAddress base, std::uint64_t bytes,
                                     std::vector<XmemSegment>& out) const;
   void refresh_xmem_pool_locks_locked();
+  void check_xmem_mapping_target_locked(std::uint64_t base, std::uint64_t bytes) const;
+  [[nodiscard]] std::uint64_t xmem_arena_allocate_locked(std::uint64_t bytes, std::uint64_t alignment);
+  void xmem_arena_release_locked(std::uint64_t base, std::uint64_t bytes);
 
   std::vector<XmemReservation> xmem_reservations_;
   std::unordered_map<std::uint32_t, std::unique_ptr<XmemPagePool>> xmem_pools_;
@@ -427,6 +480,13 @@ class ScarlettRhiBridge {
   std::uint32_t next_xmem_pool_ = 1;
   std::uint64_t xmem_staged_upload_bytes_ = 0;
   std::uint64_t xmem_flush_count_ = 0;
+  std::uint64_t xmem_arena_base_ = 0;
+  std::uint64_t xmem_arena_span_ = 0;
+  std::vector<XmemVaRange> xmem_arena_free_;
+  std::unordered_map<std::uint64_t, XmemCrtAllocation> xmem_crt_allocations_;
+  std::uint64_t xmem_crt_allocated_bytes_ = 0;
+  std::vector<std::byte> xmem_tools_working_set_;
+  std::uint64_t xmem_tools_transferred_bytes_ = 0;
 };
 
 }  // namespace project6::scarlett_abi

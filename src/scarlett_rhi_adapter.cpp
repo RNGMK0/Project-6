@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <utility>
 
@@ -218,6 +219,26 @@ ScarlettRhiBridge::ScarlettRhiBridge(project6::rhi::Device& host_device,
   }
   if (!verify_build_identity(options.build_identity)) {
     throw std::runtime_error("Scarlett ABI adapter rejected unverified target executable identity");
+  }
+  if (options.xmem_arena_span != 0ULL) {
+    constexpr auto page = XmemPageGeometry::kVirtualPageBytes;
+    if (options.xmem_arena_base == 0ULL || (options.xmem_arena_base % page) != 0ULL ||
+        (options.xmem_arena_span % page) != 0ULL ||
+        options.xmem_arena_base > std::numeric_limits<std::uint64_t>::max() - options.xmem_arena_span) {
+      throw std::invalid_argument("Scarlett XMem arena requires a nonzero 4 KiB-aligned base and span");
+    }
+    xmem_arena_base_ = options.xmem_arena_base;
+    xmem_arena_span_ = options.xmem_arena_span;
+    xmem_arena_free_.push_back(XmemVaRange{xmem_arena_base_, xmem_arena_span_});
+  }
+  if (options.xmem_tools_working_set_bytes != 0ULL) {
+    if (options.xmem_tools_working_set_bytes >
+        static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+      throw std::length_error("Scarlett XMem tools working set exceeds the host allocation size range");
+    }
+    // Devkit tools RAM modeled as an explicit host buffer; nothing is reported as available unless
+    // the caller configured it, so a retail PC keeps signalling tools memory absent.
+    xmem_tools_working_set_.assign(static_cast<std::size_t>(options.xmem_tools_working_set_bytes), std::byte{0});
   }
 }
 
@@ -718,26 +739,38 @@ GuestCpuAddress ScarlettRhiBridge::xmem_virtual_alloc(GuestCpuAddress requested_
   if (bytes == 0ULL) {
     throw std::invalid_argument("XMemVirtualAlloc requires a nonzero reservation size");
   }
-  if (requested_base.value == 0ULL || (requested_base.value % page) != 0ULL) {
-    throw std::invalid_argument(
-        "XMemVirtualAlloc requires an explicit 4 KiB-aligned guest base; the native shim has no "
-        "guest address-space allocator for a null request");
+  if (requested_base.value != 0ULL && (requested_base.value % page) != 0ULL) {
+    throw std::invalid_argument("XMemVirtualAlloc requires a 4 KiB-aligned guest base");
   }
   if (bytes > std::numeric_limits<std::uint64_t>::max() - (page - 1ULL)) {
     throw std::overflow_error("XMemVirtualAlloc reservation size overflows the guest address space");
   }
   const std::uint64_t aligned_bytes = xmem_align_up(bytes, page);
+  std::lock_guard lock(mutex_);
+  if (requested_base.value == 0ULL) {
+    if (xmem_arena_base_ == 0ULL) {
+      throw std::logic_error(
+          "XMemVirtualAlloc with a null base requires a configured guest arena (gap G3); the bridge "
+          "does not invent guest address ranges");
+    }
+    const std::uint64_t arena_base = xmem_arena_allocate_locked(aligned_bytes, page);
+    xmem_reservations_.push_back(XmemReservation{arena_base, aligned_bytes, flags, true});
+    return GuestCpuAddress{arena_base};
+  }
   if (requested_base.value > std::numeric_limits<std::uint64_t>::max() - aligned_bytes) {
     throw std::overflow_error("XMemVirtualAlloc reservation range overflows the guest address space");
   }
   const std::uint64_t end = requested_base.value + aligned_bytes;
-  std::lock_guard lock(mutex_);
+  if (xmem_arena_base_ != 0ULL && requested_base.value < xmem_arena_base_ + xmem_arena_span_ &&
+      xmem_arena_base_ < end) {
+    throw std::invalid_argument("XMemVirtualAlloc reservations cannot overlap the bridge's guest arena");
+  }
   for (const auto& reservation : xmem_reservations_) {
     if (requested_base.value < reservation.base + reservation.bytes && reservation.base < end) {
       throw std::invalid_argument("XMemVirtualAlloc reservation overlaps an existing guest range");
     }
   }
-  xmem_reservations_.push_back(XmemReservation{requested_base.value, aligned_bytes, flags});
+  xmem_reservations_.push_back(XmemReservation{requested_base.value, aligned_bytes, flags, false});
   return requested_base;
 }
 
@@ -757,7 +790,13 @@ void ScarlettRhiBridge::xmem_virtual_free(GuestCpuAddress base, std::uint64_t by
       throw std::logic_error("XMemVirtualFree requires unmapping native physical pages first");
     }
   }
+  const bool arena_owned = it->arena_owned;
+  const std::uint64_t reserved_base = it->base;
+  const std::uint64_t reserved_bytes = it->bytes;
   xmem_reservations_.erase(it);
+  if (arena_owned) {
+    xmem_arena_release_locked(reserved_base, reserved_bytes);
+  }
 }
 
 std::uint32_t ScarlettRhiBridge::xmem_allocate_physical_pages(std::uint64_t bytes) {
@@ -832,7 +871,6 @@ void ScarlettRhiBridge::xmem_map_physical_pages(GuestCpuAddress destination, std
   if (destination.value > std::numeric_limits<std::uint64_t>::max() - bytes) {
     throw std::overflow_error("XMemMapPhysicalPages destination range overflows the guest address space");
   }
-  const std::uint64_t end = destination.value + bytes;
   std::lock_guard lock(mutex_);
   const auto pool_it = xmem_pools_.find(pool);
   if (pool_it == xmem_pools_.end()) {
@@ -842,21 +880,7 @@ void ScarlettRhiBridge::xmem_map_physical_pages(GuestCpuAddress destination, std
       bytes > pool_it->second->bytes - pool_offset_bytes) {
     throw std::out_of_range("XMemMapPhysicalPages range exceeds the committed physical pages");
   }
-  bool inside_reservation = false;
-  for (const auto& reservation : xmem_reservations_) {
-    if (destination.value >= reservation.base && end <= reservation.base + reservation.bytes) {
-      inside_reservation = true;
-      break;
-    }
-  }
-  if (!inside_reservation) {
-    throw std::invalid_argument("XMemMapPhysicalPages destination is not inside a reserved guest range");
-  }
-  for (const auto& mapping : xmem_mappings_) {
-    if (destination.value < mapping.base + mapping.bytes && mapping.base < end) {
-      throw std::invalid_argument("XMemMapPhysicalPages overlaps an existing mapped range");
-    }
-  }
+  check_xmem_mapping_target_locked(destination.value, bytes);
   const auto insert_at = std::find_if(xmem_mappings_.begin(), xmem_mappings_.end(),
                                       [&](const XmemMapping& m) { return m.base > destination.value; });
   xmem_mappings_.insert(insert_at,
@@ -864,18 +888,42 @@ void ScarlettRhiBridge::xmem_map_physical_pages(GuestCpuAddress destination, std
 }
 
 void ScarlettRhiBridge::xmem_unmap_physical_pages(GuestCpuAddress destination, std::uint64_t bytes) {
+  constexpr auto page = XmemPageGeometry::kPhysicalPageBytes;
+  if (bytes == 0ULL || (bytes % page) != 0ULL) {
+    throw std::invalid_argument("XMemUnmapPhysicalPages size must be a nonzero multiple of 64 KiB pages");
+  }
+  if ((destination.value % page) != 0ULL) {
+    throw std::invalid_argument("XMemUnmapPhysicalPages destination must be 64 KiB page aligned");
+  }
+  if (destination.value > std::numeric_limits<std::uint64_t>::max() - bytes) {
+    throw std::overflow_error("XMemUnmapPhysicalPages range overflows the guest address space");
+  }
+  const std::uint64_t end = destination.value + bytes;
   std::lock_guard lock(mutex_);
-  const auto it = std::find_if(xmem_mappings_.begin(), xmem_mappings_.end(),
-                               [&](const XmemMapping& m) {
-                                 return m.base == destination.value && m.bytes == bytes;
-                               });
-  if (it == xmem_mappings_.end()) {
-    throw std::invalid_argument("XMemUnmapPhysicalPages requires an exact previously mapped range");
+  // Validate full coverage before mutating so a rejected unmap leaves the page table untouched.
+  std::uint64_t covered = 0ULL;
+  for (const auto& mapping : xmem_mappings_) {
+    const std::uint64_t mapping_end = mapping.base + mapping.bytes;
+    if (mapping_end <= destination.value || mapping.base >= end) {
+      continue;
+    }
+    if (mapping.base < destination.value || mapping_end > end) {
+      throw std::invalid_argument("XMemUnmapPhysicalPages range must cover whole mapped ranges");
+    }
+    if (mapping.locked_bytes != 0ULL) {
+      throw std::logic_error("XMemUnmapPhysicalPages requires releasing the page lock first");
+    }
+    covered += mapping.bytes;
   }
-  if (it->locked_bytes != 0ULL) {
-    throw std::logic_error("XMemUnmapPhysicalPages requires releasing the page lock first");
+  if (covered != bytes) {
+    throw std::invalid_argument("XMemUnmapPhysicalPages requires the range to be fully mapped");
   }
-  xmem_mappings_.erase(it);
+  xmem_mappings_.erase(std::remove_if(xmem_mappings_.begin(), xmem_mappings_.end(),
+                                      [&](const XmemMapping& m) {
+                                        return m.base >= destination.value &&
+                                               m.base + m.bytes <= end;
+                                      }),
+                       xmem_mappings_.end());
   refresh_xmem_pool_locks_locked();
 }
 
@@ -920,6 +968,66 @@ void ScarlettRhiBridge::refresh_xmem_pool_locks_locked() {
     // Pin under budget pressure: a locked pool's heap chunk becomes ineligible for Evict().
     host_device_.set_buffer_pinned(entry.second->device_buffer, entry.second->locked_bytes > 0ULL);
   }
+}
+
+void ScarlettRhiBridge::check_xmem_mapping_target_locked(std::uint64_t base, std::uint64_t bytes) const {
+  bool inside_reservation = false;
+  for (const auto& reservation : xmem_reservations_) {
+    if (base >= reservation.base && base + bytes <= reservation.base + reservation.bytes) {
+      inside_reservation = true;
+      break;
+    }
+  }
+  if (!inside_reservation) {
+    throw std::invalid_argument("XMem mapping destination is not inside a reserved guest range");
+  }
+  const std::uint64_t end = base + bytes;
+  for (const auto& mapping : xmem_mappings_) {
+    if (base < mapping.base + mapping.bytes && mapping.base < end) {
+      throw std::invalid_argument("XMem mapping overlaps an existing mapped range");
+    }
+  }
+}
+
+std::uint64_t ScarlettRhiBridge::xmem_arena_allocate_locked(std::uint64_t bytes, std::uint64_t alignment) {
+  for (std::size_t i = 0; i < xmem_arena_free_.size(); ++i) {
+    const XmemVaRange range = xmem_arena_free_[i];
+    const std::uint64_t aligned = xmem_align_up(range.base, alignment);
+    if (aligned < range.base) {
+      continue;
+    }
+    const std::uint64_t pad = aligned - range.base;
+    if (range.bytes < pad || range.bytes - pad < bytes) {
+      continue;
+    }
+    const std::uint64_t range_end = range.base + range.bytes;
+    const std::uint64_t allocation_end = aligned + bytes;
+    xmem_arena_free_.erase(xmem_arena_free_.begin() + static_cast<std::ptrdiff_t>(i));
+    if (pad > 0ULL) {
+      xmem_arena_free_.push_back(XmemVaRange{range.base, pad});
+    }
+    if (allocation_end < range_end) {
+      xmem_arena_free_.push_back(XmemVaRange{allocation_end, range_end - allocation_end});
+    }
+    return aligned;
+  }
+  throw std::bad_alloc();
+}
+
+void ScarlettRhiBridge::xmem_arena_release_locked(std::uint64_t base, std::uint64_t bytes) {
+  xmem_arena_free_.push_back(XmemVaRange{base, bytes});
+  std::sort(xmem_arena_free_.begin(), xmem_arena_free_.end(),
+            [](const XmemVaRange& a, const XmemVaRange& b) { return a.base < b.base; });
+  std::vector<XmemVaRange> merged;
+  merged.reserve(xmem_arena_free_.size());
+  for (const auto& range : xmem_arena_free_) {
+    if (!merged.empty() && merged.back().base + merged.back().bytes == range.base) {
+      merged.back().bytes += range.bytes;
+    } else {
+      merged.push_back(range);
+    }
+  }
+  xmem_arena_free_ = std::move(merged);
 }
 
 void ScarlettRhiBridge::xmem_lock_pages(GuestCpuAddress base, std::uint64_t bytes) {
