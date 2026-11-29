@@ -14,6 +14,11 @@ enum class Adapter {
     Warp,
 };
 
+enum class TextureUsage {
+    Sampled,
+    RenderTarget,
+};
+
 class Device {
     struct State;
 
@@ -63,9 +68,15 @@ public:
         const Buffer& source, std::size_t offset, std::size_t bytes) const;
 
     // One RGBA8 UNORM subresource. Transfers use tightly packed CPU rows.
-    [[nodiscard]] Texture2D create_rgba8_texture(std::uint32_t width, std::uint32_t height) const;
+    [[nodiscard]] Texture2D create_rgba8_texture(
+        std::uint32_t width, std::uint32_t height, TextureUsage usage = TextureUsage::Sampled) const;
     void upload(const Texture2D& destination, std::span<const std::byte> pixels) const;
     [[nodiscard]] std::vector<std::byte> readback(const Texture2D& source) const;
+
+    // Enqueue a shader blit between distinct, equally sized textures. Destination requires
+    // RenderTarget usage. Transfers submitted afterward on this device observe the result.
+    void blit(const Texture2D& source, const Texture2D& destination) const;
+    void wait_idle() const;
 
 private:
     [[nodiscard]] const Buffer::Resource& check_range(
