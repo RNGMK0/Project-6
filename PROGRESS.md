@@ -66,12 +66,16 @@ hardware.
 - Typed replay also submits a BC1 shader resource view through the native
   fullscreen draw. WARP and RTX GPU validation passed. All 240 decoded RGBA8
   pixels matched the authored interior colors and untouched white blocks.
+- BC1 uploads, readbacks, and copies now select a mip explicitly. WARP and RTX
+  passed GPU validation for a padded 6×10 mip edge, 1×2 and 1×1 tail mips, and
+  copies between distinct mips of the same resource. The test checks all ten
+  subresources byte-for-byte. All ten CTest cases passed.
 
 ## Backlog
 
 | Priority | Work | Acceptance evidence |
 | --- | --- | --- |
-| 3 | Add mip-specific BC1 transfers. | Check per-mip footprints, block-rounded edge copies, small tail mips, and independent subresource contents on WARP and RTX. |
+| 3 | Replay mip-specific BC1 operations. | Track initialization per mip and verify ordered packed captures without losing subresource identity. |
 | 3 | Capture the remaining BC1 parameters. | Resolve the observed 66×66 copy’s source mip extent and layout before reproducing it. |
 | 3 | Decode the verified title's tiled texture and graphics command contracts. | Record the exact resource layout, subresource data and command lifetimes, then compare a decoded texture with a linear reference. |
 | 3 | Build the guest-facing graphics adapter and shader translation path. | Run an original fixture through guest input, host command recording, and pixel readback. |

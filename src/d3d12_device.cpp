@@ -10,7 +10,9 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -34,6 +36,15 @@ struct FormatInfo {
     std::uint32_t block_extent = 1;
 };
 
+struct TextureSubresource {
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    UINT width{};
+    UINT height{};
+    UINT rows{};
+    std::size_t row_bytes{};
+    std::size_t staging_bytes{};
+};
+
 FormatInfo describe_texture_format(TextureFormat format) {
     switch (format) {
     case TextureFormat::Rgba8Unorm: return {DXGI_FORMAT_R8G8B8A8_UNORM, 4};
@@ -48,6 +59,10 @@ FormatInfo describe_texture_format(TextureFormat format) {
 bool fits(TextureRegion2D region, std::uint32_t width, std::uint32_t height) {
     return region.width && region.height && region.x <= width && region.y <= height &&
         region.width <= width - region.x && region.height <= height - region.y;
+}
+
+UINT blocks_for(UINT pixels, UINT block_extent) {
+    return (pixels + block_extent - 1) / block_extent;
 }
 
 void check(HRESULT status, const char* operation) {
@@ -101,10 +116,11 @@ ComPtr<IDXGIAdapter1> select_adapter(Adapter adapter) {
 }
 
 D3D12_RESOURCE_BARRIER transition(
-    ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+    ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after,
+    UINT subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) {
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+    barrier.Transition = {resource, subresource, before, after};
     return barrier;
 }
 
@@ -270,8 +286,8 @@ struct BlitPipeline {
             timestamps->begin(*list, index);
         }
         const std::array before{
-            transition(source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-            transition(target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET),
+            transition(source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, 0),
+            transition(target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET, 0),
         };
         list->ResourceBarrier(static_cast<UINT>(before.size()), before.data());
         ID3D12DescriptorHeap* heaps[] = {descriptors.resource_heap()};
@@ -286,8 +302,8 @@ struct BlitPipeline {
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         list->DrawInstanced(3, 1, 0, 0);
         const std::array after{
-            transition(source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
-            transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON),
+            transition(source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON, 0),
+            transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON, 0),
         };
         list->ResourceBarrier(static_cast<UINT>(after.size()), after.data());
         if (timestamps) {
@@ -510,9 +526,10 @@ struct Device::State {
     template <typename Record>
     void submit_copy(const ComPtr<ID3D12Resource>& resource, const ComPtr<ID3D12Resource>& staging,
                      D3D12_RESOURCE_STATES copy_state, Record record,
-                     CopyCompletion completion = CopyCompletion::Completed) {
+                     CopyCompletion completion = CopyCompletion::Completed,
+                     UINT subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) {
         submit_transfer(resource, staging, [&](ID3D12GraphicsCommandList* list) {
-            auto barrier = transition(resource.Get(), D3D12_RESOURCE_STATE_COMMON, copy_state);
+            auto barrier = transition(resource.Get(), D3D12_RESOURCE_STATE_COMMON, copy_state, subresource);
             list->ResourceBarrier(1, &barrier);
             record(list);
             std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
@@ -581,12 +598,12 @@ struct Device::State {
     }
 
     void copy_texture(const ComPtr<ID3D12Resource>& texture, const ComPtr<ID3D12Resource>& staging,
-                      const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint, D3D12_RESOURCE_STATES copy_state,
+                      UINT mip, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint, D3D12_RESOURCE_STATES copy_state,
                       CopyCompletion completion = CopyCompletion::Completed) {
         D3D12_TEXTURE_COPY_LOCATION image{};
         image.pResource = texture.Get();
         image.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        image.SubresourceIndex = 0;
+        image.SubresourceIndex = mip;
         D3D12_TEXTURE_COPY_LOCATION linear{};
         linear.pResource = staging.Get();
         linear.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -594,23 +611,26 @@ struct Device::State {
         const bool upload = copy_state == D3D12_RESOURCE_STATE_COPY_DEST;
         submit_copy(texture, staging, copy_state, [&](ID3D12GraphicsCommandList* list) {
             list->CopyTextureRegion(upload ? &image : &linear, 0, 0, 0, upload ? &linear : &image, nullptr);
-        }, completion);
+        }, completion, mip);
     }
 
     void copy_texture_region(
-        const ComPtr<ID3D12Resource>& source, TextureRegion2D region,
-        const ComPtr<ID3D12Resource>& destination, UINT destination_x, UINT destination_y) {
+        const ComPtr<ID3D12Resource>& source, UINT source_mip, TextureRegion2D region,
+        const ComPtr<ID3D12Resource>& destination, UINT destination_mip, UINT destination_x, UINT destination_y) {
         submit_transfer(source, destination, [&](ID3D12GraphicsCommandList* list) {
             std::array barriers{
-                transition(source.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                transition(destination.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(source.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE, source_mip),
+                transition(destination.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+                           destination_mip),
             };
             D3D12_TEXTURE_COPY_LOCATION from{};
             from.pResource = source.Get();
             from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            from.SubresourceIndex = source_mip;
             D3D12_TEXTURE_COPY_LOCATION to{};
             to.pResource = destination.Get();
             to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            to.SubresourceIndex = destination_mip;
             const D3D12_BOX box{region.x, region.y, 0, region.x + region.width, region.y + region.height, 1};
             list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
             list->CopyTextureRegion(&to, destination_x, destination_y, 0, &from, &box);
@@ -631,10 +651,7 @@ struct Device::Buffer::Resource {
 struct Device::Texture2D::Resource {
     std::shared_ptr<State> owner;
     ComPtr<ID3D12Resource> texture;
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
-    UINT rows{};
-    std::size_t row_bytes{};
-    std::size_t staging_bytes{};
+    std::vector<TextureSubresource> mips;
     TextureUsage usage{};
     TextureFormat format{};
 };
@@ -790,23 +807,27 @@ Device::Texture2D Device::create_rgba8_texture(
 }
 
 Device::Texture2D Device::create_texture2d(
-    std::uint32_t width, std::uint32_t height, TextureFormat format, TextureUsage usage) const {
+    std::uint32_t width, std::uint32_t height, TextureFormat format, TextureUsage usage,
+    std::uint32_t mip_levels) const {
     constexpr auto max_dimension = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
     if (width == 0 || height == 0 || width > max_dimension || height > max_dimension) {
         throw std::invalid_argument("Texture dimensions exceed the D3D12 limits");
+    }
+    const auto max_mips = static_cast<std::uint32_t>(std::bit_width(std::max(width, height)));
+    if (mip_levels == 0 || mip_levels > max_mips) {
+        throw std::invalid_argument("Texture mip count must fit its base extent");
     }
     const auto format_info = describe_texture_format(format);
     const auto block = format_info.block_extent;
     if (width % block || height % block || (block > 1 && usage != TextureUsage::Sampled)) {
         throw std::invalid_argument("BC1 textures require block-aligned dimensions and sampled usage");
     }
-    const auto block_rows = height / block;
     D3D12_RESOURCE_DESC desc{};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     desc.Width = width;
     desc.Height = height;
     desc.DepthOrArraySize = 1;
-    desc.MipLevels = 1;
+    desc.MipLevels = static_cast<UINT16>(mip_levels);
     desc.Format = format_info.native;
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
@@ -814,20 +835,28 @@ Device::Texture2D Device::create_texture2d(
                                                       : D3D12_RESOURCE_FLAG_NONE;
 
     auto resource = std::make_unique<Texture2D::Resource>();
-    UINT64 row_bytes = 0;
-    UINT64 staging_bytes = 0;
-    state_->device->GetCopyableFootprints(
-        &desc, 0, 1, 0, &resource->footprint, &resource->rows, &row_bytes, &staging_bytes);
-    if (resource->rows != block_rows || row_bytes != width / block * format_info.bytes_per_block ||
-        row_bytes > std::numeric_limits<std::size_t>::max() / block_rows ||
-        staging_bytes == 0 || staging_bytes == UINT64_MAX ||
-        staging_bytes > std::numeric_limits<std::size_t>::max()) {
-        throw std::runtime_error("D3D12 returned an invalid texture footprint");
+    resource->mips.resize(mip_levels);
+    for (UINT mip = 0; mip < mip_levels; ++mip) {
+        auto& layout = resource->mips[mip];
+        layout.width = std::max(1u, width >> mip);
+        layout.height = std::max(1u, height >> mip);
+        const auto block_rows = blocks_for(layout.height, block);
+        UINT64 row_bytes = 0;
+        UINT64 staging_bytes = 0;
+        state_->device->GetCopyableFootprints(
+            &desc, mip, 1, 0, &layout.footprint, &layout.rows, &row_bytes, &staging_bytes);
+        if (layout.rows != block_rows ||
+            row_bytes != blocks_for(layout.width, block) * format_info.bytes_per_block ||
+            row_bytes > std::numeric_limits<std::size_t>::max() / block_rows ||
+            staging_bytes == 0 || staging_bytes == UINT64_MAX ||
+            staging_bytes > std::numeric_limits<std::size_t>::max()) {
+            throw std::runtime_error("D3D12 returned an invalid texture mip footprint");
+        }
+        layout.row_bytes = static_cast<std::size_t>(row_bytes);
+        layout.staging_bytes = static_cast<std::size_t>(staging_bytes);
     }
     resource->owner = state_;
     resource->texture = state_->allocate(desc, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
-    resource->row_bytes = static_cast<std::size_t>(row_bytes);
-    resource->staging_bytes = static_cast<std::size_t>(staging_bytes);
     resource->usage = usage;
     resource->format = format;
     return Texture2D(std::move(resource));
@@ -840,12 +869,13 @@ const Device::Texture2D::Resource& Device::check_texture(const Texture2D& textur
     return *texture.resource_;
 }
 
-void Device::upload(const Texture2D& destination, std::span<const std::byte> pixels) const {
+void Device::upload(const Texture2D& destination, std::span<const std::byte> pixels, std::uint32_t mip) const {
     const auto& texture = check_texture(destination);
-    if (pixels.size() != texture.rows * texture.row_bytes) {
+    const auto& layout = texture.mips.at(mip);
+    if (pixels.size() != layout.rows * layout.row_bytes) {
         throw std::invalid_argument("Tightly packed texture upload size must match the dimensions and format");
     }
-    upload_texture_rows(texture, pixels.data(), texture.row_bytes, true);
+    upload_texture_rows(texture, pixels.data(), layout.row_bytes, true, mip);
 }
 
 void Device::upload(const Texture2D& destination, const LinearRgba8View& pixels) const {
@@ -861,43 +891,46 @@ void Device::upload_texture(const Texture2D::Resource& texture, const LinearRgba
     if (texture.format != TextureFormat::Rgba8Unorm && texture.format != TextureFormat::Rgba8Srgb) {
         throw std::invalid_argument("A linear RGBA8 view requires an RGBA8 destination format");
     }
-    if (pixels.width() != texture.footprint.Footprint.Width || pixels.height() != texture.rows) {
+    const auto& base = texture.mips.front();
+    if (pixels.width() != base.width || pixels.height() != base.height) {
         throw std::invalid_argument("RGBA8 upload source dimensions must match the destination");
     }
-    upload_texture_rows(texture, pixels.row(0).data(), pixels.row_pitch(), synchronous);
+    upload_texture_rows(texture, pixels.row(0).data(), pixels.row_pitch(), synchronous, 0);
 }
 
 void Device::upload_texture_rows(const Texture2D::Resource& texture, const std::byte* pixels,
-                                 std::size_t source_pitch, bool synchronous) const {
+                                 std::size_t source_pitch, bool synchronous, std::uint32_t mip) const {
+    const auto& layout = texture.mips[mip];
     const auto staging = state_->allocate_buffer(
-        texture.staging_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        layout.staging_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
     const D3D12_RANGE no_reads{0, 0};
     void* mapped = nullptr;
     check(staging->Map(0, &no_reads, &mapped), "Map texture upload buffer");
-    auto* rows = static_cast<std::byte*>(mapped) + static_cast<std::size_t>(texture.footprint.Offset);
-    const std::size_t pitch = texture.footprint.Footprint.RowPitch;
-    for (UINT row = 0; row < texture.rows; ++row) {
-        std::memcpy(rows + row * pitch, pixels + row * source_pitch, texture.row_bytes);
+    auto* rows = static_cast<std::byte*>(mapped) + static_cast<std::size_t>(layout.footprint.Offset);
+    const std::size_t pitch = layout.footprint.Footprint.RowPitch;
+    for (UINT row = 0; row < layout.rows; ++row) {
+        std::memcpy(rows + row * pitch, pixels + row * source_pitch, layout.row_bytes);
     }
-    const D3D12_RANGE written{0, texture.staging_bytes};
+    const D3D12_RANGE written{0, layout.staging_bytes};
     staging->Unmap(0, &written);
-    state_->copy_texture(texture.texture, staging, texture.footprint, D3D12_RESOURCE_STATE_COPY_DEST,
+    state_->copy_texture(texture.texture, staging, mip, layout.footprint, D3D12_RESOURCE_STATE_COPY_DEST,
                          synchronous ? CopyCompletion::Completed : CopyCompletion::Submitted);
 }
 
-std::vector<std::byte> Device::readback(const Texture2D& source) const {
+std::vector<std::byte> Device::readback(const Texture2D& source, std::uint32_t mip) const {
     const auto& texture = check_texture(source);
-    std::vector<std::byte> pixels(texture.rows * texture.row_bytes);
+    const auto& layout = texture.mips.at(mip);
+    std::vector<std::byte> pixels(layout.rows * layout.row_bytes);
     const auto staging = state_->allocate_buffer(
-        texture.staging_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
-    state_->copy_texture(texture.texture, staging, texture.footprint, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    const D3D12_RANGE read{0, texture.staging_bytes};
+        layout.staging_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    state_->copy_texture(texture.texture, staging, mip, layout.footprint, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    const D3D12_RANGE read{0, layout.staging_bytes};
     void* mapped = nullptr;
     check(staging->Map(0, &read, &mapped), "Map texture readback buffer");
-    const auto* rows = static_cast<const std::byte*>(mapped) + static_cast<std::size_t>(texture.footprint.Offset);
-    const std::size_t pitch = texture.footprint.Footprint.RowPitch;
-    for (UINT row = 0; row < texture.rows; ++row) {
-        std::memcpy(pixels.data() + row * texture.row_bytes, rows + row * pitch, texture.row_bytes);
+    const auto* rows = static_cast<const std::byte*>(mapped) + static_cast<std::size_t>(layout.footprint.Offset);
+    const std::size_t pitch = layout.footprint.Footprint.RowPitch;
+    for (UINT row = 0; row < layout.rows; ++row) {
+        std::memcpy(pixels.data() + row * layout.row_bytes, rows + row * pitch, layout.row_bytes);
     }
     const D3D12_RANGE no_writes{0, 0};
     staging->Unmap(0, &no_writes);
@@ -906,24 +939,27 @@ std::vector<std::byte> Device::readback(const Texture2D& source) const {
 
 void Device::copy_texture_region(const Texture2D& source, TextureRegion2D region,
                                  const Texture2D& destination, std::uint32_t destination_x,
-                                 std::uint32_t destination_y) const {
+                                 std::uint32_t destination_y, std::uint32_t source_mip,
+                                 std::uint32_t destination_mip) const {
     const auto& input = check_texture(source);
     const auto& output = check_texture(destination);
-    if (&input == &output || input.format != output.format) {
-        throw std::invalid_argument("Texture region copy requires distinct textures of the same format");
+    if ((&input == &output && source_mip == destination_mip) || input.format != output.format) {
+        throw std::invalid_argument("Texture region copy requires distinct subresources of the same format");
     }
-    const auto& from = input.footprint.Footprint;
-    const auto& to = output.footprint.Footprint;
+    const auto& from = input.mips.at(source_mip);
+    const auto& to = output.mips.at(destination_mip);
+    const auto block = describe_texture_format(input.format).block_extent;
     const TextureRegion2D target{destination_x, destination_y, region.width, region.height};
-    if (!fits(region, from.Width, from.Height) || !fits(target, to.Width, to.Height)) {
+    if (!fits(region, blocks_for(from.width, block) * block, blocks_for(from.height, block) * block) ||
+        !fits(target, blocks_for(to.width, block) * block, blocks_for(to.height, block) * block)) {
         throw std::out_of_range("Texture copy region lies outside its source or destination");
     }
-    const auto block = describe_texture_format(input.format).block_extent;
     if (region.x % block || region.y % block || region.width % block || region.height % block ||
         destination_x % block || destination_y % block) {
         throw std::invalid_argument("BC1 copy coordinates and extents must be block aligned");
     }
-    state_->copy_texture_region(input.texture, region, output.texture, destination_x, destination_y);
+    state_->copy_texture_region(input.texture, source_mip, region, output.texture, destination_mip,
+                                destination_x, destination_y);
 }
 
 void Device::blit(const Texture2D& source, const Texture2D& destination, const BlitOptions& options) const {
@@ -933,13 +969,13 @@ void Device::blit(const Texture2D& source, const Texture2D& destination, const B
         output.format != TextureFormat::Rgba8Unorm) {
         throw std::invalid_argument("Blit requires an RGBA8 or BC1 UNORM source and an RGBA8 UNORM destination");
     }
-    const auto& from = input.footprint.Footprint;
-    const auto& to = output.footprint.Footprint;
+    const auto& from = input.mips.front();
+    const auto& to = output.mips.front();
     if (&input == &output || output.usage != TextureUsage::RenderTarget ||
-        from.Width != to.Width || from.Height != to.Height) {
+        from.width != to.width || from.height != to.height) {
         throw std::invalid_argument("Blit requires distinct, equally sized textures and a render target destination");
     }
-    state_->blit(input.texture, output.texture, from.Width, from.Height, from.Format, options);
+    state_->blit(input.texture, output.texture, from.width, from.height, from.footprint.Footprint.Format, options);
 }
 
 Device::WindowSurface Device::create_window_surface(void* hwnd, std::uint32_t width, std::uint32_t height) const {
@@ -985,8 +1021,8 @@ PresentStatus Device::present(const WindowSurface& surface, const Texture2D& sou
         throw std::invalid_argument("Present requires the live window on its thread and a sync interval of 0 to 4");
     }
     const auto& input = check_texture(source);
-    if (input.format != TextureFormat::Rgba8Unorm || input.footprint.Footprint.Width != output.width ||
-        input.rows != output.height) {
+    const auto& base = input.mips.front();
+    if (input.format != TextureFormat::Rgba8Unorm || base.width != output.width || base.height != output.height) {
         throw std::invalid_argument("Present requires an RGBA8 UNORM source matching the window surface");
     }
 

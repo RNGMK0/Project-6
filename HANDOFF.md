@@ -52,6 +52,9 @@ blocks, a full copy into a fresh texture, and capture order after release.
 It also samples the BC1 atlas through a native shader view and checks all
 240 RGBA8 output pixels.
 Repeat with `rhi_texture_replay_test.exe --hardware --validate`.
+The transfer suite also verifies explicit mip uploads and readbacks, padded
+BC1 edges, tail blocks, and copies between distinct mips of the same resource
+on WARP and RTX. Use `rhi_transfer_test.exe --hardware --validate`.
 The native window smoke test submitted five frames on hidden WARP and five on
 the visible RTX window. Repeat with
 `rhi_presentation_test --hardware --require-visible --validate`.

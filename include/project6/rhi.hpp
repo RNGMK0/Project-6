@@ -136,23 +136,25 @@ public:
     [[nodiscard]] std::vector<std::byte> readback(
         const Buffer& source, std::size_t offset, std::size_t bytes) const;
 
-    // One 2D subresource. BC1 needs block-aligned dimensions and sampled usage.
+    // BC1 needs a block-aligned base extent and sampled usage.
     // Packed uploads and readbacks use texel rows or BC1 block rows, respectively.
     [[nodiscard]] Texture2D create_texture2d(std::uint32_t width, std::uint32_t height, TextureFormat format,
-                                             TextureUsage usage = TextureUsage::Sampled) const;
+                                             TextureUsage usage = TextureUsage::Sampled,
+                                             std::uint32_t mip_levels = 1) const;
     [[nodiscard]] Texture2D create_rgba8_texture(
         std::uint32_t width, std::uint32_t height, TextureUsage usage = TextureUsage::Sampled) const;
-    void upload(const Texture2D& destination, std::span<const std::byte> pixels) const;
+    void upload(const Texture2D& destination, std::span<const std::byte> pixels, std::uint32_t mip = 0) const;
     void upload(const Texture2D& destination, const LinearRgba8View& pixels) const;
     // Copies the CPU rows into retained staging memory, then submits without waiting for this copy.
     // Later draws and readbacks on this device observe the upload in queue order.
     void enqueue_upload(const Texture2D& destination, const LinearRgba8View& pixels) const;
-    [[nodiscard]] std::vector<std::byte> readback(const Texture2D& source) const;
+    [[nodiscard]] std::vector<std::byte> readback(const Texture2D& source, std::uint32_t mip = 0) const;
 
-    // Copy a region synchronously between separate textures of the same format.
-    // Coordinates are in texels. BC1 origins and extents are aligned to 4x4 blocks.
+    // Copy a region synchronously between distinct subresources of the same format.
+    // Coordinates are in texels. BC1 regions use the block-rounded mip extents.
     void copy_texture_region(const Texture2D& source, TextureRegion2D region, const Texture2D& destination,
-                             std::uint32_t destination_x, std::uint32_t destination_y) const;
+                             std::uint32_t destination_x, std::uint32_t destination_y,
+                             std::uint32_t source_mip = 0, std::uint32_t destination_mip = 0) const;
 
     // Enqueue a shader blit from RGBA8 or BC1 UNORM to a distinct, equally sized RGBA8
     // UNORM render target. Later transfers on this device observe the result.
@@ -171,7 +173,7 @@ private:
     [[nodiscard]] const Texture2D::Resource& check_texture(const Texture2D& texture) const;
     void upload_texture(const Texture2D::Resource& texture, const LinearRgba8View& pixels, bool synchronous) const;
     void upload_texture_rows(const Texture2D::Resource& texture, const std::byte* pixels,
-                             std::size_t pitch, bool synchronous) const;
+                             std::size_t pitch, bool synchronous, std::uint32_t mip) const;
 
     std::shared_ptr<State> state_;
 };
