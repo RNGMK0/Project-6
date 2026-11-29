@@ -115,27 +115,41 @@ hardware.
   guest CPU/GPU/host IDs, `[0x9E1DAC0..+0x9E1DAC8] -> +0x9E1DAD0` linear pool VA
   translation, verified `grcBuffer` (`+0x08`) / 14-byte `grcTexture` (`+0x38..+0x45`)
   decoding, console format fallbacks (`B5G6R5`/`B5G5R5A1`/`R9G9B9E5`/`D+UAV`), explicit
-  transfer direction logging, and fence-deferred retirement. `p6_scarlett_abi_test`
-  passes on WARP and hardware `--validate`.
+  transfer direction logging, and fence-deferred retirement.
+- **`0b7d934` (`project6_shader_container`)**: Added zero-dependency RFC 1951 inflate
+  (`BTYPE=0/1/2`) and zlib Adler-32 verification in [shader_container.cpp](src/shader_container.cpp),
+  implementing runtime `0xDCE7` (`0x000D_DCE7`/`0x0003_DCE7`, matching `0x51189f0`) and
+  `SGD5` unpacking, `XBCH -> FSSM` stage decoding, and `PRIV` (`0xDC 0xE2`, `0x0fa09f0`)
+  compact root signature metadata parsing, plus verified `RenderCtx`/`PRIV`/`0xDCE7` binary
+  offsets in [RHI_FUNCTION_MAP.md](docs/RHI_FUNCTION_MAP.md).
+- **`cc017aa` (`project6_rhi`)**: Added `D32Float` (`DXGI_FORMAT_R32_TYPELESS` + `D32_FLOAT`
+  DSV clear + `R32_FLOAT` SRV), `R32Uint`, `R9G9B9E5SharedExp`, `Device::clear_depth`,
+  `Device::copy_reinterpret` (GPU-buffer bitcast across same-bpp formats), and `ID3D12PipelineLibrary`
+  blit PSO cache export/reload with corrupt-blob fallback. Confirmed live `R9G9B9E5SharedExp`
+  capabilities differ between WARP (`sampled=1, rt=1`) and hardware RTX (`sampled=1, rt=0`).
+- **`16baf13` (`project6_scarlett_abi`)**: Wired Depth+UAV twin allocation/sync
+  (`create_depth_stencil_from_raw` / `sync_depth_uav_twin`), `written_as=42` (`R32_UINT`) ->
+  `read_as=67` (`R9G9B9E5_SHAREDEXP`) GPU reinterpret copies, and `0xDCE7` runtime shader
+  unpack + caching into `ScarlettRhiBridge`, verified on both WARP and hardware `--validate`.
 
 ### Latest clean strict verification (`/W4 /WX /EHsc /GR`)
 
-- `ctest --test-dir build-strict -C Release --output-on-failure`: **14/14 passed** in 0.52 s.
-- Hardware `--validate` on DXGI `NVIDIA GeForce RTX 4090` (PCI `10de:25a2`, LUID `0x12f4f`, 3962 MiB VRAM):
+- `ctest --test-dir build-strict -C Release --output-on-failure`: **14/14 passed** in 0.64 s.
+- Hardware `--validate` on DXGI `NVIDIA GeForce RTX 4090` (PCI `10de:25a2`, subsystem `13b61462`, LUID `0x12f4f`, 3962 MiB VRAM):
   - `rhi_transfer_test.exe --hardware --validate`: passed, 0 D3D12 validation errors.
   - `rhi_texture_replay_test.exe --hardware --validate`: passed.
   - `rhi_correctness_test.exe --hardware --validate`: passed.
   - `p6_scarlett_abi_test.exe --hardware --validate`: passed.
-  - `rhi_presentation_test.exe --hardware --validate`: exited 0 (`submitted=0, occluded=5` under non-interactive display state; `--require-visible` exited 1 for the same occluded reason).
-  - `rhi_blit_stress.exe --hardware 120 16 --gpu-timing`: passed 1,920 1080p blits in 230.721 ms (`p50=1.937 ms`, `p95=1.984 ms`, `mean 103.735 us/blit`, `usage=29,126,656` / `budget=3,531,289,396` B, all 16,588,800 readback bytes verified).
+  - `rhi_presentation_test.exe --hardware --validate` *(prior commit check; unchanged since `e46e8f0`)*: exited 0 (`submitted=0, occluded=5` under non-interactive display state; `--require-visible` exited 1 for the same occluded reason).
+  - `rhi_blit_stress.exe --hardware 120 16 --gpu-timing`: passed 1,920 1080p blits in 283.637 ms (`6769.228` blits/s, queue `p50=2.423 ms`, `p95=2.659 ms`, `mean 114.048 us/blit`, `usage=29,126,656` / `budget=3,531,289,396` B, all 16,588,800 readback bytes verified).
 
 ## Backlog
 
 | Priority | Work | Acceptance evidence |
 | --- | --- | --- |
 | 1 | Replace RAGE `sga`/`grc` init, resource, view, PSO, command, barrier, and present entry points in an opt-in DLL/hook harness locked to `0x6af783d4`. | Hooked subsystems (`0x2478440`, `0x006dc20`, `0x193de10`, `0x501f530`, `0x0fa09f0`, `0x2479760`, `0x247fd30`, `0x032520`, `0x4dbce00`, `0x2481e90`) redirect to `ScarlettRhiBridge` + `project6::rhi` without modifying game binaries on disk. |
-| 2 | Implement runtime shader translation (`FSSM` / `XDAT` / `SGD5` `0x000DDCE7` -> DXIL Wave32 PC containers + `ID3D12PipelineLibrary` PSO disk cache). | Inflate `0xDCE7` blobs, normalize console root sigs (`PRIV` / `RTS0`), verify `PSV0` & Wave32 compatibility on RTX, cache compiled PSOs without startup stalls. |
-| 3 | Add Depth+UAV twin synchronization, format-reinterpretation alias copies (`written_as=42 read_as=67`), and async copy-queue staging ring. | Synthetic RHI tests exercise DSV/UAV twin copies, `R32_TYPELESS <-> R9G9B9E5` alias copies, and overlapped async copy uploads under `--hardware --validate`. |
+| 2 | Decode remaining compact `PRIV` (`0x55ac630`) root-parameter payload & inline descriptor slots (`[buf+0x38]`) + Wave64→Wave32 shader lowering for pre-compiled `FSSM`/`FSPX` passes. | Reconstruct full `D3D12_ROOT_SIGNATURE_DESC` from synthetic `PRIV` bytes and verify lowered PC DXIL PSO creation + cached `ID3D12PipelineLibrary` execution on RTX. |
+| 3 | Add dedicated async `D3D12_COMMAND_LIST_TYPE_COPY` staging ring with cross-queue fences & bounded 4 GB VRAM eviction budget. | Synthetic streaming stress test overlaps copy-queue detile uploads with graphics blits under `--hardware --validate`. |
 | 4 | Exercise live target-title startup, streaming, visible 1080p presentation, and performance profiling (including future DLSS SR / Frame Generation hookability). | Repeatable 1080p route on target PC showing correct textures, frame-time percentiles, VRAM <= 4 GB, and `rhi_presentation_test --hardware --require-visible --validate` submitting visible frames. |
 
 ## Reference evidence
