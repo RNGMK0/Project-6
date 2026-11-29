@@ -15,6 +15,15 @@ enum class Adapter {
     Warp,
 };
 
+struct AdapterInfo {
+    std::wstring name;
+    std::uint32_t vendor_id;
+    std::uint32_t device_id;
+    std::uint32_t subsystem_id;
+    std::uint64_t luid;
+    std::uint64_t dedicated_video_memory;
+};
+
 enum class TextureUsage {
     Sampled,
     RenderTarget,
@@ -64,6 +73,7 @@ public:
     Device& operator=(const Device&) = delete;
 
     [[nodiscard]] std::wstring adapter_name() const;
+    [[nodiscard]] const AdapterInfo& adapter_info() const noexcept;
     // Fresh buffers have unspecified contents until initialized by upload().
     [[nodiscard]] Buffer create_buffer(std::size_t bytes) const;
 

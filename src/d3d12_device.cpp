@@ -270,7 +270,7 @@ private:
 } // namespace
 
 struct Device::State {
-    std::wstring name;
+    AdapterInfo adapter_info;
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12CommandAllocator> allocator;
@@ -289,7 +289,10 @@ struct Device::State {
         const auto adapter = select_adapter(kind);
         DXGI_ADAPTER_DESC1 desc{};
         check(adapter->GetDesc1(&desc), "GetDesc1");
-        name = desc.Description;
+        const auto luid = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(desc.AdapterLuid.HighPart)) << 32) |
+                          desc.AdapterLuid.LowPart;
+        adapter_info = {desc.Description, desc.VendorId, desc.DeviceId, desc.SubSysId, luid,
+                        desc.DedicatedVideoMemory};
         check(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf())),
               "D3D12CreateDevice");
 
@@ -499,7 +502,11 @@ Device::Device(Adapter adapter) : state_(std::make_shared<State>(adapter)) {}
 Device::~Device() = default;
 
 std::wstring Device::adapter_name() const {
-    return state_->name;
+    return state_->adapter_info.name;
+}
+
+const AdapterInfo& Device::adapter_info() const noexcept {
+    return state_->adapter_info;
 }
 
 Device::Buffer Device::create_buffer(std::size_t bytes) const {

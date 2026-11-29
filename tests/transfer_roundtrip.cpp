@@ -151,8 +151,11 @@ void verify(project6::rhi::Adapter adapter) {
     }
     verify_texture(device, other);
     verify_blits(device, other);
+    const auto& info = device.adapter_info();
     std::wcout << L"Verified transfers and four textured draws with descriptor and constant reuse on "
-               << device.adapter_name() << L'\n';
+               << info.name << L" (PCI " << std::hex << info.vendor_id << L':' << info.device_id
+               << L", subsystem " << info.subsystem_id << L", LUID 0x" << info.luid << std::dec
+               << L", dedicated VRAM " << info.dedicated_video_memory / (1024 * 1024) << L" MiB)\n";
 }
 
 } // namespace

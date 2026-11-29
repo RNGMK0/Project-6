@@ -18,8 +18,10 @@ ctest --test-dir build -C Release --output-on-failure
 The upstream branch stopped after changing the blit declaration. The backend,
 portable CTest target, and four-draw pixel checks now pass on Windows Release.
 The mapped constant ring shares the direct-queue fence with each descriptor table
-and command allocator. WARP and hardware draws match every expected byte. Confirm
-the hardware adapter's PCI identity before recording it as an RTX 3050 result.
+and command allocator. WARP and RTX 3050 Laptop draws match every expected byte.
+The hardware run reported PCI `10DE:25A2`, subsystem `13B61462`, and 3962 MiB
+of dedicated memory through DXGI. The NVIDIA driver was `610.78`. DXGI displays
+the locally configured `NVIDIA GeForce RTX 4090` nickname.
 The blit now uses the host-neutral descriptor table translator. Its Windows
 test deserializes the layout and creates a native root signature on WARP.
 
@@ -33,4 +35,4 @@ material, game files, and extracts outside the repository.
 
 The active local checkout is `D:\Project 6\rhi` on `codex/rhi-continuation`,
 based on `rhi-constant-upload` at `7ded38c`. Use the backlog to continue with
-the PE import inventory, additional descriptor execution, and target adapter identity.
+the PE import inventory and additional descriptor execution.
