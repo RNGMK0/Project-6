@@ -36,7 +36,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
-        const auto inventory = project6::inspection::inventory_shader_container(read_container(argv[1]));
+        const auto bytes = read_container(argv[1]);
+        const auto inventory = project6::inspection::inventory_shader_container(bytes);
         std::cout << "DXBC " << inventory.major_version << '.' << inventory.minor_version
                   << " bytes=" << inventory.size_bytes << " parts=" << inventory.parts.size() << '\n';
         for (const auto& part : inventory.parts) {
@@ -53,8 +54,37 @@ int main(int argc, char** argv) {
                 if (program.dxil) {
                     std::cout << " bitcode_bytes=" << program.dxil->size_bytes;
                 }
+                if (program.xbox) {
+                    std::cout << " xdat=" << (program.xbox->has_xdat ? program.xbox->xdat_entry_kinds.size() : 0)
+                              << " xbop=" << (program.xbox->has_xbop ? 1 : 0);
+                    if (program.xbox->xbch_unpacked_bytes) {
+                        std::cout << " xbch_unpacked=" << *program.xbox->xbch_unpacked_bytes;
+                    }
+                }
+            }
+            if (part.root_signature) {
+                std::cout << " rts_v=" << part.root_signature->version
+                          << " params=" << part.root_signature->parameters.size()
+                          << " samplers=" << part.root_signature->static_sampler_count
+                          << " flags=0x" << std::hex << part.root_signature->flags << std::dec;
+            }
+            if (part.signature) {
+                std::cout << " elements=" << part.signature->element_count;
+            }
+            if (part.psv) {
+                std::cout << " psv_stage=" << static_cast<unsigned>(part.psv->shader_stage)
+                          << " rt=" << part.psv->runtime_info_size
+                          << " bindings=" << part.psv->bindings.size();
+            }
+            if (part.fspx) {
+                std::cout << " fspx_entries=" << part.fspx->entry_count
+                          << " code_bytes=" << part.fspx->code_bytes;
             }
             std::cout << '\n';
+        }
+        const auto sgd5 = project6::inspection::scan_sgd5_envelopes(bytes);
+        if (!sgd5.empty()) {
+            std::cout << "SGD5 records=" << sgd5.size() << '\n';
         }
         return std::cout ? 0 : 1;
     } catch (const std::exception& error) {

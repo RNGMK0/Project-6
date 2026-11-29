@@ -189,6 +189,119 @@ void verify_malformed_programs() {
     expect_error(make_container({{"DXIL", modern}}), "DXIL bitcode range lies outside the program");
 }
 
+void verify_extended_parts_and_sgd5() {
+    // 1. DXBC container with PSV0 (rt_size=52 matching dxc 10.0.26100), RTS0 v2, ISG1, OSG1.
+    Bytes isg1_body(8 + 32, std::byte{0});
+    put_word(isg1_body, 0, 1);
+    put_word(isg1_body, 4, 8);
+
+    Bytes psv0_body(4 + 52 + 8 + 24, std::byte{0});
+    put_word(psv0_body, 0, 52);
+    psv0_body[4 + 24] = std::byte{5}; // Compute
+    put_word(psv0_body, 4 + 36, 8);
+    put_word(psv0_body, 4 + 40, 8);
+    put_word(psv0_body, 4 + 44, 1);
+    put_word(psv0_body, 4 + 52, 1);       // res_count = 1
+    put_word(psv0_body, 4 + 52 + 4, 24);  // stride = 24
+    put_word(psv0_body, 4 + 52 + 8, 4);   // kind = 4 (raw SRV)
+    put_word(psv0_body, 4 + 52 + 16, 2);  // t2
+    put_word(psv0_body, 4 + 52 + 20, 2);
+
+    // RTS0 v2: 1 CBV param (b0) + 1 descriptor table (SRV x2) + 1 static sampler.
+    // Header(24) + 2 params(24) + cbv(12) + table_hdr(8) + range(24) + sampler(52) = 144.
+    Bytes rts0_body(144, std::byte{0});
+    put_word(rts0_body, 0, 2);     // version 1.1
+    put_word(rts0_body, 4, 2);     // 2 params
+    put_word(rts0_body, 8, 24);    // param array offset
+    put_word(rts0_body, 12, 1);    // 1 static sampler
+    put_word(rts0_body, 16, 92);   // sampler offset
+    put_word(rts0_body, 20, 1);    // ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+    put_word(rts0_body, 24, 2);    // param 0: CBV
+    put_word(rts0_body, 28, 0);    // visibility ALL
+    put_word(rts0_body, 32, 48);   // payload offset
+    put_word(rts0_body, 36, 0);    // param 1: DescriptorTable
+    put_word(rts0_body, 40, 0);    // visibility ALL
+    put_word(rts0_body, 44, 60);   // payload offset
+    put_word(rts0_body, 48, 3);    // register b3
+    put_word(rts0_body, 52, 1);    // space 1
+    put_word(rts0_body, 60, 1);    // 1 range
+    put_word(rts0_body, 64, 68);   // ranges offset
+    put_word(rts0_body, 68, 0);    // range_type = SRV
+    put_word(rts0_body, 72, 2);    // num_descriptors = 2
+
+    // Xbox DXIL part with XDAT table (0x0a xbop + 0x0d XBCH header) + trailer xbop.
+    Bytes xbox_dxil(0x80, std::byte{0});
+    put_word(xbox_dxil, 0, 0x00000066); // PS 6.6
+    put_word(xbox_dxil, 4, static_cast<std::uint32_t>(xbox_dxil.size() / 4));
+    put_fourcc(xbox_dxil, 8, "DXIL");
+    put_word(xbox_dxil, 12, 0x106);
+    put_word(xbox_dxil, 16, 0x58); // bitcode at 0x60 relative to part start (XDAT sits at 0x18)
+    put_word(xbox_dxil, 20, 4);    // 4-byte bitcode at 0x60..0x64
+    put_fourcc(xbox_dxil, 0x18, "XDAT");
+    put_word(xbox_dxil, 0x1c, 2);  // 2 entries
+    put_word(xbox_dxil, 0x20, 0x24);
+    put_word(xbox_dxil, 0x24, 0x0a); // kind xbop
+    put_word(xbox_dxil, 0x28, 0x3c); // off
+    put_word(xbox_dxil, 0x2c, 4);    // size
+    put_word(xbox_dxil, 0x30, 0x0d); // kind XBCH
+    put_word(xbox_dxil, 0x34, 0x40); // off
+    put_word(xbox_dxil, 0x38, 0x18); // size
+    put_fourcc(xbox_dxil, 0x3c, "xbop");
+    put_fourcc(xbox_dxil, 0x40, "XBCH");
+    put_word(xbox_dxil, 0x44, 3);
+    put_word(xbox_dxil, 0x50, 0x1234); // low32 of unpacked_size
+    put_fourcc(xbox_dxil, 0x68, "xbop");
+
+    const auto c = make_container({
+        {"ISG1", isg1_body},
+        {"PSV0", psv0_body},
+        {"RTS0", rts0_body},
+        {"DXIL", xbox_dxil},
+    });
+    const auto inv = inventory_shader_container(c);
+    require(inv.parts.size() == 4, "Expected 4 parts");
+    require(inv.parts[0].signature && inv.parts[0].signature->element_count == 1,
+            "ISG1 element count mismatch");
+    const auto& psv = inv.parts[1].psv;
+    require(psv && psv->runtime_info_size == 52 && psv->shader_stage == 5 &&
+                psv->compute_threads == std::array<std::uint32_t, 3>{8, 8, 1} &&
+                psv->bindings.size() == 1 && psv->bindings[0].lower_bound == 2,
+            "PSV0 metadata mismatch");
+    const auto& rs = inv.parts[2].root_signature;
+    require(rs && rs->version == 2 && rs->static_sampler_count == 1 && rs->flags == 1 &&
+                rs->parameters.size() == 2 && rs->parameters[0].shader_register == 3 &&
+                rs->parameters[0].register_space == 1 && rs->parameters[1].descriptor_count == 2 &&
+                rs->parameters[1].range_types.size() == 1 && rs->parameters[1].range_types[0] == 0,
+            "RTS0 metadata mismatch");
+    const auto& xprog = inv.parts[3].program;
+    require(xprog && xprog->xbox && xprog->xbox->has_xdat && xprog->xbox->has_xbop &&
+                xprog->xbox->xdat_entry_kinds == std::vector<std::uint32_t>{0x0au, 0x0du} &&
+                xprog->xbox->xbch_unpacked_bytes == 0x1234ULL,
+            "Xbox XDAT/XBCH/xbop metadata mismatch");
+
+    // 2. SGD5 0x000DDCE7 envelope scan (no proprietary payload needed).
+    const std::string name = "VS_Synthetic_00112233_Wrapped";
+    Bytes sgd5(32 + name.size() + 30, std::byte{0});
+    std::size_t cur = 4;
+    put_fourcc(sgd5, 0, "SGD5");
+    sgd5[cur++] = static_cast<std::byte>(name.size() + 1);
+    for (const char ch : name) {
+        sgd5[cur++] = static_cast<std::byte>(ch);
+    }
+    sgd5[cur++] = std::byte{0};    // NUL
+    sgd5[cur++] = std::byte{0x32}; // kind
+    const std::uint32_t n = 12 + 8;
+    put_word(sgd5, cur, n);
+    put_word(sgd5, cur + 4, 0x000DDCE7u);
+    put_word(sgd5, cur + 8, n);
+    put_word(sgd5, cur + 12, 256);
+    sgd5.resize(cur + 16 + 8);
+    const auto recs = project6::inspection::scan_sgd5_envelopes(sgd5);
+    require(recs.size() == 1 && recs[0].name == name && recs[0].kind == 0x32 &&
+                recs[0].packed_payload_bytes == 8 && recs[0].unpacked_size_bytes == 256,
+            "SGD5 envelope record scan mismatch");
+}
+
 } // namespace
 
 int main() {
@@ -196,7 +309,8 @@ int main() {
         verify_inventory();
         verify_malformed_containers();
         verify_malformed_programs();
-        std::cout << "Verified DirectX shader container metadata and malformed-input rejection\n";
+        verify_extended_parts_and_sgd5();
+        std::cout << "Verified DirectX shader container metadata, RTS0/PSV0/ISG1/XDAT/SGD5, and malformed-input rejection\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
