@@ -273,6 +273,7 @@ private:
 
 struct Device::State {
     AdapterInfo adapter_info;
+    ComPtr<IDXGIAdapter1> dxgi_adapter;
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12CommandAllocator> allocator;
@@ -287,15 +288,14 @@ struct Device::State {
     ComPtr<ID3D12Resource> pending_resource;
     ComPtr<ID3D12Resource> pending_staging;
 
-    explicit State(Adapter kind) {
-        const auto adapter = select_adapter(kind);
+    explicit State(Adapter kind) : dxgi_adapter(select_adapter(kind)) {
         DXGI_ADAPTER_DESC1 desc{};
-        check(adapter->GetDesc1(&desc), "GetDesc1");
+        check(dxgi_adapter->GetDesc1(&desc), "GetDesc1");
         const auto luid = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(desc.AdapterLuid.HighPart)) << 32) |
                           desc.AdapterLuid.LowPart;
         adapter_info = {desc.Description, desc.VendorId, desc.DeviceId, desc.SubSysId, luid,
                         desc.DedicatedVideoMemory};
-        check(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf())),
+        check(D3D12CreateDevice(dxgi_adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf())),
               "D3D12CreateDevice");
 
         D3D12_COMMAND_QUEUE_DESC queue_desc{};
@@ -511,6 +511,14 @@ const AdapterInfo& Device::adapter_info() const noexcept {
     return state_->adapter_info;
 }
 
+LocalVideoMemory Device::local_video_memory() const {
+    ComPtr<IDXGIAdapter3> adapter;
+    check(state_->dxgi_adapter.As(&adapter), "Get DXGI video memory interface");
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    check(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info), "Query DXGI local video memory");
+    return {info.Budget, info.CurrentUsage};
+}
+
 void Device::enable_gpu_validation() {
     ComPtr<ID3D12Debug> debug;
     check(D3D12GetDebugInterface(IID_PPV_ARGS(debug.GetAddressOf())), "Get D3D12 Graphics Tools debug layer");
@@ -649,6 +657,15 @@ void Device::upload(const Texture2D& destination, std::span<const std::byte> pix
     if (pixels.size() != texture.rows * texture.row_bytes) {
         throw std::invalid_argument("RGBA8 upload requires exactly width * height * 4 bytes");
     }
+    upload(destination, LinearRgba8View(pixels, texture.footprint.Footprint.Width, texture.rows, 0,
+                                       texture.row_bytes));
+}
+
+void Device::upload(const Texture2D& destination, const LinearRgba8View& pixels) const {
+    const auto& texture = check_texture(destination);
+    if (pixels.width() != texture.footprint.Footprint.Width || pixels.height() != texture.rows) {
+        throw std::invalid_argument("RGBA8 upload source dimensions must match the destination");
+    }
     const auto staging = state_->allocate_buffer(
         texture.staging_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
     const D3D12_RANGE no_reads{0, 0};
@@ -657,7 +674,7 @@ void Device::upload(const Texture2D& destination, std::span<const std::byte> pix
     auto* rows = static_cast<std::byte*>(mapped) + static_cast<std::size_t>(texture.footprint.Offset);
     const std::size_t pitch = texture.footprint.Footprint.RowPitch;
     for (UINT row = 0; row < texture.rows; ++row) {
-        std::memcpy(rows + row * pitch, pixels.data() + row * texture.row_bytes, texture.row_bytes);
+        std::memcpy(rows + row * pitch, pixels.row(row).data(), texture.row_bytes);
     }
     const D3D12_RANGE written{0, texture.staging_bytes};
     staging->Unmap(0, &written);

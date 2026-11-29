@@ -28,6 +28,10 @@ The blit now uses the host-neutral descriptor table translator. Its Windows
 test deserializes the layout and creates a native root signature on WARP.
 A separate WARP dispatch binds an SRV, UAV and sampler and checks 96 output
 bytes. Both the dispatch and transfer tests passed 15 consecutive runs.
+Linear texture uploads now accept bounded padded source rows. All eight CTest
+cases pass. `rhi_blit_stress --hardware 120 16` verified 1,920 synthetic 1080p
+blits per run on the RTX across three runs. See `PROGRESS.md` for timings and
+DXGI memory samples.
 The PE import inventory found five graphics imports in the local x64 image.
 Names and slot locations agree with `dumpbin`. The input hash was unchanged.
 Run `p6_pe_import_inventory <image.exe> --graphics` to repeat the inventory.
@@ -41,5 +45,5 @@ contracts independently. Keep console SDK
 material, game files, and extracts outside the repository.
 
 The active local checkout is `D:\Project 6\rhi` on `codex/rhi-continuation`,
-based on `rhi-constant-upload` at `7ded38c`. Use the backlog to continue with
-additional descriptor execution and the verified guest graphics contracts.
+based on `rhi-constant-upload` at `7ded38c`. Continue with queued texture
+uploads, reusable descriptor bindings, and verified guest graphics contracts.

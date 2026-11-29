@@ -9,8 +9,9 @@ requested byte range, while readback is an explicit request. The backend
 serializes copy submissions, records the resource transitions, and keeps both
 resources alive through the completion fence. This synchronous baseline gives
 future queue and allocator changes a byte-for-byte reference. The texture path
-accepts tightly packed RGBA8 rows and uses the device's copy footprint to
-transfer them between staging memory and a GPU texture.
+accepts tightly packed RGBA8 rows or a checked linear source with its own byte
+offset and row pitch. It copies the pixel rows into the device's staging
+footprint and returns tightly packed rows on readback.
 
 A same-size texture blit records a full-screen draw on the same queue. Each
 draw binds a texture SRV and a CBV for its color multiplier. The backend
@@ -41,6 +42,16 @@ checks on Windows.
 With Windows Graphics Tools installed, add `--validate` to the hardware or
 WARP test to enable GPU-based validation and check the debug log after the queue
 finishes.
+
+To time 120 batches of 16 synthetic 1080p blits on the hardware adapter and
+verify the resulting pixels, run the stress executable in Release mode.
+
+```powershell
+.\build\Release\rhi_blit_stress.exe --hardware 120 16
+```
+
+The output includes CPU enqueue and queue-completion percentiles and two DXGI
+local-memory snapshots. It reports synthetic blit throughput.
 
 ## Validate descriptor notifications
 

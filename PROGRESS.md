@@ -14,7 +14,7 @@ hardware.
   malformed inputs. It found five named graphics imports in the local x64
   image. `dumpbin` confirmed the names and table locations. A before-and-after
   SHA-256 comparison confirmed identical input bytes.
-- MSVC Release and all six CTest cases pass locally. The mapped CBV ring
+- MSVC Release and all eight CTest cases pass locally. The mapped CBV ring
   preserves distinct constants across four WARP draws that reuse two slots.
   The same pixel checks pass natively on the RTX 3050 Laptop GPU (PCI
   `10DE:25A2`, subsystem `13B61462`, NVIDIA driver `610.78`). The DXGI label
@@ -27,13 +27,38 @@ hardware.
 - WARP compute binds an SRV, a structured-buffer UAV, and a separate sampler
   table from the host-neutral layout. The workload matched all 96 output bytes
   across 15 consecutive integrated runs.
+- A bounded RGBA8 subresource view preserves source offsets and pitches. WARP
+  and RTX readback matched rows from a source whose width, offset and pitch
+  exercise different padding from the D3D12 copy footprint. The portable test
+  also passed in MSVC Win32 and checked width-to-byte overflow.
+- The RTX 3050 Laptop completed three synthetic 1080p runs of 1,920 blits each.
+  Each run verified all 16,588,800 readback bytes. For batches of 16, the
+  median queue-completion times were 1.78–2.03 ms and p95 was 2.86–3.33 ms.
+  The two local-memory samples in each run returned 29,122,560 bytes of usage
+  against a 3,531,289,396-byte budget.
 
 ## Backlog
 
 | Priority | Work | Acceptance evidence |
 | --- | --- | --- |
 | 2 | Add reusable fence-retired UAV and sampler bindings to the host adapter. | Execute overlapping dispatches, retire the bindings safely, and compare readback when the same descriptor slots are reused. |
-| 3 | Decode the verified title's texture layout and graphics command contracts. | Compare independent synthetic and authorized local observations against the exact build. |
+| 2 | Queue source texture uploads for streaming. | Validate staging lifetime, successful copies without an immediate CPU fence wait, and ordering with subsequent graphics and readback. |
+| 3 | Decode the verified title's tiled texture and graphics command contracts. | Record the exact resource layout, subresource data and command lifetimes, then compare a decoded texture with a linear reference. |
 | 3 | Build the guest-facing graphics adapter and shader translation path. | Run an original fixture through guest input, host command recording, and pixel readback. |
 | 4 | Exercise target-title rendering, streaming and presentation. | Compare frame captures, including streets, shadows, and textures under streaming pressure. |
 | 4 | Measure stability and performance on the target PC. | Record frame-time percentiles, VRAM budget, CPU and GPU timing, and repeated-run stability. |
+
+## Reference evidence
+
+The pinned renderer map's five graphics import thunks resolve to the named
+IAT slots in the local x64 image. The local GDKX documentation and public
+XG sample describe separate layout and subresource metadata. A real tiled
+fixture still needs its mode, format, mip, array and plane selections, byte
+offsets, and a matching linear reference. Command captures need queue order
+and retirement alongside typed descriptors, constants and resource IDs.
+[Microsoft XG sample](https://learn.microsoft.com/en-us/samples/microsoft/xbox-gdk-samples/xtexconv/)
+
+Existing VIctory logs under `D:\gta 6` include window-reported FPS, process
+memory samples, and render traces. The comparison run needs a repeatable
+1080p gameplay route with build settings, fixed landmarks, and per-present
+frame times.

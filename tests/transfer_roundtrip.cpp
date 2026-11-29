@@ -21,6 +21,7 @@ void expect_error(Operation operation, const char* label) {
 }
 
 void verify_texture(const project6::rhi::Device& device, const project6::rhi::Device& other) {
+    using project6::rhi::LinearRgba8View;
     constexpr std::uint32_t width = 65;
     constexpr std::uint32_t height = 7;
     auto texture = device.create_rgba8_texture(width, height);
@@ -45,9 +46,19 @@ void verify_texture(const project6::rhi::Device& device, const project6::rhi::De
     }
 
     std::reverse(pixels.begin(), pixels.end());
-    device.upload(texture, pixels);
+    constexpr std::size_t source_offset = 19;
+    constexpr std::size_t row_bytes = width * 4;
+    constexpr std::size_t source_pitch = row_bytes + 13;
+    std::vector<std::byte> padded(source_offset + source_pitch * (height - 1) + row_bytes, std::byte{0xed});
+    for (std::size_t row = 0; row < height; ++row) {
+        std::copy_n(pixels.data() + row * row_bytes, row_bytes, padded.data() + source_offset + row * source_pitch);
+    }
+    expect_error<std::invalid_argument>([&] {
+        device.upload(texture, LinearRgba8View(padded, width - 1, height, source_offset, source_pitch));
+    }, "Accepted a differently sized linear subresource");
+    device.upload(texture, LinearRgba8View(padded, width, height, source_offset, source_pitch));
     if (device.readback(texture) != pixels) {
-        throw std::runtime_error("Texture pixels differ after a second upload");
+        throw std::runtime_error("Texture pixels differ after upload from a padded source subresource");
     }
 }
 

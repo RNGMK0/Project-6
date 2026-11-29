@@ -1,5 +1,7 @@
 #pragma once
 
+#include "project6/linear_texture.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -22,6 +24,11 @@ struct AdapterInfo {
     std::uint32_t subsystem_id;
     std::uint64_t luid;
     std::uint64_t dedicated_video_memory;
+};
+
+struct LocalVideoMemory {
+    std::uint64_t budget_bytes;
+    std::uint64_t usage_bytes;
 };
 
 enum class TextureUsage {
@@ -74,6 +81,7 @@ public:
 
     [[nodiscard]] std::wstring adapter_name() const;
     [[nodiscard]] const AdapterInfo& adapter_info() const noexcept;
+    [[nodiscard]] LocalVideoMemory local_video_memory() const;
 
     // Process-wide D3D12 diagnostic mode. Enable before creating any device.
     static void enable_gpu_validation();
@@ -88,10 +96,11 @@ public:
     [[nodiscard]] std::vector<std::byte> readback(
         const Buffer& source, std::size_t offset, std::size_t bytes) const;
 
-    // One RGBA8 UNORM subresource. Transfers use tightly packed CPU rows.
+    // One RGBA8 UNORM subresource. Readbacks return tightly packed CPU rows.
     [[nodiscard]] Texture2D create_rgba8_texture(
         std::uint32_t width, std::uint32_t height, TextureUsage usage = TextureUsage::Sampled) const;
     void upload(const Texture2D& destination, std::span<const std::byte> pixels) const;
+    void upload(const Texture2D& destination, const LinearRgba8View& pixels) const;
     [[nodiscard]] std::vector<std::byte> readback(const Texture2D& source) const;
 
     // Enqueue a shader blit between distinct, equally sized textures. Destination requires

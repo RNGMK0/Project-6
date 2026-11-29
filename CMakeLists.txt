@@ -11,6 +11,10 @@ add_library(project6_constants STATIC src/constant_ring.cpp)
 target_include_directories(project6_constants PUBLIC include)
 target_compile_features(project6_constants PUBLIC cxx_std_20)
 
+add_library(project6_linear_texture STATIC src/linear_texture.cpp)
+target_include_directories(project6_linear_texture PUBLIC include)
+target_compile_features(project6_linear_texture PUBLIC cxx_std_20)
+
 add_library(project6_pe_imports STATIC src/pe_imports.cpp)
 target_include_directories(project6_pe_imports PUBLIC include)
 target_compile_features(project6_pe_imports PUBLIC cxx_std_20)
@@ -31,6 +35,10 @@ if(BUILD_TESTING)
     add_executable(p6_pe_import_test tests/pe_imports.cpp)
     target_link_libraries(p6_pe_import_test PRIVATE project6_pe_imports)
     add_test(NAME rhi.pe_imports COMMAND p6_pe_import_test)
+
+    add_executable(rhi_linear_texture_test tests/linear_texture.cpp)
+    target_link_libraries(rhi_linear_texture_test PRIVATE project6_linear_texture)
+    add_test(NAME rhi.linear_texture COMMAND rhi_linear_texture_test)
 endif()
 
 if(WIN32)
@@ -38,7 +46,8 @@ if(WIN32)
     target_include_directories(project6_rhi PUBLIC include)
     target_compile_features(project6_rhi PUBLIC cxx_std_20)
     target_compile_definitions(project6_rhi PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-    target_link_libraries(project6_rhi PUBLIC project6_descriptors PRIVATE project6_constants d3d12 dxgi d3dcompiler)
+    target_link_libraries(project6_rhi PUBLIC project6_descriptors project6_linear_texture
+                          PRIVATE project6_constants d3d12 dxgi d3dcompiler)
 
     if(BUILD_TESTING)
         add_executable(rhi_root_signature_test tests/d3d12_root_signature.cpp)
@@ -52,7 +61,12 @@ if(WIN32)
         add_executable(rhi_transfer_test tests/transfer_roundtrip.cpp)
         target_link_libraries(rhi_transfer_test PRIVATE project6_rhi)
         add_test(NAME rhi.warp.transfer_roundtrip COMMAND rhi_transfer_test --warp)
+
+        add_executable(rhi_blit_stress tests/blit_stress.cpp)
+        target_link_libraries(rhi_blit_stress PRIVATE project6_rhi)
+        add_test(NAME rhi.warp.blit_stress COMMAND rhi_blit_stress --warp 3 4)
+
         set_tests_properties(rhi.warp.root_signature rhi.warp.descriptor_dispatch
-                             rhi.warp.transfer_roundtrip PROPERTIES TIMEOUT 60)
+                             rhi.warp.transfer_roundtrip rhi.warp.blit_stress PROPERTIES TIMEOUT 60)
     endif()
 endif()
