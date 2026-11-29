@@ -267,6 +267,8 @@ public:
     void touch_resource(const Texture2D& texture) const;
     void touch_resource(const Buffer& buffer) const;
     void set_texture_pinned(const Texture2D& texture, bool pinned) const;
+    void set_buffer_pinned(const Buffer& buffer, bool pinned) const;
+    [[nodiscard]] bool is_buffer_resident(const Buffer& buffer) const;
     void set_texture_first_resident_mip(const Texture2D& texture, std::uint32_t mip) const;
     [[nodiscard]] std::uint32_t texture_first_resident_mip(const Texture2D& texture) const;
     [[nodiscard]] bool is_texture_resident(const Texture2D& texture) const;

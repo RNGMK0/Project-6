@@ -147,6 +147,24 @@ hardware.
   staging fallback, evicts cold heaps under a 2 MiB simulated budget, promotes on reuse with
   byte-exact contents, and checks placed-block reclamation on destruction.
 
+- **XMem UMA adaptation (`project6_scarlett_abi`)**: `ScarlettRhiBridge` gained a typed XMem layer
+  (`xmem_virtual_alloc`/`free`, `xmem_allocate_physical_pages`/`free`, `xmem_map_physical_pages`/
+  `unmap`, `xmem_write_mapped`/`read_mapped`, `xmem_lock_pages`/`unlock_pages`, `xmem_flush_pages`,
+  `xmem_working_set_statistics`, `xmem_trim_to_budget`) in
+  [scarlett_rhi_adapter.hpp](include/project6/scarlett_rhi_adapter.hpp) /
+  [scarlett_rhi_adapter.cpp](src/scarlett_rhi_adapter.cpp). Physical pages are real placed device
+  buffers inside `HeapSuballocator` chunks; guest writes are sliced into the bounded `UPLOAD`
+  staging ring on the dedicated COPY queue; locks pin pools through `MakeResident`; budget pressure
+  uses `trim_vram_to_budget`. `Device` also exposes `set_buffer_pinned`/`is_buffer_resident`.
+  `p6_scarlett_abi_test` now covers reservation overlap/alignment rejection, 64 KiB page granularity,
+  zero-fill, cross-mapping writes, working-set statistics in bytes and pages, page-lock pinning,
+  cold-heap eviction with promotion back to byte-exact contents, and exact suballocator return on
+  free; `--xmem-throughput` measures the staging path (RTX 3050 Laptop `--hardware --validate`:
+  16 MiB in 1.690 ms, 9,468.02 MiB/s, 0 fallbacks; WARP: 7.804 ms, 2,050.23 MiB/s).
+  Unadapted `XMemMapPhysicalPagesScatter`, devkit tools memory and CRT-style `XMemAlloc` are
+  documented gaps in [RAGE_NON_RHI_DEPENDENCIES.md](docs/RAGE_NON_RHI_DEPENDENCIES.md) and rejected
+  explicitly rather than stubbed.
+
 ### Latest clean strict verification (`/W4 /WX /EHsc /GR`)
 
 - Fresh configure + Release build from scratch in a clean directory with `/W4 /WX /EHsc /GR`: succeeded.
@@ -156,7 +174,8 @@ hardware.
   - `rhi_texture_replay_test.exe --hardware --validate`: passed.
   - `rhi_correctness_test.exe --hardware --validate`: passed.
   - `rhi_memory_manager_test.exe --hardware --validate`: passed.
-  - `p6_scarlett_abi_test.exe --hardware --validate`: passed.
+  - `p6_scarlett_abi_test.exe --hardware --validate` (now including the adapted XMem layer): passed, 0 D3D12 validation errors.
+  - `p6_scarlett_abi_test.exe --hardware --validate --xmem-throughput`: 16 MiB staged in 1.690 ms (9,468.02 MiB/s), 0 committed staging fallbacks.
   - `rhi_presentation_test.exe --hardware --hidden --validate`: passed (`submitted=5, occluded=0`; earlier occluded runs were the non-interactive display state, not this path).
   - `rhi_blit_stress.exe --hardware 120 16 --gpu-timing`: passed 1,920 1080p blits in 243.565 ms (`7882.900` blits/s, queue `p50=1.937 ms`, `p95=2.693 ms`, `mean 105.305 us/blit`, `usage=46,039,040` / `budget=3,531,289,396` B, all 16,588,800 readback bytes verified). Milestone H baseline on the same workload was 283.637 ms / `6769.228` blits/s / `114.048` us per blit. The higher usage is the fixed 16 MiB staging ring plus one lazily reserved heap chunk per `HeapKind`.
 
@@ -166,7 +185,7 @@ hardware.
 | --- | --- | --- |
 | 1 | Replace RAGE `sga`/`grc` init, resource, view, PSO, command, barrier, and present entry points in an opt-in DLL/hook harness locked to `0x6af783d4`. | Hooked subsystems (`0x2478440`, `0x006dc20`, `0x193de10`, `0x501f530`, `0x0fa09f0`, `0x2479760`, `0x247fd30`, `0x032520`, `0x4dbce00`, `0x2481e90`) redirect to `ScarlettRhiBridge` + `project6::rhi` without modifying game binaries on disk. |
 | 2 | Decode remaining compact `PRIV` (`0x55ac630`) root-parameter payload & inline descriptor slots (`[buf+0x38]`) + Wave64→Wave32 shader lowering for pre-compiled `FSSM`/`FSPX` passes. | Reconstruct full `D3D12_ROOT_SIGNATURE_DESC` from synthetic `PRIV` bytes and verify lowered PC DXIL PSO creation + cached `ID3D12PipelineLibrary` execution on RTX. |
-| 3 | Route the RAGE `xmem`/UMA shim paths (`XMemVirtualAlloc`/`MapPhysicalPages`/`GetWorkingSetStatistics`) into the Milestone I staging ring, placed heaps, and budget trim, then benchmark against the VIctory reference workload. | `ScarlettRhiBridge` allocations flow through `BoundedStagingRing`/`HeapSuballocator` with no `Xmem*` shadow mirror; transfer-overhead and VRAM headroom measured on RTX 3050 4 GB with GPU validation. |
+| 3 | Extend the adapted XMem layer to the remaining `xmem.dll` gaps (G1 scatter mapping, G2 devkit tools memory, G3 null-address `XMemAlloc`), then drive it from the detoured guest call sites. | Scatter-mapped streamed pages and CRT-style allocations resolve through the same placed/staging/residency machinery, or remain explicitly rejected; measured on RTX 3050 4 GB with GPU validation. |
 | 4 | Exercise live target-title startup, streaming, visible 1080p presentation, and performance profiling (including future DLSS SR / Frame Generation hookability). | Repeatable 1080p route on target PC showing correct textures, frame-time percentiles, VRAM <= 4 GB, and `rhi_presentation_test --hardware --require-visible --validate` submitting visible frames. |
 
 ## Reference evidence

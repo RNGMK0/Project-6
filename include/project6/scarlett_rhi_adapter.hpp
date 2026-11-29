@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <deque>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -188,6 +189,53 @@ struct CachedShaderMetadata {
   project6::inspection::ShaderContainerInventory inventory;
 };
 
+/// Guest page geometry verified from the title's `xmem.dll` call sites: virtual ranges are
+/// reserved on 4 KiB pages, while `XMemAllocatePhysicalPages` derives its page count from
+/// `size >> 16`, i.e. 64 KiB physical pages.
+struct XmemPageGeometry {
+  static constexpr std::uint64_t kVirtualPageBytes = 4096ULL;
+  static constexpr std::uint64_t kPhysicalPageBytes = 65536ULL;
+};
+
+/// Subset of the `XMemVirtualAlloc` allocation types the title uses (`MEM_RESERVE`/`MEM_COMMIT`).
+enum class XmemPageFlags : std::uint32_t {
+  None = 0,
+  Reserve = 1U << 0,
+  Commit = 1U << 1,
+  LargePages = 1U << 2,
+};
+
+constexpr XmemPageFlags operator|(XmemPageFlags a, XmemPageFlags b) noexcept {
+  return static_cast<XmemPageFlags>(static_cast<std::uint32_t>(a) | static_cast<std::uint32_t>(b));
+}
+
+/// Native working-set report for the adapted `XMemGetWorkingSetStatistics` path.
+/// Byte fields are bytes; `*_page_count` fields count 64 KiB physical pages.
+struct XmemWorkingSetStatistics {
+  std::uint64_t reserved_virtual_bytes = 0;
+  std::uint64_t committed_virtual_bytes = 0;
+  std::uint64_t physical_bytes = 0;
+  std::uint64_t resident_physical_bytes = 0;
+  std::uint64_t evicted_physical_bytes = 0;
+  std::uint64_t locked_bytes = 0;
+  std::uint64_t budget_bytes = 0;
+  std::uint64_t local_usage_bytes = 0;
+  std::uint64_t staging_ring_bytes = 0;
+  std::uint64_t staging_used_bytes = 0;
+  std::uint64_t staged_upload_bytes = 0;
+  std::uint64_t staging_fallback_allocations = 0;
+  std::uint64_t copy_queue_submissions = 0;
+  std::uint64_t eviction_count = 0;
+  std::uint64_t promotion_count = 0;
+  std::uint64_t flush_count = 0;
+  std::uint32_t pool_count = 0;
+  std::uint32_t physical_page_count = 0;
+  std::uint32_t resident_page_count = 0;
+  std::uint32_t evicted_page_count = 0;
+  std::uint32_t mapped_range_count = 0;
+  std::uint32_t locked_page_count = 0;
+};
+
 /// Build-locked, opt-in ABI adapter bridging RAGE Scarlett objects onto `project6::rhi::Device`.
 class ScarlettRhiBridge {
  public:
@@ -260,6 +308,52 @@ class ScarlettRhiBridge {
   [[nodiscard]] std::size_t pending_retirement_count() const noexcept;
   [[nodiscard]] std::vector<TransferRecord> transfer_log() const;
 
+  // ---- XMem layer (RAGE unified-memory dependency adaptation) ----
+  // Every operation below is served by the device's real memory manager: physical pages are
+  // device buffers placed through `HeapSuballocator` chunks, CPU-visible writes go through the
+  // bounded `UPLOAD` staging ring on the dedicated COPY queue, residency uses MakeResident/Evict,
+  // and budget pressure uses `Device::trim_vram_to_budget`. No CPU shadow mirror is kept.
+
+  /// Adapts `XMemVirtualAlloc`: reserves guest UMA virtual address space on 4 KiB boundaries.
+  /// Returns the reservation base the caller must keep and pass back to `xmem_virtual_free`.
+  /// An explicit nonzero, page-aligned base is required; the shim has no guest address-space
+  /// allocator, so a null "anywhere" request is rejected instead of inventing a VA range.
+  [[nodiscard]] GuestCpuAddress xmem_virtual_alloc(GuestCpuAddress requested_base,
+                                                   std::uint64_t bytes,
+                                                   XmemPageFlags flags = XmemPageFlags::Reserve);
+  /// Adapts `XMemVirtualFree`: releases a reservation. Live page mappings must be unmapped first.
+  void xmem_virtual_free(GuestCpuAddress base, std::uint64_t bytes = 0ULL);
+
+  /// Adapts `XMemAllocatePhysicalPages`: commits real natively backed 64 KiB pages and returns
+  /// the pool handle the guest keeps for mapping. The pool is zero-filled through the staging ring.
+  [[nodiscard]] std::uint32_t xmem_allocate_physical_pages(std::uint64_t bytes);
+  /// Adapts `XMemFreePhysicalPages`: releases a pool. Pools with live mappings must be unmapped first.
+  void xmem_free_physical_pages(std::uint32_t pool);
+
+  /// Adapts `XMemMapPhysicalPages`: maps committed pages into a reserved guest range at 64 KiB granularity.
+  void xmem_map_physical_pages(GuestCpuAddress destination, std::uint32_t pool,
+                               std::uint64_t pool_offset_bytes, std::uint64_t bytes);
+  /// Adapts `XMemUnmapPhysicalPages`: removes exactly one previously created mapping.
+  void xmem_unmap_physical_pages(GuestCpuAddress destination, std::uint64_t bytes);
+  /// Adapts `XMemMapPhysicalPagesScatter` is not served natively; see RAGE_NON_RHI_DEPENDENCIES.md.
+
+  /// Writes guest bytes into mapped pages through the bounded staging ring (COPY queue, fenced).
+  void xmem_write_mapped(GuestCpuAddress destination, std::span<const std::byte> bytes);
+  /// Reads mapped pages back after the device observes any outstanding copy of that resource.
+  [[nodiscard]] std::vector<std::byte> xmem_read_mapped(GuestCpuAddress source, std::size_t bytes);
+
+  /// Page-lock helpers: locked pools are pinned so budget trimming cannot evict their heap chunk.
+  void xmem_lock_pages(GuestCpuAddress base, std::uint64_t bytes);
+  void xmem_unlock_pages(GuestCpuAddress base, std::uint64_t bytes);
+  /// Flushes staged CPU writes for a mapped range. D3D12 has no scoped flush for the persistent
+  /// upload ring, so this waits for the device queues to drain and reports the flushed bytes.
+  void xmem_flush_pages(GuestCpuAddress base, std::uint64_t bytes);
+
+  /// Adapts `XMemGetWorkingSetStatistics` with live native counters instead of devkit tool figures.
+  [[nodiscard]] XmemWorkingSetStatistics xmem_working_set_statistics() const;
+  /// Drives `IDXGIAdapter3` budget pressure handling; returns the number of evicted pageables.
+  std::size_t xmem_trim_to_budget(std::uint64_t target_budget_bytes = 0ULL);
+
  private:
   struct Entry {
     TrackedResourceMetadata meta;
@@ -277,6 +371,30 @@ class ScarlettRhiBridge {
   struct ShaderCacheEntry {
     CachedShaderMetadata metadata;
     std::list<std::uint64_t>::iterator lru_it;
+  };
+  struct XmemReservation {
+    std::uint64_t base = 0;
+    std::uint64_t bytes = 0;
+    XmemPageFlags flags = XmemPageFlags::None;
+  };
+  struct XmemPagePool {
+    XmemPagePool(project6::rhi::Device::Buffer buffer, std::uint64_t bytes_in)
+        : device_buffer(std::move(buffer)), bytes(bytes_in) {}
+    project6::rhi::Device::Buffer device_buffer;
+    std::uint64_t bytes = 0;
+    std::uint64_t locked_bytes = 0;
+  };
+  struct XmemMapping {
+    std::uint64_t base = 0;
+    std::uint64_t bytes = 0;
+    std::uint32_t pool = 0;
+    std::uint64_t pool_offset = 0;
+    std::uint64_t locked_bytes = 0;
+  };
+  struct XmemSegment {
+    std::uint32_t pool = 0;
+    std::uint64_t pool_offset = 0;
+    std::uint64_t bytes = 0;
   };
 
   Entry& require_entry_locked(HostResourceId id);
@@ -298,6 +416,17 @@ class ScarlettRhiBridge {
   std::vector<PendingBarrier> pending_barriers_;
   std::vector<PendingRetirement> pending_retirements_;
   std::deque<TransferRecord> transfers_;
+
+  void resolve_xmem_segments_locked(GuestCpuAddress base, std::uint64_t bytes,
+                                    std::vector<XmemSegment>& out) const;
+  void refresh_xmem_pool_locks_locked();
+
+  std::vector<XmemReservation> xmem_reservations_;
+  std::unordered_map<std::uint32_t, std::unique_ptr<XmemPagePool>> xmem_pools_;
+  std::vector<XmemMapping> xmem_mappings_;
+  std::uint32_t next_xmem_pool_ = 1;
+  std::uint64_t xmem_staged_upload_bytes_ = 0;
+  std::uint64_t xmem_flush_count_ = 0;
 };
 
 }  // namespace project6::scarlett_abi

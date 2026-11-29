@@ -2239,6 +2239,21 @@ void Device::set_texture_pinned(const Texture2D& texture, bool pinned) const {
     state_->residency.set_pinned(tex.vram_id, pinned);
 }
 
+void Device::set_buffer_pinned(const Buffer& buffer, bool pinned) const {
+    if (!buffer.resource_ || buffer.resource_->owner != state_) {
+        throw std::invalid_argument("Buffer does not belong to this RHI device");
+    }
+    state_->residency.set_pinned(buffer.resource_->vram_id, pinned);
+}
+
+bool Device::is_buffer_resident(const Buffer& buffer) const {
+    if (!buffer.resource_ || buffer.resource_->owner != state_) {
+        throw std::invalid_argument("Buffer does not belong to this RHI device");
+    }
+    const auto entry = state_->residency.get(buffer.resource_->vram_id);
+    return !entry.has_value() || entry->resident;
+}
+
 void Device::set_texture_first_resident_mip(const Texture2D& texture, std::uint32_t mip) const {
     const auto& tex = check_texture(texture);
     if (mip >= tex.mips.size()) {

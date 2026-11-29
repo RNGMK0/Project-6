@@ -35,6 +35,8 @@ ctest --test-dir build-strict -C Release --output-on-failure
   - `rhi_correctness_test.exe --hardware --validate`: passed (BGRA8 swizzle, RGBA16F HDR, BC5/BC7, Xbox `Sw4KBS` `BC3` mip-2 resident-clamped blit, `D32Float` depth clear -> `R32Uint` twin, `R32Uint` -> `R9G9B9E5SharedExp` GPU reinterpret blit, and `ID3D12PipelineLibrary` warm PSO cache export/reload).
   - `p6_scarlett_abi_test.exe --hardware --validate`: passed (build-lock, opt-in guard, `0x9E1DAC0..0x9E1DAD0` linear pool VA translation, raw `grcBuffer`/`grcTexture` decode, `Sw4KBS` detile + mip-clamped blit, Depth+UAV twin clear/sync, `written_as=42 -> read_as=67` reinterpret blit, `0xDCE7` runtime shader unpack/cache, fence-deferred retire).
   - `rhi_memory_manager_test.exe --hardware --validate`: passed (256 KiB staging ring across 24 async texture uploads with zero committed fallbacks, cold-heap `Evict` under a 2 MiB simulated budget, `MakeResident` promotion with byte-exact contents, in-flight-upload destruction reclaiming its placed block).
+  - `p6_scarlett_abi_test.exe --hardware --validate`: passed, including the adapted XMem layer (24 reserved guest pages, 18 committed physical pages in 2 one-MiB heap chunks, 39 pages staged through a 256 KiB ring with 0 fallbacks, locked pool resident while a cold 16-page pool was evicted and promoted back byte-exact, suballocated blocks returned exactly on free).
+  - `p6_scarlett_abi_test.exe --hardware --validate --xmem-throughput`: 16 MiB guest range staged in 1.690 ms (`9,468.02 MiB/s`, 0 fallbacks, `staged_bytes=33,554,432`). WARP was 7.804 ms (`2,050.23 MiB/s`).
   - `rhi_blit_stress.exe --hardware 120 16 --gpu-timing`: completed 1,920 1080p blits in 243.565 ms (`7882.900` blits/s, queue `p50=1.937 ms`, `p95=2.693 ms`, mean GPU interval `105.305 us/blit`, local usage `46,039,040` B vs budget `3,531,289,396` B, all `16,588,800` readback bytes verified). The Milestone H baseline on the same workload was 283.637 ms / `6769.228` blits/s / `114.048` us.
   - `rhi_presentation_test.exe --hardware --hidden --validate`: exited 0 (`submitted=5, occluded=0`). `--require-visible` still needs an unlocked interactive desktop session.
 - **Offline inspection verification**:
@@ -53,6 +55,7 @@ ctest --test-dir build-strict -C Release --output-on-failure
 8. `cc017aa` — `feat(rhi): add D32Float depth clear, R9G9B9E5/R32Uint reinterpret copies, and ID3D12PipelineLibrary cache`
 9. `16baf13` — `feat(scarlett_abi): add Depth+UAV twin sync, written_as=42 reinterpret bridge, and 0xDCE7 shader cache`
 10. `d3d1569` — `feat(rhi): add async copy queue, bounded staging ring, placed-heap residency, and VRAM budget trimming`
+11. XMem adaptation — `feat(scarlett_abi): back the XMem layer with the native staging ring, placed heaps, residency and budget trim`
 
 ## Key reverse-engineering findings (target `game_scarlett_master.exe`)
 
@@ -71,8 +74,12 @@ ctest --test-dir build-strict -C Release --output-on-failure
    - Finish decoding compact `PRIV` parameter records inside `0x55ac630` and inline descriptor slots (`[buf+0x38]`, `[0x75DF000..0x75DF048]`).
 2. **Runtime `FSSM`/`FSPX` -> PC DXIL Wave32 Lowering**:
    - Extend the opt-in shader path to convert/lower pre-compiled `FSSM`/`FSPX` shaders (when non-DXIL) or rewrite Wave64 shader masks into Wave32-compatible DXIL for RTX `10de:25a2` and cache via `ID3D12PipelineLibrary`.
-3. **Async Copy Queue & 4 GB VRAM Residency Pool** *(implemented in Milestone I)*:
+3. **XMem UMA Adaptation** *(implemented)*:
+   - `ScarlettRhiBridge::xmem_*` now serves `XMemVirtualAlloc/Free`, `XMemAllocatePhysicalPages`/`FreePhysicalPages`, `XMemMapPhysicalPages`/`Unmap`, CPU read/write behind the UMA pointer, page locks, working-set statistics and budget trim through the native staging ring, placed heaps, residency controller and `trim_vram_to_budget`. Tests and measurements are recorded in [MEMORY_ARCHITECTURE.md](docs/MEMORY_ARCHITECTURE.md) §4.
+   - Remaining gaps (explicit, rejected rather than stubbed): `XMemMapPhysicalPagesScatter` (G1), devkit tools memory (G2), CRT-style `XMemAlloc`/null-address `XMemVirtualAlloc` (G3). See [RAGE_NON_RHI_DEPENDENCIES.md](docs/RAGE_NON_RHI_DEPENDENCIES.md) §2. No VIctory memory/transfer baseline exists in the repo to compare against.
+
+4. **Async Copy Queue & 4 GB VRAM Residency Pool** *(implemented in Milestone I)*:
    - `src/d3d12_device.cpp` now owns a dedicated `D3D12_COMMAND_LIST_TYPE_COPY` queue, a bounded `UPLOAD` staging ring, cross-queue `Queue::Wait` fences, placed-heap suballocation, `MakeResident`/`Evict` residency, and `IDXGIAdapter3` budget trimming (`Device::memory_stats`, `trim_vram_to_budget`, `advance_frame`). Verified on WARP and hardware with GPU-based validation.
    - Remaining follow-up: route the RAGE `xmem`/UMA shim paths through this manager and compare transfer overhead with the VIctory reference workload.
-4. **Visible Interactive Presentation Check**:
+5. **Visible Interactive Presentation Check**:
    - Re-run `.\build-strict\Release\rhi_presentation_test.exe --hardware --require-visible --validate` in an active unlocked desktop session.

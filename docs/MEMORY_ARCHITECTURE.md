@@ -77,3 +77,55 @@ Clean fresh configure and Release build with `/W4 /WX /EHsc /GR`, then:
 - `ctest -C Release`: **15/15 passed** on WARP, including `rhi.warp.memory_manager` (portable ring/suballocator/residency checks plus the device streaming, eviction, promotion and destruction cases).
 - `--hardware --validate` on PCI `10de:25a2` (subsystem `13b61462`, LUID `0x12f4f`, 3962 MiB): transfer, texture replay, correctness, memory manager, Scarlett ABI adapter, and hidden presentation (`submitted=5, occluded=0`) all passed with zero D3D12 validation errors.
 - `rhi_blit_stress --hardware 120 16 --gpu-timing`: 1,920 1080p blits in **243.565 ms** (`7882.900` blits/s, queue `p50=1.937 ms` / `p95=2.693 ms`, mean `105.305 us` per blit), all `16,588,800` readback bytes verified, DXGI local usage `46,039,040 B` against a `3,531,289,396 B` budget. The Milestone H committed baseline for the same workload was `283.637 ms` / `6769.228` blits/s / `114.048 us`; usage grew by the fixed 16 MiB staging ring plus one lazily reserved heap chunk per `HeapKind`.
+
+---
+
+## 4. XMem-Layer Adaptation in `ScarlettRhiBridge` (implemented)
+
+At Milestone I the bridge had no `xmem.dll` surface at all — the RAGE unified-memory entry points were
+absent, not stubbed. `ScarlettRhiBridge` now exposes a typed XMem layer (`xmem_*`) that binds each
+verified `xmem.dll` entry point to the memory manager above:
+
+| Bridge operation | Adapts | Native backing |
+| --- | --- | --- |
+| `xmem_virtual_alloc` / `xmem_virtual_free` | `XMemVirtualAlloc` / `XMemVirtualFree` | Guest-VA reservation bookkeeping on 4 KiB pages with overlap and alignment rejection. Reserve-only means no host memory is committed, which matches the guest contract. |
+| `xmem_allocate_physical_pages` / `xmem_free_physical_pages` | `XMemAllocatePhysicalPages` / `XMemFreePhysicalPages` | Real 64 KiB physical pages: a device buffer placed through `HeapSuballocator` chunks, zero-filled through the staging ring, released by the retirable-fence buffer destructor. |
+| `xmem_map_physical_pages` / `xmem_unmap_physical_pages` | `XMemMapPhysicalPages` / `XMemUnmapPhysicalPages` | Page-granular (64 KiB) mapping table from guest VA ranges into committed pool offsets, validated against reservations and pool bounds. |
+| `xmem_write_mapped` / `xmem_read_mapped` | CPU writes and reads behind the UMA pointer | Writes slice into the bounded `UPLOAD` staging ring and submit on the dedicated COPY queue with `Queue::Wait` fences; reads use the READBACK path that already waits on the resource's pending copy fence. |
+| `xmem_lock_pages` / `xmem_unlock_pages` | Page-lock helpers used around GPU submission | `MakeResident` promotion plus residency pinning (`Device::set_buffer_pinned`) so `trim_vram_to_budget` cannot evict a locked pool's heap chunk. |
+| `xmem_flush_pages` | CPU-write flush before GPU use | Queue drain (`Device::wait_idle`). D3D12 exposes no scoped flush for a persistent upload ring, so the flush is device-wide and reports the flushed range. |
+| `xmem_working_set_statistics` | `XMemGetWorkingSetStatistics` | Live DXGI budget/usage plus ring, heap, residency, eviction, promotion, staging and page counters, in bytes and 64 KiB pages. |
+| `xmem_trim_to_budget` | 4 GB VRAM pressure policy | `Device::trim_vram_to_budget` (85% target fill, DXGI `Budget`/`CurrentUsage`, `ID3D12Device::Evict`). |
+
+No CPU shadow of GPU memory is created: the only CPU-writable copy is the shared staging ring, and
+each mapped guest range is a window into a placed device buffer.
+
+### Measured numbers (this host, 2026-11-29)
+
+- Adapted-path correctness run (`p6_scarlett_abi_test --warp`, CTest `rhi.warp.scarlett_abi_adapter`):
+  24 guest pages reserved (1.5 MiB), 18 physical pages committed (1.125 MiB) across 2 pools in 2
+  one-MiB heap chunks, 39 pages (2.4375 MiB) staged through a 256 KiB ring with **0 committed
+  staging fallbacks**, a cold 16-page (1 MiB) pool evicted under a 1 MiB budget target while the
+  locked 2-page pool stayed resident, then promoted back byte-exact, and both suballocated heap
+  blocks returned exactly on free.
+- `--xmem-throughput` (16 MiB mapped range, 16 MiB ring, writes plus flush):
+  - NVIDIA RTX 3050 Laptop (PCI `10de:25a2`), `--hardware --validate`: **1.690 ms, 9,468.02 MiB/s**,
+    0 fallbacks, `staged_bytes=33,554,432` (16 MiB zero-fill plus 16 MiB writes), reported budget
+    `3,531,289,396` bytes.
+  - WARP: **7.804 ms, 2,050.23 MiB/s**, 0 fallbacks, budget `7,743,142,605` bytes.
+
+### VIctory comparison status
+
+The only VIctory reference artifact in this repository is
+[`docs/evidence/victory-reference.log`](evidence/victory-reference.log), which records copy geometry
+(format, extent, source pitch) and streaming/present events. It contains **no memory-usage or
+transfer-rate counters**, so no VIctory memory/transfer baseline can be computed here and none is
+claimed. The numbers above are Project 6 self-measurements.
+
+### Remaining XMem gaps (explicit, never fake success)
+
+`XMemMapPhysicalPagesScatter`, devkit tools memory (`XMemIsToolsMemAvailable`,
+`XMemTransferMemory`), the `XMemAlloc`/`XMemFree` CRT-style fallback, and a null-address
+`XMemVirtualAlloc` request are not served by this layer. The bridge rejects unsupported shapes with
+explicit errors instead of fabricating addresses, zeroed statistics or fake success. See
+[RAGE_NON_RHI_DEPENDENCIES.md](RAGE_NON_RHI_DEPENDENCIES.md).

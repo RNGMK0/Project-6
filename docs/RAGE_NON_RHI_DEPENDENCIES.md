@@ -22,7 +22,31 @@ While replacing `d3d12_xs.dll`, `xg_xs.dll`, and the GPU uses of `xmem.dll` at t
 
 ---
 
-## 2. Boundary Implications for Project 6
+## 2. XMem Native Adaptation Status
+
+`ScarlettRhiBridge` serves the RAGE unified-memory entry points that have a native host path through
+`project6::rhi::Device`'s placed-heap suballocator, bounded staging ring, residency controller and
+`trim_vram_to_budget` (`xmem_*` in [scarlett_rhi_adapter.hpp](../include/project6/scarlett_rhi_adapter.hpp),
+design and measurements in [MEMORY_ARCHITECTURE.md](MEMORY_ARCHITECTURE.md) §4):
+
+| `xmem.dll` export | Status | Native backing |
+|---|---|---|
+| `XMemVirtualAlloc` / `XMemVirtualFree` | **Adapted** | Guest-VA reservation on 4 KiB pages, overlap/alignment checked, rejects a null base (see gap G3) |
+| `XMemAllocatePhysicalPages` / `XMemFreePhysicalPages` | **Adapted** | 64 KiB placed device pages from `HeapSuballocator` chunks, zero-filled via the staging ring |
+| `XMemMapPhysicalPages` / `XMemUnmapPhysicalPages` | **Adapted** | 64 KiB mapping table into committed pools, validated against reservations |
+| CPU writes/reads behind the UMA pointer | **Adapted** | `UPLOAD` staging ring on the COPY queue with `Queue::Wait` fences; READBACK for reads |
+| Page-lock helpers used around submission | **Adapted** | `MakeResident` promotion plus residency pinning so budget trim cannot evict a locked heap chunk |
+| `XMemGetWorkingSetStatistics` | **Adapted** | Live DXGI budget/usage plus ring, heap, residency, staging and page counters in bytes |
+| `XMemMapPhysicalPagesScatter` | **Gap G1** | Requires guest tiled/scatter page tables; the native path maps whole 64 KiB pages only |
+| `XMemIsToolsMemAvailable` / `XMemTransferMemory` | **Gap G2** | Devkit tools memory does not exist on a retail PC; a shim must report unavailable, not fake success |
+| `XMemAlloc` / `XMemFree` / `XMemAllocDefault` / `FreeDefault` | **Gap G3** | CRT-style anywhere-allocation needs a guest address-space allocator the bridge does not own |
+| `XMemGetWorkingSetStatistics` tools fields | **Gap G2** | Tools working-set figures are reported as absent rather than zeroed success |
+
+Unsupported shapes raise explicit errors (`std::invalid_argument` / `std::logic_error`) so a missing
+native path is observable at the call site instead of silently returning a fabricated address,
+zeroed statistics or fake success.
+
+## 3. Boundary Implications for Project 6
 
 1. **RHI Isolation Preserved**: `include/project6/` and `src/` remain strictly portable C++ / Windows D3D12—zero `AcpHal`, `chad`, `xapu`, `GameInput`, `XMem`, or `D3D12Xbox` types ever enter the core RHI.
 2. **Offline Runtime Harness Scope**: Project 6's `project6_scarlett_abi` and opt-in `project6_scarlett_runtime` integration module operate in two clean modes:
