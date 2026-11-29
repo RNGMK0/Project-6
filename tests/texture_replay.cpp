@@ -83,7 +83,8 @@ void verify_replay(const Device& device) {
     };
 
     const auto captures = replay_texture_commands(device, commands);
-    require(captures.size() == 2 && captures[0].id == 4 && captures[1].id == 2,
+    require(captures.size() == 2 && captures[0].id == 4 && captures[0].mip == 0 &&
+            captures[1].id == 2 && captures[1].mip == 0,
             "Texture captures were lost or reordered");
     require(captures[0].pixels == final_expected, "Chained replay output differed from expected pixels");
     require(captures[1].pixels == first_expected, "First blit output differed after descriptor reuse");
@@ -150,6 +151,39 @@ void verify_atlas_replay(const Device& device) {
     }
     require(std::ranges::equal(captures[2].pixels, std::as_bytes(std::span(decoded))),
             "BC1 atlas shader output differs from the authored block colors");
+}
+
+void verify_mip_replay(const Device& device) {
+    constexpr auto red = bc1_block(0xf800);
+    constexpr auto green = bc1_block(0x07e0);
+    constexpr auto blue = bc1_block(0x001f);
+    constexpr auto yellow = bc1_block(0xffe0);
+    constexpr std::array base{red, green, blue};
+    constexpr std::array first_mip{blue, yellow};
+    const auto base_bytes = std::as_bytes(std::span(base));
+    const auto first_mip_bytes = std::as_bytes(std::span(first_mip));
+
+    const std::array<TextureReplayCommand, 8> commands{
+        ReplayCreateTexture{7, 12, 4, TextureUsage::Sampled, TextureFormat::Bc1Unorm, 3},
+        ReplayUploadPackedTexture{7, base_bytes},
+        ReplayUploadPackedTexture{7, first_mip_bytes, 1},
+        ReplayCaptureTexture{7, 1},
+        // The fresh 3x1 logical mip spans one complete physical block.
+        ReplayCopyTextureRegion{7, 7, {4, 0, 4, 4}, 0, 0, 1, 2},
+        ReplayCaptureTexture{7},
+        ReplayCaptureTexture{7, 2},
+        ReplayReleaseTexture{7},
+    };
+    const auto captures = replay_texture_commands(device, commands);
+    require(captures.size() == 3 &&
+            captures[0].id == 7 && captures[0].mip == 1 &&
+            captures[1].id == 7 && captures[1].mip == 0 &&
+            captures[2].id == 7 && captures[2].mip == 2,
+            "Mip captures lost their texture ID, mip index, or ordering");
+    require(std::ranges::equal(captures[0].pixels, first_mip_bytes) &&
+            std::ranges::equal(captures[1].pixels, base_bytes) &&
+            std::ranges::equal(captures[2].pixels, yellow),
+            "Mip replay changed the unselected mip or copied the wrong block");
 }
 
 void rejects(const Device& device, std::span<const TextureReplayCommand> commands,
@@ -257,6 +291,47 @@ void verify_atlas_rejections(const Device& device) {
     rejects(device, released_source, "Texture replay command 4 (copy region)", "released texture ID 1");
 }
 
+void verify_mip_rejections(const Device& device) {
+    constexpr auto bc = TextureFormat::Bc1Unorm;
+    constexpr auto usage = TextureUsage::Sampled;
+    constexpr auto block = bc1_block(0xf800);
+    constexpr std::array base{block, block};
+    const auto base_bytes = std::as_bytes(std::span(base));
+
+    const std::array<TextureReplayCommand, 3> fresh_source{
+        ReplayCreateTexture{1, 8, 4, usage, bc, 3},
+        ReplayUploadPackedTexture{1, base_bytes},
+        ReplayCopyTextureRegion{1, 1, {0, 0, 4, 4}, 0, 0, 1, 2},
+    };
+    rejects(device, fresh_source, "Texture replay command 3 (copy region)", "uninitialized texture ID 1 mip 1");
+
+    constexpr std::array atlas_base{block, block, block, block};
+    const std::array<TextureReplayCommand, 5> fresh_destination{
+        ReplayCreateTexture{1, 4, 4, usage, bc},
+        ReplayCreateTexture{2, 16, 4, usage, bc, 3},
+        ReplayUploadPackedTexture{1, block},
+        ReplayUploadPackedTexture{2, std::as_bytes(std::span(atlas_base))},
+        ReplayCopyTextureRegion{1, 2, {0, 0, 4, 4}, 4, 0, 0, 1},
+    };
+    rejects(device, fresh_destination, "Texture replay command 5 (copy region)", "uninitialized texture ID 2 mip 1");
+
+    const std::array<TextureReplayCommand, 2> invalid_capture{
+        ReplayCreateTexture{3, 8, 4, usage, bc, 2},
+        ReplayCaptureTexture{3, 2},
+    };
+    rejects(device, invalid_capture, "Texture replay command 2 (capture)", "mip 2 out of range for texture ID 3");
+
+    constexpr std::array<std::byte, 16> rgba{};
+    const std::array<TextureReplayCommand, 5> pitched_and_blit{
+        ReplayCreateTexture{1, 2, 2, usage, TextureFormat::Rgba8Unorm, 2},
+        ReplayCreateTexture{2, 2, 2, TextureUsage::RenderTarget, TextureFormat::Rgba8Unorm, 2},
+        ReplayUploadTexture{1, LinearRgba8View(rgba, 2, 2, 0, 8)},
+        ReplayBlitTexture{1, 2},
+        ReplayCaptureTexture{2, 1},
+    };
+    rejects(device, pitched_and_blit, "Texture replay command 5 (capture)", "uninitialized texture ID 2 mip 1");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -283,13 +358,15 @@ int main(int argc, char** argv) {
         Device device(adapter);
         verify_rejections(device);
         verify_atlas_rejections(device);
+        verify_mip_rejections(device);
         verify_replay(device);
         verify_atlas_replay(device);
+        verify_mip_replay(device);
         if (validation) {
             device.check_gpu_validation();
         }
         const auto& info = device.adapter_info();
-        std::wcout << L"Verified replay captures, BC1 atlas copies, and recovery on " << info.name << L" (PCI "
+        std::wcout << L"Verified replay captures, BC1 atlas and mip copies, and recovery on " << info.name << L" (PCI "
                    << std::hex << info.vendor_id << L':' << info.device_id << L")\n";
         return 0;
     } catch (const std::exception& error) {

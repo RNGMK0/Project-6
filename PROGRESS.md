@@ -70,13 +70,18 @@ hardware.
   passed GPU validation for a padded 6×10 mip edge, 1×2 and 1×1 tail mips, and
   copies between distinct mips of the same resource. The test checks all ten
   subresources byte-for-byte. All ten CTest cases passed.
+- Typed replay preserves mip identity in copy inputs and captures. Its
+  initialization checks follow each mip independently. The authored BC1
+  replay verifies exact packed results across three captured levels, including
+  a copy between levels of the same texture. WARP and RTX GPU validation and
+  the ten-case CTest suite passed.
 
 ## Backlog
 
 | Priority | Work | Acceptance evidence |
 | --- | --- | --- |
-| 3 | Replay mip-specific BC1 operations. | Track initialization per mip and verify ordered packed captures without losing subresource identity. |
-| 3 | Capture the remaining BC1 parameters. | Resolve the observed 66×66 copy’s source mip extent and layout before reproducing it. |
+| 3 | Capture the remaining BC1 parameters. | Resolve the observed 66×66 copy’s source mip extent and layout before reproducing it. A 66×66 hit in the available frame logs describes a UAV dispatch. The copy needs its own evidence. |
+| 3 | Inventory host shader containers. | Verify bounded DXBC and DXIL metadata parsing on authored positives and malformed sizes, then compare against a known desktop shader artifact. |
 | 3 | Decode the verified title's tiled texture and graphics command contracts. | Record the exact resource layout, subresource data and command lifetimes, then compare a decoded texture with a linear reference. |
 | 3 | Build the guest-facing graphics adapter and shader translation path. | Run an original fixture through guest input, host command recording, and pixel readback. |
 | 4 | Exercise target-title rendering, streaming and presentation. | Compare frame captures, including streets, shadows, and textures under streaming pressure. |
