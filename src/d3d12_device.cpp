@@ -49,11 +49,36 @@ FormatInfo describe_texture_format(TextureFormat format) {
     switch (format) {
     case TextureFormat::Rgba8Unorm: return {DXGI_FORMAT_R8G8B8A8_UNORM, 4};
     case TextureFormat::Rgba8Srgb: return {DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 4};
+    case TextureFormat::Bgra8Unorm: return {DXGI_FORMAT_B8G8R8A8_UNORM, 4};
+    case TextureFormat::Bgra8Srgb: return {DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, 4};
     case TextureFormat::R32Float: return {DXGI_FORMAT_R32_FLOAT, 4};
+    case TextureFormat::Rgba16Float: return {DXGI_FORMAT_R16G16B16A16_FLOAT, 8};
     case TextureFormat::Rgba32Float: return {DXGI_FORMAT_R32G32B32A32_FLOAT, 16};
     case TextureFormat::Bc1Unorm: return {DXGI_FORMAT_BC1_UNORM, 8, 4};
+    case TextureFormat::Bc3Unorm: return {DXGI_FORMAT_BC3_UNORM, 16, 4};
+    case TextureFormat::Bc5Unorm: return {DXGI_FORMAT_BC5_UNORM, 16, 4};
+    case TextureFormat::Bc7Unorm: return {DXGI_FORMAT_BC7_UNORM, 16, 4};
     }
     throw std::invalid_argument("Unsupported texture format");
+}
+
+bool is_blit_source_format(TextureFormat format) noexcept {
+    switch (format) {
+    case TextureFormat::Rgba8Unorm:
+    case TextureFormat::Rgba8Srgb:
+    case TextureFormat::Bgra8Unorm:
+    case TextureFormat::Bgra8Srgb:
+    case TextureFormat::Rgba16Float:
+    case TextureFormat::Bc1Unorm:
+    case TextureFormat::Bc3Unorm:
+    case TextureFormat::Bc5Unorm:
+    case TextureFormat::Bc7Unorm:
+        return true;
+    case TextureFormat::R32Float:
+    case TextureFormat::Rgba32Float:
+        return false;
+    }
+    return false;
 }
 
 bool fits(TextureRegion2D region, std::uint32_t width, std::uint32_t height) {
@@ -263,6 +288,7 @@ struct BlitPipeline {
         view.Format = source_format;
         view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        view.Texture2D.MostDetailedMip = options.source_mip;
         view.Texture2D.MipLevels = 1;
         const auto cpu_srv = cpu_views->GetCPUDescriptorHandleForHeapStart();
         device.CreateShaderResourceView(source, &view, cpu_srv);
@@ -286,7 +312,8 @@ struct BlitPipeline {
             timestamps->begin(*list, index);
         }
         const std::array before{
-            transition(source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, 0),
+            transition(source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                       options.source_mip),
             transition(target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET, 0),
         };
         list->ResourceBarrier(static_cast<UINT>(before.size()), before.data());
@@ -302,7 +329,8 @@ struct BlitPipeline {
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         list->DrawInstanced(3, 1, 0, 0);
         const std::array after{
-            transition(source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON, 0),
+            transition(source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON,
+                       options.source_mip),
             transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON, 0),
         };
         list->ResourceBarrier(static_cast<UINT>(after.size()), after.data());
@@ -747,6 +775,17 @@ void Device::check_gpu_validation() const {
     }
 }
 
+FormatSupport Device::format_support(TextureFormat format) const {
+    const auto info = describe_texture_format(format);
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT data{info.native, D3D12_FORMAT_SUPPORT1_NONE, D3D12_FORMAT_SUPPORT2_NONE};
+    check(state_->device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &data, sizeof(data)),
+          "CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT)");
+    return FormatSupport{
+        (data.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) != 0,
+        (data.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0,
+    };
+}
+
 Device::Buffer Device::create_buffer(std::size_t bytes) const {
     if (bytes == 0) {
         throw std::invalid_argument("A GPU buffer must have a nonzero size");
@@ -965,11 +1004,13 @@ void Device::copy_texture_region(const Texture2D& source, TextureRegion2D region
 void Device::blit(const Texture2D& source, const Texture2D& destination, const BlitOptions& options) const {
     const auto& input = check_texture(source);
     const auto& output = check_texture(destination);
-    if ((input.format != TextureFormat::Rgba8Unorm && input.format != TextureFormat::Bc1Unorm) ||
-        output.format != TextureFormat::Rgba8Unorm) {
-        throw std::invalid_argument("Blit requires an RGBA8 or BC1 UNORM source and an RGBA8 UNORM destination");
+    if (!is_blit_source_format(input.format) || output.format != TextureFormat::Rgba8Unorm) {
+        throw std::invalid_argument("Blit requires a supported color or BCn source and an RGBA8 UNORM destination");
     }
-    const auto& from = input.mips.front();
+    if (options.source_mip >= input.mips.size()) {
+        throw std::invalid_argument("Blit source mip exceeds the texture mip chain");
+    }
+    const auto& from = input.mips[options.source_mip];
     const auto& to = output.mips.front();
     if (&input == &output || output.usage != TextureUsage::RenderTarget ||
         from.width != to.width || from.height != to.height) {

@@ -95,8 +95,13 @@ if(WIN32)
         target_link_libraries(rhi_blit_stress PRIVATE project6_rhi)
         add_test(NAME rhi.warp.blit_stress COMMAND rhi_blit_stress --warp 3 4 --gpu-timing)
 
+        add_executable(rhi_correctness_test tests/correctness.cpp)
+        target_link_libraries(rhi_correctness_test PRIVATE project6_rhi project6_xbox_texture_layout)
+        add_test(NAME rhi.warp.correctness COMMAND rhi_correctness_test --warp)
+
         set_tests_properties(rhi.warp.root_signature rhi.warp.descriptor_dispatch
                              rhi.warp.transfer_roundtrip rhi.warp.texture_replay rhi.warp.presentation rhi.warp.blit_stress
+                             rhi.warp.correctness
                              PROPERTIES TIMEOUT 60)
     endif()
 endif()

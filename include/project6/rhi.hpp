@@ -44,9 +44,20 @@ enum class TextureUsage {
 enum class TextureFormat {
     Rgba8Unorm,
     Rgba8Srgb,
+    Bgra8Unorm,
+    Bgra8Srgb,
     R32Float,
+    Rgba16Float,
     Rgba32Float,
     Bc1Unorm,
+    Bc3Unorm,
+    Bc5Unorm,
+    Bc7Unorm,
+};
+
+struct FormatSupport {
+    bool sampled = false;
+    bool render_target = false;
 };
 
 struct TextureRegion2D {
@@ -60,6 +71,7 @@ enum class PresentStatus { Submitted, Occluded };
 
 struct BlitOptions {
     std::array<float, 4> color_multiplier{1.0f, 1.0f, 1.0f, 1.0f};
+    std::uint32_t source_mip = 0;
 };
 
 class Device {
@@ -127,6 +139,7 @@ public:
     static void enable_gpu_validation();
     // Wait for this device's queue and fail if the debug layer recorded an error.
     void check_gpu_validation() const;
+    [[nodiscard]] FormatSupport format_support(TextureFormat format) const;
 
     // Fresh buffers have unspecified contents until initialized by upload().
     [[nodiscard]] Buffer create_buffer(std::size_t bytes) const;
