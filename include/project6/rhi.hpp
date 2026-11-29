@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -17,6 +18,10 @@ enum class Adapter {
 enum class TextureUsage {
     Sampled,
     RenderTarget,
+};
+
+struct BlitOptions {
+    std::array<float, 4> color_multiplier{1.0f, 1.0f, 1.0f, 1.0f};
 };
 
 class Device {
@@ -75,7 +80,7 @@ public:
 
     // Enqueue a shader blit between distinct, equally sized textures. Destination requires
     // RenderTarget usage. Transfers submitted afterward on this device observe the result.
-    void blit(const Texture2D& source, const Texture2D& destination) const;
+    void blit(const Texture2D& source, const Texture2D& destination, const BlitOptions& options = {}) const;
     void wait_idle() const;
 
 private:
