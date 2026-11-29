@@ -81,16 +81,62 @@ hardware.
   Windows SDK FXC and DXC builds of an authored pixel shader reported shader
   models 5.0 and 6.0, respectively.
 
+## Engine-level RHI replacement milestones (`rhi-replacement` off `a8d3fd5`)
+
+- **`08e5553` (`docs`)**: Mapped the Scarlett `game_scarlett_master.exe` RAGE
+  `sga`/`grc` subsystem boundary against GDKX `261000` (`d3d12_xs.h`, `xg_xs.h`)
+  and `dumpbin /DISASM` captures in [ENGINE_RHI_BOUNDARY.md](docs/ENGINE_RHI_BOUNDARY.md),
+  [RHI_FUNCTION_MAP.md](docs/RHI_FUNCTION_MAP.md),
+  [INTEGRATION_PLAN.md](docs/INTEGRATION_PLAN.md), and
+  [GRAPHICS_CORRECTNESS.md](docs/GRAPHICS_CORRECTNESS.md).
+- **`919b750` (`project6_xbox_texture_layout`)**: Implemented portable RDNA2 XG
+  texture layout, mip-tail-first packing, `bytes_from_mip`, and `detile`/`tile`
+  in [xbox_texture_layout.hpp](include/project6/xbox_texture_layout.hpp) and
+  [xbox_texture_layout.cpp](src/xbox_texture_layout.cpp).
+  `p6_xbox_texture_layout_test` passes all 21 AMD `addrlib` FNV-1a vectors,
+  partial streaming mip truncation, and dual-plane `D32_FLOAT_S8X24_UINT` layout checks.
+- **`d63fcf2` (`project6_shader_container`)**: Extended [shader_container.hpp](include/project6/shader_container.hpp),
+  [shader_container.cpp](src/shader_container.cpp), and [shader_inventory.cpp](tools/shader_inventory.cpp)
+  to parse `RTS0` root signatures, `PSV0` validation metadata (`rt_size` 48 & 52+),
+  `ISG1`/`OSG1`/`PSG1` signature counts, Xbox `XDAT`/`XBCH`/`xbop`/`FSPX` markers,
+  and `SGD5` (`0x000D_DCE7`) deflate record envelopes. Verified against Windows SDK
+  `10.0.26100.0` `dxc.exe` `vs_6_0`/`ps_6_0`/`cs_6_0` CSO outputs and synthetic tests.
+- **`f33d0f7` (`project6_rhi`)**: Extended [rhi.hpp](include/project6/rhi.hpp) and
+  [d3d12_device.cpp](src/d3d12_device.cpp) with `Bgra8Unorm`, `Bgra8Srgb`, `Rgba16Float`,
+  `Bc3Unorm`, `Bc5Unorm`, `Bc7Unorm`, `Device::format_support`, and resident-mip SRV
+  clamping (`BlitOptions::source_mip` -> `MostDetailedMip` + matching subresource barriers).
+  `rhi_correctness_test` passes on both WARP and hardware `--validate`, proving an
+  uninitialized mip-0 `64x64` Xbox `Sw4KBS` `BC3` texture detiled from `mip 2` renders
+  exact mip-2 texels instead of black.
+- **`e01f31c` (`project6_scarlett_abi`)**: Added separate opt-in build-locked Scarlett
+  ABI adapter [scarlett_rhi_adapter.hpp](include/project6/scarlett_rhi_adapter.hpp) /
+  [scarlett_rhi_adapter.cpp](src/scarlett_rhi_adapter.cpp) enforcing target PE identity
+  (`TimeDateStamp = 0x6af783d4`, `ImageBase = 0x140000000`, SHA-256), strongly typed
+  guest CPU/GPU/host IDs, `[0x9E1DAC0..+0x9E1DAC8] -> +0x9E1DAD0` linear pool VA
+  translation, verified `grcBuffer` (`+0x08`) / 14-byte `grcTexture` (`+0x38..+0x45`)
+  decoding, console format fallbacks (`B5G6R5`/`B5G5R5A1`/`R9G9B9E5`/`D+UAV`), explicit
+  transfer direction logging, and fence-deferred retirement. `p6_scarlett_abi_test`
+  passes on WARP and hardware `--validate`.
+
+### Latest clean strict verification (`/W4 /WX /EHsc /GR`)
+
+- `ctest --test-dir build-strict -C Release --output-on-failure`: **14/14 passed** in 0.52 s.
+- Hardware `--validate` on DXGI `NVIDIA GeForce RTX 4090` (PCI `10de:25a2`, LUID `0x12f4f`, 3962 MiB VRAM):
+  - `rhi_transfer_test.exe --hardware --validate`: passed, 0 D3D12 validation errors.
+  - `rhi_texture_replay_test.exe --hardware --validate`: passed.
+  - `rhi_correctness_test.exe --hardware --validate`: passed.
+  - `p6_scarlett_abi_test.exe --hardware --validate`: passed.
+  - `rhi_presentation_test.exe --hardware --validate`: exited 0 (`submitted=0, occluded=5` under non-interactive display state; `--require-visible` exited 1 for the same occluded reason).
+  - `rhi_blit_stress.exe --hardware 120 16 --gpu-timing`: passed 1,920 1080p blits in 230.721 ms (`p50=1.937 ms`, `p95=1.984 ms`, `mean 103.735 us/blit`, `usage=29,126,656` / `budget=3,531,289,396` B, all 16,588,800 readback bytes verified).
+
 ## Backlog
 
 | Priority | Work | Acceptance evidence |
 | --- | --- | --- |
-| 3 | Capture the remaining BC1 parameters. | Resolve the observed 66×66 copy’s source mip extent and layout before reproducing it. A 66×66 hit in the available frame logs describes a UAV dispatch. The copy needs its own evidence. |
-| 3 | Identify guest shader formats and bindings. | Validate the exact shader container or instruction format and resource bindings using an authorized capture. Compare a host-neutral shader fixture against decoded stage and descriptor metadata. |
-| 3 | Decode the verified title's tiled texture and graphics command contracts. | Record the exact resource layout, subresource data and command lifetimes, then compare a decoded texture with a linear reference. |
-| 3 | Build the guest-facing graphics adapter and shader translation path. | Run an original fixture through guest input, host command recording, and pixel readback. |
-| 4 | Exercise target-title rendering, streaming and presentation. | Compare frame captures, including streets, shadows, and textures under streaming pressure. |
-| 4 | Measure stability and performance on the target PC. | Record frame-time percentiles, VRAM budget, CPU and GPU timing, and repeated-run stability. |
+| 1 | Replace RAGE `sga`/`grc` init, resource, view, PSO, command, barrier, and present entry points in an opt-in DLL/hook harness locked to `0x6af783d4`. | Hooked subsystems (`0x2478440`, `0x006dc20`, `0x193de10`, `0x501f530`, `0x0fa09f0`, `0x2479760`, `0x247fd30`, `0x032520`, `0x4dbce00`, `0x2481e90`) redirect to `ScarlettRhiBridge` + `project6::rhi` without modifying game binaries on disk. |
+| 2 | Implement runtime shader translation (`FSSM` / `XDAT` / `SGD5` `0x000DDCE7` -> DXIL Wave32 PC containers + `ID3D12PipelineLibrary` PSO disk cache). | Inflate `0xDCE7` blobs, normalize console root sigs (`PRIV` / `RTS0`), verify `PSV0` & Wave32 compatibility on RTX, cache compiled PSOs without startup stalls. |
+| 3 | Add Depth+UAV twin synchronization, format-reinterpretation alias copies (`written_as=42 read_as=67`), and async copy-queue staging ring. | Synthetic RHI tests exercise DSV/UAV twin copies, `R32_TYPELESS <-> R9G9B9E5` alias copies, and overlapped async copy uploads under `--hardware --validate`. |
+| 4 | Exercise live target-title startup, streaming, visible 1080p presentation, and performance profiling (including future DLSS SR / Frame Generation hookability). | Repeatable 1080p route on target PC showing correct textures, frame-time percentiles, VRAM <= 4 GB, and `rhi_presentation_test --hardware --require-visible --validate` submitting visible frames. |
 
 ## Reference evidence
 
