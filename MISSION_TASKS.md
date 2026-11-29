@@ -1,0 +1,100 @@
+# MISSION_TASKS.md — native memory workstream (18 milestones)
+
+Branch `native-memory`, worktree `D:\Project 6\rhi-memory`. This file is the **source of truth**
+for what remains. After every pass: update the status, record the evidence, commit, push, then take
+the next unchecked item that is actionable. A milestone is only `[x]` when the code, the tests and
+(or) the recorded hardware run back it up — not because a previous session said it was done.
+
+Codex's worktree `D:\Project 6\rhi-integration` (`rage-native-integration`) owns engine ABI,
+detours, shader lowering and live integration. Nothing here duplicates that. Hardware runs go
+through the shared GPU lease:
+`powershell -NoProfile -File "D:\Project 6\rhi-integration\tools\with-gpu-lock.ps1" <exe> ...`
+(exit 75 = lease busy; keep doing portable/WARP work instead).
+
+## Roadmap
+
+- [x] **M1 — Comprehensive correctness audit**
+- [x] **M2 — Unified memory dependency adaptation**
+- [x] **M3 — Production-grade GPU heap allocator**
+- [ ] **M4 — Actual memory-reclaiming mip eviction**
+- [ ] **M5 — Asynchronous texture streaming**
+- [ ] **M6 — RDNA2 texture decoding optimization**
+- [ ] **M7 — Advanced VRAM residency management**
+- [ ] **M8 — Native descriptor management**
+- [ ] **M9 — Persistent pipeline caching**
+- [ ] **M10 — Command submission optimization**
+- [ ] **M11 — Native resource correctness**
+- [ ] **M12 — PC graphics settings infrastructure**
+- [ ] **M13 — DLSS and upscaler infrastructure**
+- [ ] **M14 — Performance monitoring**
+- [ ] **M15 — VIctory comparison framework**
+- [ ] **M16 — Extended stress testing**
+- [ ] **M17 — Memory footprint reduction**
+- [ ] **M18 — Integration readiness package for Codex**
+
+## Verified status and evidence
+
+### M1 — Comprehensive correctness audit — DONE (verified)
+
+Audited the allocator, staging ring, fences, residency table and resource lifetime. Fixes, each with
+a regression test, from `a4756b8` (merged into `native-memory` as `259cd8e`):
+
+- destruction no longer shares the auto-reset fence event with a blocked submitting thread, and its
+  wait gives up on device removal;
+- a failed `CreatePlacedResource` returns its suballocated range instead of leaking it;
+- chunks rounded to the 64 KiB placement alignment, oversized requests get a dedicated chunk;
+- `HeapSuballocator::free` rejects double/overlapping/out-of-chunk/unmapped frees;
+- chunk index overflow guarded; deferred-free list bounded and drained on release/statistics;
+- reported local usage includes the persistent staging ring;
+- mip-tail clamp no longer underflows for single-mip entries.
+
+Code: `src/vram_manager.cpp`, `src/d3d12_device.cpp`, `include/project6/vram_manager.hpp`.
+Tests: `rhi.heap_allocator` (portable hardening cases) and `rhi.warp.memory_manager`
+(`tests/memory_manager.cpp`). Verified with a clean `/W4 /WX /EHsc /GR` Release build and
+`ctest -C Release`.
+
+### M2 — Unified memory dependency adaptation — DONE (verified)
+
+The XMem/UMA layer (`xmem_*` in `ScarlettRhiBridge`) is served by the same native page table,
+bounded staging ring, `HeapSuballocator` and `ResidencyController` — no second allocator, no CPU
+shadow copy of GPU-local memory:
+
+- G1 `xmem_map_physical_pages_scatter` tiles committed 64 KiB runs with bounds/overlap rejection;
+- G2 devkit tools memory is an explicitly configured working set, reported unavailable by default,
+  moving at most the verified 16 MiB block through the ring;
+- G3 `xmem_alloc`/`xmem_free` plus null-base `xmem_virtual_alloc` carve the configured guest arena
+  with full rollback on failure;
+- guest writes are sliced through the staging ring on the dedicated COPY queue; page locks pin pools
+  through `MakeResident`; budget pressure uses `trim_vram_to_budget`.
+
+Code: `include/project6/scarlett_rhi_adapter.hpp`, `src/scarlett_rhi_adapter.cpp`.
+Tests: `p6_scarlett_abi_test` (scatter round-trip and rejections, deterministic unavailable tools
+path, capped staged transfer, aligned CRT alloc/free with arena reuse and double-free rejection).
+Recorded on RTX 3050 Laptop with `--hardware --validate`.
+
+### M3 — Production-grade GPU heap allocator — DONE (verified)
+
+`8c4a8bd`: size-class chunk ladder derived from `heap_chunk_bytes`, dedicated chunks for oversized
+or over-aligned requests, address-ordered best fit with coalescing, empty-chunk reclamation behind a
+two-queue quiescence proof (the last submitted sequence of both queues when the chunk emptied), and
+per-class/reclaimed/pending statistics.
+
+Code: `include/project6/vram_manager.hpp`, `src/vram_manager.cpp`, `src/d3d12_device.cpp`.
+Tests: `rhi.heap_allocator` (exact size-class placement, per-class accounting, quiescence matrix,
+hardening) and `rhi.warp.memory_manager` (device-level 32 MiB in-flight upload withholds a chunk,
+`wait_idle` releases it, accounting identity holds). `ctest -C Release`: 16/16 on WARP; hardware
+`--validate` passed.
+
+### M4 — Actual memory-reclaiming mip eviction — IN PROGRESS
+
+Current state: `trim_vram_to_budget` "demotes" mips by calling `set_first_resident_mip(h, 1)`, which
+only clamps the SRV and increments `mip_clamped_texture_count` — **no VRAM is released**. Whole-
+texture `Evict` also keeps the allocation. The gap is real reclamation: dropping high-resolution mips
+must return their bytes to the suballocator and be reversible by promotion.
+
+## Conventions
+
+- Build directory `build-memory` (gitignored, never Codex's `build-strict`).
+- `MSYS2_ARG_CONV_EXCL='*' cmake -S . -B build-memory -A x64 -DCMAKE_CXX_FLAGS="/W4 /WX /EHsc /GR"`.
+- Every milestone pass ends with: build, `ctest -C Release`, hardware `--validate` through the GPU
+  lease, docs updated, commit, push.
