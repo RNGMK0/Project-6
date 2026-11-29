@@ -164,6 +164,103 @@ void test_streaming_xbox_tiled_mip_clamp(const Device& device) {
     }
 }
 
+void test_depth_twin_reinterpret_and_pso_cache(const Device& device, Adapter adapter, bool validate) {
+    // 1. Format support contract check for depth, UAV twin, and non-RT sharedexp format.
+    const auto d32_sup = device.format_support(TextureFormat::D32Float);
+    require(d32_sup.sampled && !d32_sup.render_target && d32_sup.depth_stencil,
+            "Unexpected D32Float FormatSupport flags");
+    const auto r32u_sup = device.format_support(TextureFormat::R32Uint);
+    require(r32u_sup.typed_uav && r32u_sup.render_target,
+            "Unexpected R32Uint FormatSupport flags");
+    const auto exp_sup = device.format_support(TextureFormat::R9G9B9E5SharedExp);
+    require(exp_sup.sampled, "Expected sampled support for R9G9B9E5SharedExp");
+    if (adapter == Adapter::Hardware) {
+        // Real PC GPUs require the RGBA16F fallback when a title uses R9G9B9E5 as RT/UAV.
+        require(!exp_sup.render_target, "Unexpected hardware RT support on R9G9B9E5SharedExp");
+    }
+
+    // 2. Depth clear -> GPU reinterpret copy into R32Uint twin + R32_FLOAT SRV blit.
+    const auto depth = device.create_texture2d(4, 4, TextureFormat::D32Float, TextureUsage::DepthStencil);
+    const auto uav_twin = device.create_texture2d(4, 4, TextureFormat::R32Uint, TextureUsage::RenderTarget);
+    device.clear_depth(depth, 0.5f);
+    device.copy_reinterpret(depth, uav_twin);
+    const auto raw_u32 = device.readback(uav_twin);
+    require(raw_u32.size() == 4 * 4 * 4, "Depth twin readback size mismatch");
+    for (std::size_t i = 0; i < raw_u32.size(); i += 4) {
+        // IEEE-754 float 0.5f == 0x3F000000 LE -> [00, 00, 00, 3F]
+        require(raw_u32[i + 0] == std::byte{0x00} && raw_u32[i + 1] == std::byte{0x00} &&
+                    raw_u32[i + 2] == std::byte{0x00} && raw_u32[i + 3] == std::byte{0x3F},
+                "Depth->R32Uint reinterpret copy bits do not equal 0.5f");
+    }
+
+    const auto rt_4 = device.create_texture2d(4, 4, TextureFormat::Rgba8Unorm, TextureUsage::RenderTarget);
+    device.blit(depth, rt_4);
+    const auto depth_rgb = device.readback(rt_4);
+    const auto near_byte = [](std::byte actual, int target) {
+        return std::abs(std::to_integer<int>(actual) - target) <= 2;
+    };
+    require(near_byte(depth_rgb[0], 128) && depth_rgb[1] == std::byte{0} && depth_rgb[2] == std::byte{0},
+            "D32Float SRV blit value mismatch");
+
+    // 3. Cross-format GPU alias reinterpretation: written as R32Uint -> read as R9G9B9E5SharedExp (`42 -> 67` fix).
+    // exp = 16 (scale 2^-8), R = 256 (1.0), G = 128 (0.5), B = 64 (0.25)
+    const std::uint32_t packed_e5 = (16U << 27U) | (64U << 18U) | (128U << 9U) | 256U;
+    std::vector<std::byte> raw_words(4 * 4 * 4);
+    for (std::size_t i = 0; i < raw_words.size(); i += 4) {
+        raw_words[i + 0] = static_cast<std::byte>((packed_e5 >> 0U) & 0xFFU);
+        raw_words[i + 1] = static_cast<std::byte>((packed_e5 >> 8U) & 0xFFU);
+        raw_words[i + 2] = static_cast<std::byte>((packed_e5 >> 16U) & 0xFFU);
+        raw_words[i + 3] = static_cast<std::byte>((packed_e5 >> 24U) & 0xFFU);
+    }
+    device.upload(uav_twin, raw_words);
+    const auto rgb9e5_view = device.create_texture2d(4, 4, TextureFormat::R9G9B9E5SharedExp);
+    device.copy_reinterpret(uav_twin, rgb9e5_view);
+    device.blit(rgb9e5_view, rt_4);
+    const auto decoded_e5 = device.readback(rt_4);
+    require(decoded_e5[0] == std::byte{255} && near_byte(decoded_e5[1], 128) &&
+                near_byte(decoded_e5[2], 64) && decoded_e5[3] == std::byte{255},
+            "R32Uint->R9G9B9E5SharedExp GPU reinterpret blit mismatch");
+
+    // 4. ID3D12PipelineLibrary PSO cache export and warm reload across Device instances.
+    const auto cache_blob = device.export_blit_pipeline_cache();
+    if (!cache_blob.empty()) {
+        Device warm_device(adapter, cache_blob);
+        const auto src2 = warm_device.create_rgba8_texture(4, 4, TextureUsage::Sampled);
+        const auto dst2 = warm_device.create_rgba8_texture(4, 4, TextureUsage::RenderTarget);
+        std::vector<std::byte> red(4 * 4 * 4, std::byte{0});
+        for (std::size_t i = 0; i < red.size(); i += 4) {
+            red[i + 0] = std::byte{255};
+            red[i + 3] = std::byte{255};
+        }
+        warm_device.upload(src2, red);
+        warm_device.blit(src2, dst2);
+        require(warm_device.used_cached_blit_pipeline(),
+                "Warm device did not hit exported ID3D12PipelineLibrary PSO cache");
+        require(warm_device.readback(dst2) == red, "Warm-cached blit pixels mismatched");
+        if (validate) {
+            warm_device.check_gpu_validation();
+        }
+    }
+
+    // Corrupt cache fallback check: must not throw and must still render cleanly.
+    const std::array<std::byte, 16> bogus_cache{std::byte{0xDE}, std::byte{0xAD}, std::byte{0xBE}, std::byte{0xEF}};
+    Device cold_fallback(adapter, bogus_cache);
+    const auto src3 = cold_fallback.create_rgba8_texture(4, 4, TextureUsage::Sampled);
+    const auto dst3 = cold_fallback.create_rgba8_texture(4, 4, TextureUsage::RenderTarget);
+    std::vector<std::byte> blue(4 * 4 * 4, std::byte{0});
+    for (std::size_t i = 0; i < blue.size(); i += 4) {
+        blue[i + 2] = std::byte{255};
+        blue[i + 3] = std::byte{255};
+    }
+    cold_fallback.upload(src3, blue);
+    cold_fallback.blit(src3, dst3);
+    require(!cold_fallback.used_cached_blit_pipeline(), "Corrupt PSO cache unexpectedly reported hit");
+    require(cold_fallback.readback(dst3) == blue, "Fallback PSO draw pixels mismatched");
+    if (validate) {
+        cold_fallback.check_gpu_validation();
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -189,6 +286,7 @@ int main(int argc, char** argv) {
         Device device(adapter);
         test_format_support_and_channels(device);
         test_streaming_xbox_tiled_mip_clamp(device);
+        test_depth_twin_reinterpret_and_pso_cache(device, adapter, validate);
         if (validate) {
             device.check_gpu_validation();
         }
