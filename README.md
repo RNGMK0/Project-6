@@ -12,6 +12,11 @@ future queue and allocator changes a byte-for-byte reference. The texture path
 accepts tightly packed RGBA8 rows and uses the device's copy footprint to
 transfer them between staging memory and a GPU texture.
 
+A same-size texture blit records a full-screen draw on the same queue. It copies
+an SRV from a CPU heap into one of two shader-visible slots. A slot and its
+command allocator become reusable after their queue fence completes. Each
+submission retains its source and target textures until completion.
+
 ## Build and test on Windows
 
 Use a 64-bit Windows system with the Visual Studio C++ build tools,
@@ -27,8 +32,9 @@ ctest --test-dir build -C Release --output-on-failure
 CTest uses Microsoft's WARP software adapter. The hardware command selects a
 D3D12-capable GPU using DXGI's high-performance preference when available. Both
 tests verify partial buffer uploads and a 65×7 RGBA8 texture whose rows require
-staging padding. They also check that invalid requests preserve valid resource
-contents. GitHub Actions runs the WARP test on Windows.
+staging padding. Three queued draws use distinct textures and reuse a descriptor
+slot before all output pixels are checked. The test also rejects invalid
+transfers and blit bindings. GitHub Actions runs these checks on Windows.
 
 ## Validate descriptor notifications
 
@@ -55,9 +61,9 @@ Addresses and data layouts require verification against the exact executable.
 
 1. **Host buffer and texture transfers.** Verify synthetic round trips first,
    then use the Xbox XG layout evidence to map texture inputs to linear rows.
-2. **Descriptor notifications.** The host tracker and reference scan are in
-   place. Next, connect verified guest writers, create host resource views, and
-   retire bound slots only after the submitting fence completes.
+2. **Descriptor notifications.** The host tracker, reference scan, and
+   fence-protected texture SRV slots are in place. Next, connect verified guest
+   writers and add the other view types required by the guest adapter.
 3. **Transient constants and commands.** Track the lifetimes of constant-ring
    ranges before moving them into host upload memory. Handle command recording
    after the resource and descriptor paths are verified.

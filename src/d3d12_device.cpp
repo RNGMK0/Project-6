@@ -2,9 +2,11 @@
 
 #include <windows.h>
 #include <d3d12.h>
+#include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -69,6 +71,179 @@ ComPtr<IDXGIAdapter1> select_adapter(Adapter adapter) {
     }
 }
 
+D3D12_RESOURCE_BARRIER transition(
+    ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+    return barrier;
+}
+
+constexpr char blit_shaders[] = R"hlsl(
+Texture2D<float4> image : register(t0);
+
+float4 vertex_main(uint index : SV_VertexID) : SV_Position {
+    float2 corner = float2((index << 1) & 2, index & 2);
+    return float4(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0);
+}
+
+float4 pixel_main(float4 position : SV_Position) : SV_Target {
+    return image.Load(int3(int2(position.xy), 0));
+}
+)hlsl";
+
+ComPtr<ID3DBlob> compile_shader(const char* entry, const char* target) {
+    ComPtr<ID3DBlob> code;
+    ComPtr<ID3DBlob> errors;
+    const auto result = D3DCompile(blit_shaders, sizeof(blit_shaders) - 1, "project6_blit.hlsl",
+        nullptr, nullptr, entry, target, D3DCOMPILE_ENABLE_STRICTNESS, 0,
+        code.GetAddressOf(), errors.GetAddressOf());
+    if (FAILED(result) && errors) {
+        throw std::runtime_error(static_cast<const char*>(errors->GetBufferPointer()));
+    }
+    check(result, "D3DCompile");
+    return code;
+}
+
+struct BlitPipeline {
+    static constexpr UINT slot_count = 2;
+
+    struct Slot {
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> commands;
+        ComPtr<ID3D12Resource> source;
+        ComPtr<ID3D12Resource> target;
+        UINT64 fence = 0;
+    };
+
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> pipeline;
+    ComPtr<ID3D12DescriptorHeap> cpu_srvs;
+    ComPtr<ID3D12DescriptorHeap> visible_srvs;
+    ComPtr<ID3D12DescriptorHeap> rtvs;
+    UINT srv_stride;
+    UINT rtv_stride;
+    std::array<Slot, slot_count> slots;
+    UINT next_slot = 0;
+
+    explicit BlitPipeline(ID3D12Device& device)
+        : srv_stride(device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)),
+          rtv_stride(device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)) {
+        create_pipeline(device);
+        cpu_srvs = create_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1);
+        visible_srvs = create_heap(
+            device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, slot_count, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
+        rtvs = create_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, slot_count);
+        for (auto& slot : slots) {
+            check(device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                      IID_PPV_ARGS(slot.allocator.GetAddressOf())), "Create blit command allocator");
+            check(device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr,
+                      IID_PPV_ARGS(slot.commands.GetAddressOf())), "Create blit command list");
+            check(slot.commands->Close(), "Close initial blit command list");
+        }
+    }
+
+    void record(ID3D12Device& device, UINT index, ID3D12Resource* source, ID3D12Resource* target,
+                UINT width, UINT height) const {
+        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+        view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        view.Texture2D.MipLevels = 1;
+        const auto cpu_srv = cpu_srvs->GetCPUDescriptorHandleForHeapStart();
+        device.CreateShaderResourceView(source, &view, cpu_srv);
+        auto visible_cpu = visible_srvs->GetCPUDescriptorHandleForHeapStart();
+        visible_cpu.ptr += index * srv_stride;
+        device.CopyDescriptorsSimple(1, visible_cpu, cpu_srv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        auto visible_gpu = visible_srvs->GetGPUDescriptorHandleForHeapStart();
+        visible_gpu.ptr += index * srv_stride;
+        auto rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
+        rtv.ptr += index * rtv_stride;
+        device.CreateRenderTargetView(target, nullptr, rtv);
+
+        const auto& slot = slots[index];
+        auto* list = slot.commands.Get();
+        check(slot.allocator->Reset(), "Reset blit command allocator");
+        check(list->Reset(slot.allocator.Get(), pipeline.Get()), "Reset blit command list");
+        const std::array before{
+            transition(source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+            transition(target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET),
+        };
+        list->ResourceBarrier(static_cast<UINT>(before.size()), before.data());
+        ID3D12DescriptorHeap* heaps[] = {visible_srvs.Get()};
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetGraphicsRootSignature(root.Get());
+        list->SetGraphicsRootDescriptorTable(0, visible_gpu);
+        const D3D12_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
+        const D3D12_RECT bounds{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+        list->RSSetViewports(1, &viewport);
+        list->RSSetScissorRects(1, &bounds);
+        list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list->DrawInstanced(3, 1, 0, 0);
+        const std::array after{
+            transition(source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+            transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON),
+        };
+        list->ResourceBarrier(static_cast<UINT>(after.size()), after.data());
+        check(list->Close(), "Close blit command list");
+    }
+
+private:
+    static ComPtr<ID3D12DescriptorHeap> create_heap(
+        ID3D12Device& device, D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count,
+        D3D12_DESCRIPTOR_HEAP_FLAGS flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE) {
+        const D3D12_DESCRIPTOR_HEAP_DESC desc{type, count, flags, 0};
+        ComPtr<ID3D12DescriptorHeap> heap;
+        check(device.CreateDescriptorHeap(&desc, IID_PPV_ARGS(heap.GetAddressOf())), "Create blit descriptor heap");
+        return heap;
+    }
+
+    void create_pipeline(ID3D12Device& device) {
+        const D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+        D3D12_ROOT_PARAMETER parameter{};
+        parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        parameter.DescriptorTable = {1, &range};
+        parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        const D3D12_ROOT_SIGNATURE_DESC signature{
+            1, &parameter, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+        };
+        ComPtr<ID3DBlob> serialized;
+        check(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1,
+                  serialized.GetAddressOf(), nullptr), "Serialize blit root signature");
+        check(device.CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+                  IID_PPV_ARGS(root.GetAddressOf())), "Create blit root signature");
+        const auto vertex = compile_shader("vertex_main", "vs_5_0");
+        const auto pixel = compile_shader("pixel_main", "ps_5_0");
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = root.Get();
+        desc.VS = {vertex->GetBufferPointer(), vertex->GetBufferSize()};
+        desc.PS = {pixel->GetBufferPointer(), pixel->GetBufferSize()};
+        desc.SampleMask = std::numeric_limits<UINT>::max();
+        auto& blend = desc.BlendState.RenderTarget[0];
+        blend.SrcBlend = blend.SrcBlendAlpha = D3D12_BLEND_ONE;
+        blend.DestBlend = blend.DestBlendAlpha = D3D12_BLEND_ZERO;
+        blend.BlendOp = blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        blend.LogicOp = D3D12_LOGIC_OP_NOOP;
+        blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        desc.RasterizerState.DepthClipEnable = TRUE;
+        desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        desc.DepthStencilState.FrontFace = {
+            D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS
+        };
+        desc.DepthStencilState.BackFace = desc.DepthStencilState.FrontFace;
+        desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        desc.NumRenderTargets = 1;
+        desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        check(device.CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(pipeline.GetAddressOf())),
+              "Create blit pipeline state");
+    }
+};
+
 } // namespace
 
 struct Device::State {
@@ -79,8 +254,10 @@ struct Device::State {
     ComPtr<ID3D12GraphicsCommandList> commands;
     ComPtr<ID3D12Fence> fence;
     FenceEvent event;
-    std::mutex transfer_mutex;
+    std::mutex queue_mutex;
     UINT64 sequence = 0;
+    HRESULT queue_error = S_OK;
+    std::unique_ptr<BlitPipeline> blits;
     // Keep both resources alive until completion, including on a failed wait.
     ComPtr<ID3D12Resource> pending_resource;
     ComPtr<ID3D12Resource> pending_staging;
@@ -103,6 +280,18 @@ struct Device::State {
               "CreateCommandList");
         check(commands->Close(), "Close initial command list");
         check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())), "CreateFence");
+    }
+
+    ~State() {
+        if (sequence == 0 || FAILED(device->GetDeviceRemovedReason())) {
+            return;
+        }
+        if (FAILED(queue_error) && FAILED(queue->Signal(fence.Get(), sequence))) {
+            return;
+        }
+        if (fence->GetCompletedValue() < sequence) {
+            fence->SetEventOnCompletion(sequence, nullptr);
+        }
     }
 
     ComPtr<ID3D12Resource> allocate(
@@ -131,41 +320,93 @@ struct Device::State {
         return allocate(desc, type, state);
     }
 
-    template <typename Record>
-    void submit_copy(const ComPtr<ID3D12Resource>& resource, const ComPtr<ID3D12Resource>& staging,
-                     D3D12_RESOURCE_STATES copy_state, Record record) {
-        const std::lock_guard lock(transfer_mutex);
+    UINT64 next_completion() const {
+        check(queue_error, "D3D12 queue submission");
         if (pending_resource) {
             throw std::runtime_error("D3D12 transfer queue has a submission without confirmed completion");
         }
         if (sequence == std::numeric_limits<UINT64>::max() - 1) {
-            throw std::overflow_error("D3D12 transfer fence value exhausted");
+            throw std::overflow_error("D3D12 queue fence value exhausted");
         }
+        return sequence + 1;
+    }
+
+    void enqueue(ID3D12CommandList* list, UINT64 complete) {
+        ID3D12CommandList* lists[] = {list};
+        queue->ExecuteCommandLists(1, lists);
+        sequence = complete;
+        queue_error = queue->Signal(fence.Get(), complete);
+        check(queue_error, "Signal D3D12 queue fence");
+    }
+
+    void wait_for(UINT64 value) {
+        auto completed = fence->GetCompletedValue();
+        if (completed < value) {
+            check(fence->SetEventOnCompletion(value, event.handle), "SetEventOnCompletion");
+            if (WaitForSingleObject(event.handle, INFINITE) != WAIT_OBJECT_0) {
+                throw std::runtime_error("Waiting for the D3D12 queue fence failed");
+            }
+            completed = fence->GetCompletedValue();
+        }
+        check(device->GetDeviceRemovedReason(), "D3D12 queue device status");
+        if (completed < value || completed == std::numeric_limits<UINT64>::max()) {
+            throw std::runtime_error("D3D12 queue fence did not report a valid completion");
+        }
+        if (blits) {
+            for (auto& slot : blits->slots) {
+                if (slot.fence != 0 && slot.fence <= completed) {
+                    slot.source.Reset();
+                    slot.target.Reset();
+                    slot.fence = 0;
+                }
+            }
+        }
+    }
+
+    template <typename Record>
+    void submit_copy(const ComPtr<ID3D12Resource>& resource, const ComPtr<ID3D12Resource>& staging,
+                     D3D12_RESOURCE_STATES copy_state, Record record) {
+        const std::lock_guard lock(queue_mutex);
+        const auto complete = next_completion();
 
         check(allocator->Reset(), "Reset command allocator");
         check(commands->Reset(allocator.Get(), nullptr), "Reset command list");
-        D3D12_RESOURCE_BARRIER transition{};
-        transition.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        transition.Transition = {resource.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                                 D3D12_RESOURCE_STATE_COMMON, copy_state};
-        commands->ResourceBarrier(1, &transition);
+        auto barrier = transition(resource.Get(), D3D12_RESOURCE_STATE_COMMON, copy_state);
+        commands->ResourceBarrier(1, &barrier);
         record(commands.Get());
-        std::swap(transition.Transition.StateBefore, transition.Transition.StateAfter);
-        commands->ResourceBarrier(1, &transition);
+        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        commands->ResourceBarrier(1, &barrier);
         check(commands->Close(), "Close transfer command list");
 
-        const auto complete = sequence + 1;
-        check(fence->SetEventOnCompletion(complete, event.handle), "SetEventOnCompletion");
         pending_resource = resource;
         pending_staging = staging;
-        ID3D12CommandList* lists[] = {commands.Get()};
-        queue->ExecuteCommandLists(1, lists);
-        check(queue->Signal(fence.Get(), complete), "Signal transfer fence");
-        if (WaitForSingleObject(event.handle, INFINITE) != WAIT_OBJECT_0) {
-            throw std::runtime_error("Waiting for the D3D12 transfer fence failed");
+        enqueue(commands.Get(), complete);
+        wait_for(complete);
+        pending_staging.Reset();
+        pending_resource.Reset();
+    }
+
+    void blit(const ComPtr<ID3D12Resource>& source, const ComPtr<ID3D12Resource>& target, UINT width, UINT height) {
+        const std::lock_guard lock(queue_mutex);
+        const auto complete = next_completion();
+        if (!blits) {
+            blits = std::make_unique<BlitPipeline>(*device.Get());
         }
-        check(device->GetDeviceRemovedReason(), "D3D12 transfer device status");
-        sequence = complete;
+        const auto index = blits->next_slot;
+        auto& slot = blits->slots[index];
+        wait_for(slot.fence);
+        blits->record(*device.Get(), index, source.Get(), target.Get(), width, height);
+        slot.source = source;
+        slot.target = target;
+        slot.fence = complete;
+        enqueue(slot.commands.Get(), complete);
+        blits->next_slot = (index + 1) % BlitPipeline::slot_count;
+    }
+
+    void wait_idle() {
+        const std::lock_guard lock(queue_mutex);
+        check(queue_error, "D3D12 queue submission");
+        wait_for(sequence);
         pending_staging.Reset();
         pending_resource.Reset();
     }
@@ -200,6 +441,7 @@ struct Device::Texture2D::Resource {
     UINT rows{};
     std::size_t row_bytes{};
     std::size_t staging_bytes{};
+    TextureUsage usage{};
 };
 
 Device::Buffer::Buffer(std::unique_ptr<Resource> resource) : resource_(std::move(resource)) {}
@@ -277,7 +519,8 @@ std::vector<std::byte> Device::readback(const Buffer& source, std::size_t offset
     return result;
 }
 
-Device::Texture2D Device::create_rgba8_texture(std::uint32_t width, std::uint32_t height) const {
+Device::Texture2D Device::create_rgba8_texture(
+    std::uint32_t width, std::uint32_t height, TextureUsage usage) const {
     constexpr auto max_dimension = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
     if (width == 0 || height == 0 || width > max_dimension || height > max_dimension) {
         throw std::invalid_argument("RGBA8 texture dimensions exceed the D3D12 limits");
@@ -291,6 +534,8 @@ Device::Texture2D Device::create_rgba8_texture(std::uint32_t width, std::uint32_
     desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc.Flags = usage == TextureUsage::RenderTarget ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                                                      : D3D12_RESOURCE_FLAG_NONE;
 
     auto resource = std::make_unique<Texture2D::Resource>();
     UINT64 row_bytes = 0;
@@ -306,6 +551,7 @@ Device::Texture2D Device::create_rgba8_texture(std::uint32_t width, std::uint32_
     resource->texture = state_->allocate(desc, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
     resource->row_bytes = static_cast<std::size_t>(row_bytes);
     resource->staging_bytes = static_cast<std::size_t>(staging_bytes);
+    resource->usage = usage;
     return Texture2D(std::move(resource));
 }
 
@@ -353,6 +599,20 @@ std::vector<std::byte> Device::readback(const Texture2D& source) const {
     const D3D12_RANGE no_writes{0, 0};
     staging->Unmap(0, &no_writes);
     return pixels;
+}
+
+void Device::blit(const Texture2D& source, const Texture2D& destination) const {
+    const auto& input = check_texture(source);
+    const auto& output = check_texture(destination);
+    if (&input == &output || output.usage != TextureUsage::RenderTarget ||
+        input.row_bytes != output.row_bytes || input.rows != output.rows) {
+        throw std::invalid_argument("Blit requires distinct, equally sized textures and a render target destination");
+    }
+    state_->blit(input.texture, output.texture, input.footprint.Footprint.Width, input.rows);
+}
+
+void Device::wait_idle() const {
+    state_->wait_idle();
 }
 
 } // namespace project6::rhi
