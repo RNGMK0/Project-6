@@ -20,6 +20,8 @@ portable CTest target, and four-draw pixel checks now pass on Windows Release.
 The mapped constant ring shares the direct-queue fence with each descriptor table
 and command allocator. WARP and hardware draws match every expected byte. Confirm
 the hardware adapter's PCI identity before recording it as an RTX 3050 result.
+The blit now uses the host-neutral descriptor table translator. Its Windows
+test deserializes the layout and creates a native root signature on WARP.
 
 ## Current boundaries
 
@@ -31,4 +33,4 @@ material, game files, and extracts outside the repository.
 
 The active local checkout is `D:\Project 6\rhi` on `codex/rhi-continuation`,
 based on `rhi-constant-upload` at `7ded38c`. Use the backlog to continue with
-the PE import inventory, root-signature translation, and target adapter identity.
+the PE import inventory, additional descriptor execution, and target adapter identity.

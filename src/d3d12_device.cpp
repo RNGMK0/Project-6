@@ -1,5 +1,6 @@
 #include "project6/rhi.hpp"
 #include "project6/constant_ring.hpp"
+#include "project6/d3d12_root_signature.hpp"
 
 #include <windows.h>
 #include <d3d12.h>
@@ -226,21 +227,14 @@ private:
     }
 
     void create_pipeline(ID3D12Device& device) {
-        const D3D12_DESCRIPTOR_RANGE ranges[]{
-            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
-            {D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 0, 0, 1},
+        constexpr std::array ranges{
+            DescriptorTableRange{DescriptorKind::ShaderResource, 1, 0, 0},
+            DescriptorTableRange{DescriptorKind::ConstantBuffer, 1, 0, 0},
         };
-        D3D12_ROOT_PARAMETER parameter{};
-        parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        parameter.DescriptorTable = {views_per_slot, ranges};
-        parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        const D3D12_ROOT_SIGNATURE_DESC signature{
-            1, &parameter, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
-        };
-        ComPtr<ID3DBlob> serialized;
-        check(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1,
-                  serialized.GetAddressOf(), nullptr), "Serialize blit root signature");
-        check(device.CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+        static_assert(ranges.size() == views_per_slot);
+        const std::array tables{DescriptorTable{ranges, ShaderVisibility::Pixel}};
+        const auto serialized = serialize_d3d12_descriptor_tables(tables, true);
+        check(device.CreateRootSignature(0, serialized.data(), serialized.size(),
                   IID_PPV_ARGS(root.GetAddressOf())), "Create blit root signature");
         const auto vertex = compile_shader("vertex_main", "vs_5_0");
         const auto pixel = compile_shader("pixel_main", "ps_5_0");
