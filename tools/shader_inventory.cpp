@@ -68,6 +68,12 @@ int main(int argc, char** argv) {
                           << " samplers=" << part.root_signature->static_sampler_count
                           << " flags=0x" << std::hex << part.root_signature->flags << std::dec;
             }
+            if (part.priv_root_signature) {
+                std::cout << " priv_params=" << static_cast<unsigned>(part.priv_root_signature->parameter_count)
+                          << " priv_samplers=" << static_cast<unsigned>(part.priv_root_signature->static_sampler_count)
+                          << " priv_flags=0x" << std::hex << part.priv_root_signature->flags
+                          << " priv_hash=0x" << part.priv_root_signature->cache_hash_key << std::dec;
+            }
             if (part.signature) {
                 std::cout << " elements=" << part.signature->element_count;
             }

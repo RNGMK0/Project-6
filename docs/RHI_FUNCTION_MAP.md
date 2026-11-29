@@ -88,3 +88,22 @@ All RVAs are relative to `0x140000000`. Calling convention is Microsoft x64 (`rc
 | `0x2483f40..0x248417b`, `0x2484180..0x2484321`, `0x24846d0..0x2484a6a` | 3 functions | `sga_present_prepare` | `void __fastcall (...)` | Calibrates clock (`GetTimestampFrequency` `+0x90`), constructs present planes, schedules opcode-2 submission packet | **Verified (Disasm)** | Direct disasm of `0x2484180` & `0x24846d0` |
 | `0x5a86180..0x5a86244` | 196 B | `sga_queue_wrapper_init` | `bool __fastcall (QueueWrapper* w, ID3D12CommandQueue* q, bool flag)` | Calls `0x1d0b2b0` (`CreateFence` `IID 0x61e0618`), sets `[w]=q`, `[w+0x10]=fence`, `[w+0x30]=1`, init lock-free ring state at `+0x5040` | **Verified (Disasm)** | Full disasm verified |
 | `0x2490080..0x24900fe` | 126 B | `sga_gpu_suspend_resume` | `void __fastcall ()` | Calls `SuspendX` (`+0xB8`), `ResumeX` (`+0xC0`), `ScheduleFrameEventX` (`+0x278`) | **Verified (Disasm)** | Full disasm verified |
+
+---
+
+## 6. Verified Binary Layouts (`game_scarlett_master.exe` Disassembly)
+
+- **`grcBuffer` (`0x006dc20`)**:
+  - `+0x08` (`u32`): `element_stride`
+  - `+0x0C` (`u16 & 0x0FFF`): `element_count`
+  - `+0x0E` (`u16`): `flags` (`(flags & 7) != 0` aligns size up to 16 B)
+  - `+0x10` (`u8`): pool (`bits 1:0`), subpool (`bits 4:3`), owned (`bit 2`)
+  - `+0x20` (`ID3D12Resource*`), `+0x38` (16 B inline descriptor slot)
+- **`grcTexture` (`0x164db0`, `0x193de10`, `0x4ecc940`)**:
+  - `+0x38..+0x45` (`14 B`): `u16 width`, `u16 height`, `u16 depth_or_array`, `u8 dimension` (`2`=2D, `3`=3D), `u8 dxgi_format`, `+0x40` layout metric, `u8 sample_mode_index` (`0x61EDB14`), `u8 mip_levels`, `u8 view_flags`, `u8 residency_flags` (`0x10`=placed streaming, `0x08`=dynamic committed), `u8 usage_flags` (`1`=DSV, `2`=UAV)
+- **`RenderCtx` (`0x0032520`)**:
+  - `+0x12320` (`xmm`): shader bundle key; `+0x12328`: `PsoEffectGroup*` (`+0x80` -> root signature); `+0x12330` / `+0x123B0`: active / cached `GraphicsPso*` (`pso+0x38` -> `ID3D12PipelineState*`); `+0x1237D` / `+0x123FD`: topology; `+0x12380` / `+0x12400`: shading rate; `+0x12410`: 9 B state key; `+0x126E2`: async compile wait flag; `+0x12780` / `+0x127C8`: command list pool / open `ID3D12GraphicsCommandList*`
+- **DXBC `PRIV` Compact Root Signature (`0x0fa09f0`, `0x55ac630`)**:
+  - `PRIV` payload `+0x00..0x01`: magic `0xDC, 0xE2`; `+0x02`: `u8 num_parameters`; `+0x03..0x04`: `u16 flags` (`dword [part+0x0B]` used as RB-tree cache key in `[0x75E7760]`); `+0x07`: `u8 num_static_samplers`; `+0x08..`: packed root parameters followed by nibble-packed 52-byte `D3D12_STATIC_SAMPLER_DESC` entries
+- **`0xDCE7` Runtime Shader Header (`0x086f8e0`, `0x51189f0`)**:
+  - `+0x00..0x01`: `0xDCE7` LE; `+0x02`: mode (`0x0D` = raw RFC 1951 deflate via `0x025d6a0`, `0x03` = uncompressed memcpy); `+0x04`: `u32 total_packed_bytes` (`deflate_len = n - 12`); `+0x08`: `u32 unpacked_bytes`; `+0x0C..`: payload -> `D3D12_SHADER_BYTECODE { pShaderBytecode, unpacked_bytes }`
