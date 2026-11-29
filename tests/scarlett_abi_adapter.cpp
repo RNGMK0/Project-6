@@ -130,6 +130,22 @@ void test_build_lock_and_address_translation() {
   require(cpu.has_value() && cpu->value == 0x2000123400ULL, "GPU->CPU VA reverse translation failed");
   require(!pool.translate_cpu_to_gpu({0x1FFFFFFF00ULL}).has_value(), "Out-of-range low VA accepted");
   require(!pool.translate_cpu_to_gpu({0x2040000000ULL}).has_value(), "Exclusive upper bound VA accepted");
+
+  // RAGE uses a DWORD count and the low 12 bits of a WORD stride.
+  std::vector<std::byte> buffer_fields(9, std::byte{0});
+  put_u32(buffer_fields, 0, 65537U);
+  put_u16(buffer_fields, 4, 0xF003U);
+  put_u16(buffer_fields, 6, 4U);
+  const auto buffer = decode_grc_buffer_desc(buffer_fields);
+  require(buffer.has_value() && buffer->element_count == 65537U && buffer->element_stride == 3U &&
+              buffer->backing_bytes == 196611U && buffer->byte_size == 196624U,
+          "Buffer count, stride, backing extent or aligned resource width disagrees with the original ABI");
+  put_u16(buffer_fields, 6, 0U);
+  const auto unaligned = decode_grc_buffer_desc(buffer_fields);
+  require(unaligned.has_value() && unaligned->byte_size == unaligned->backing_bytes,
+          "Unflagged buffer resource width should equal its backing extent");
+  put_u32(buffer_fields, 0, 0xFFFFFFFFU);
+  require(!decode_grc_buffer_desc(buffer_fields).has_value(), "An overflowing buffer extent was accepted");
 }
 
 void test_bridge_end_to_end(Device& dev) {
@@ -141,7 +157,7 @@ void test_bridge_end_to_end(Device& dev) {
   ScarlettRhiBridge bridge(dev, valid_options());
   bridge.set_linear_pool({{0x2000000000ULL}, 0x10000000ULL, {0x9000000000ULL}});
 
-  // 1. Raw grcBuffer (`+0x08`: stride=16, count=4, flags=4 -> 64 bytes).
+  // 1. Raw grcBuffer (`+0x08`: count=16, stride=4, flags=4 -> 64 bytes).
   std::vector<std::byte> raw_buf(9, std::byte{0});
   put_u32(raw_buf, 0, 16U);
   put_u16(raw_buf, 4, 4U);

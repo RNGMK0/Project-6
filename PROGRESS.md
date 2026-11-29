@@ -53,6 +53,10 @@ hardware.
   `PRIV`, recorded 10 by 12 target and authored root buffer. Both the valid
   and missing-varying cases matched all 120 pixels. All 20 strict CTest cases
   passed. The original game-provided backing and draw start are still needed.
+- The bridge now decodes the verified `grcBuffer` DWORD count and low-12-bit
+  stride correctly. It keeps the original backing extent alongside the
+  aligned resource width. All 20 strict CTest cases passed, including fixtures
+  for large element counts, stride flags, both alignment paths and overflow.
 - Live acceptance still needs an authorized offline host event, a validated
   call path into `ScarlettRhiBridge`, shader execution and a native frame.
 

@@ -94,8 +94,10 @@ All RVAs are relative to `0x140000000`. Calling convention is Microsoft x64 (`rc
 ## 6. Verified Binary Layouts (`game_scarlett_master.exe` Disassembly)
 
 - **`grcBuffer` (`0x006dc20`)**:
-  - `+0x08` (`u32`): `element_stride`
-  - `+0x0C` (`u16 & 0x0FFF`): `element_count`
+  - `+0x08` (`u32`): element count.
+  - `+0x0C` (`u16 & 0x0FFF`): structure stride. `0x4ec5bb0` puts this value
+    into the buffer SRV's `StructureByteStride`, and `0x6ebb77` derives its
+    element count by dividing the byte extent by the same stride.
   - `+0x0E` (`u16`): `flags` (`(flags & 7) != 0` aligns size up to 16 B)
   - `+0x10` (`u8`): pool (`bits 1:0`), subpool (`bits 4:3`), owned (`bit 2`)
   - `+0x20` (`ID3D12Resource*`), `+0x38` (16 B inline descriptor slot)

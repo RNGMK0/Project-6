@@ -137,10 +137,11 @@ struct ConsoleFormatCompatibility {
 
 /// Decoded subset of RAGE's buffer creation fields (`0x006dc20`: `+0x08..+0x10`).
 struct RawGrcBufferDesc {
-  std::uint32_t element_stride = 0;
-  std::uint16_t element_count = 0;
+  std::uint32_t element_count = 0;
+  std::uint16_t element_stride = 0;
   std::uint16_t flags = 0;
   std::uint8_t pool_bits = 0;
+  std::uint32_t backing_bytes = 0;
   std::uint32_t byte_size = 0;
 };
 

@@ -170,8 +170,8 @@ std::optional<RawGrcBufferDesc> decode_grc_buffer_desc(std::span<const std::byte
     return std::nullopt;
   }
   RawGrcBufferDesc out;
-  out.element_stride = read_u32(raw_bytes_from_0x08, 0U);
-  out.element_count = static_cast<std::uint16_t>(read_u16(raw_bytes_from_0x08, 4U) & 0x0FFFU);
+  out.element_count = read_u32(raw_bytes_from_0x08, 0U);
+  out.element_stride = static_cast<std::uint16_t>(read_u16(raw_bytes_from_0x08, 4U) & 0x0FFFU);
   out.flags = read_u16(raw_bytes_from_0x08, 6U);
   out.pool_bits = std::to_integer<std::uint8_t>(raw_bytes_from_0x08[8U]);
   const std::uint64_t raw_size =
@@ -181,6 +181,7 @@ std::optional<RawGrcBufferDesc> decode_grc_buffer_desc(std::span<const std::byte
   if (aligned > std::numeric_limits<std::uint32_t>::max()) {
     return std::nullopt;
   }
+  out.backing_bytes = static_cast<std::uint32_t>(raw_size);
   out.byte_size = static_cast<std::uint32_t>(aligned);
   return out;
 }
