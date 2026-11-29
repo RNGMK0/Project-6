@@ -26,6 +26,8 @@ Append `--validate` to the WARP or hardware command to repeat the GPU-based
 validation run. Both adapters reported zero D3D12 errors.
 The blit now uses the host-neutral descriptor table translator. Its Windows
 test deserializes the layout and creates a native root signature on WARP.
+A separate WARP dispatch binds an SRV, UAV and sampler and checks 96 output
+bytes. Both the dispatch and transfer tests passed 15 consecutive runs.
 The PE import inventory found five graphics imports in the local x64 image.
 Names and slot locations agree with `dumpbin`. The input hash was unchanged.
 Run `p6_pe_import_inventory <image.exe> --graphics` to repeat the inventory.

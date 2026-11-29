@@ -14,7 +14,7 @@ hardware.
   malformed inputs. It found five named graphics imports in the local x64
   image. `dumpbin` confirmed the names and table locations. A before-and-after
   SHA-256 comparison confirmed identical input bytes.
-- MSVC Release and all five CTest cases pass locally. The mapped CBV ring
+- MSVC Release and all six CTest cases pass locally. The mapped CBV ring
   preserves distinct constants across four WARP draws that reuse two slots.
   The same pixel checks pass natively on the RTX 3050 Laptop GPU (PCI
   `10DE:25A2`, subsystem `13B61462`, NVIDIA driver `610.78`). The DXGI label
@@ -24,12 +24,15 @@ hardware.
   test checks range order, register spaces, offsets, visibility, and all four
   descriptor kinds. The blit binds the translated SRV/CBV table and matches
   all expected pixels on WARP and the hardware adapter.
+- WARP compute binds an SRV, a structured-buffer UAV, and a separate sampler
+  table from the host-neutral layout. The workload matched all 96 output bytes
+  across 15 consecutive integrated runs.
 
 ## Backlog
 
 | Priority | Work | Acceptance evidence |
 | --- | --- | --- |
-| 2 | Expand host descriptor support. | Verify view type, format, lifetime and fence retirement with synthetic GPU draws or dispatches. |
+| 2 | Add reusable fence-retired UAV and sampler bindings to the host adapter. | Execute overlapping dispatches, retire the bindings safely, and compare readback when the same descriptor slots are reused. |
 | 3 | Decode the verified title's texture layout and graphics command contracts. | Compare independent synthetic and authorized local observations against the exact build. |
 | 3 | Build the guest-facing graphics adapter and shader translation path. | Run an original fixture through guest input, host command recording, and pixel readback. |
 | 4 | Exercise target-title rendering, streaming and presentation. | Compare frame captures, including streets, shadows, and textures under streaming pressure. |

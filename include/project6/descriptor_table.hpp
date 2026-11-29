@@ -22,8 +22,8 @@ enum class ShaderVisibility {
     Pixel,
 };
 
-inline constexpr auto append_descriptor_range = std::numeric_limits<std::uint32_t>::max();
-inline constexpr auto unbounded_descriptor_count = std::numeric_limits<std::uint32_t>::max();
+inline constexpr auto append_descriptor_range = (std::numeric_limits<std::uint32_t>::max)();
+inline constexpr auto unbounded_descriptor_count = (std::numeric_limits<std::uint32_t>::max)();
 
 struct DescriptorTableRange {
     DescriptorKind kind;

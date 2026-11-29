@@ -45,9 +45,14 @@ if(WIN32)
         target_link_libraries(rhi_root_signature_test PRIVATE project6_rhi d3d12 dxgi)
         add_test(NAME rhi.warp.root_signature COMMAND rhi_root_signature_test)
 
+        add_executable(rhi_descriptor_dispatch_test tests/d3d12_descriptor_dispatch.cpp)
+        target_link_libraries(rhi_descriptor_dispatch_test PRIVATE project6_rhi d3d12 dxgi d3dcompiler)
+        add_test(NAME rhi.warp.descriptor_dispatch COMMAND rhi_descriptor_dispatch_test)
+
         add_executable(rhi_transfer_test tests/transfer_roundtrip.cpp)
         target_link_libraries(rhi_transfer_test PRIVATE project6_rhi)
         add_test(NAME rhi.warp.transfer_roundtrip COMMAND rhi_transfer_test --warp)
-        set_tests_properties(rhi.warp.root_signature rhi.warp.transfer_roundtrip PROPERTIES TIMEOUT 60)
+        set_tests_properties(rhi.warp.root_signature rhi.warp.descriptor_dispatch
+                             rhi.warp.transfer_roundtrip PROPERTIES TIMEOUT 60)
     endif()
 endif()
