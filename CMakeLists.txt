@@ -19,7 +19,7 @@ if(WIN32)
     target_include_directories(project6_rhi PUBLIC include)
     target_compile_features(project6_rhi PUBLIC cxx_std_20)
     target_compile_definitions(project6_rhi PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-    target_link_libraries(project6_rhi PUBLIC project6_descriptors PRIVATE d3d12 dxgi)
+    target_link_libraries(project6_rhi PUBLIC project6_descriptors PRIVATE d3d12 dxgi d3dcompiler)
 
     if(BUILD_TESTING)
         add_executable(rhi_transfer_test tests/transfer_roundtrip.cpp)
