@@ -8,6 +8,9 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <list>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -22,6 +25,7 @@ namespace project6::scarlett_abi {
 struct ScarlettBuildConstants {
   static constexpr std::uint32_t kTimeDateStamp = 0x6af783d4U;
   static constexpr std::uint64_t kImageBase = 0x140000000ULL;
+  static constexpr std::uint32_t kImageSize = 0x0b06d000U;
   static constexpr std::string_view kSha256 =
       "E95020B2FA4A721DB3DF59FDECF75621730AC559D8835252F6C3B658D5A08993";
 };
@@ -52,6 +56,7 @@ struct ScarlettHookRvaTable {
 struct BuildIdentityProbe {
   std::uint32_t time_date_stamp = 0;
   std::uint64_t image_base = 0;
+  std::uint32_t image_size = 0;
   std::string sha256_hex;
 };
 
@@ -59,6 +64,8 @@ struct AdapterActivationOptions {
   // Must be enabled explicitly; keeps guest ABI paths opt-in per project contract.
   bool opt_in_enabled = false;
   BuildIdentityProbe build_identity;
+  std::size_t max_cached_shaders = 4096U;
+  std::size_t max_transfer_log_entries = 4096U;
 };
 
 [[nodiscard]] bool verify_build_identity(const BuildIdentityProbe& probe) noexcept;
@@ -191,7 +198,7 @@ class ScarlettRhiBridge {
   ScarlettRhiBridge& operator=(const ScarlettRhiBridge&) = delete;
 
   void set_linear_pool(const GpuLinearPoolRange& pool) noexcept;
-  [[nodiscard]] const GpuLinearPoolRange& linear_pool() const noexcept { return pool_; }
+  [[nodiscard]] GpuLinearPoolRange linear_pool() const noexcept;
 
   [[nodiscard]] std::optional<HostResourceId> find_by_guest_cpu(GuestCpuAddress cpu) const noexcept;
   [[nodiscard]] std::optional<HostResourceId> find_by_guest_gpu(GuestGpuAddress gpu) const noexcept;
@@ -229,12 +236,16 @@ class ScarlettRhiBridge {
                              std::uint32_t source_mip = 0,
                              std::uint32_t destination_mip = 0);
 
+  /// Queues a real D3D12 resource barrier transition, flushed either by flush_barriers() or prior to GPU ops.
   void transition_resource(HostResourceId id, EngineResourceState new_state);
+  std::size_t flush_barriers();
+  [[nodiscard]] std::size_t pending_barrier_count() const noexcept;
 
-  /// Unpacks a runtime 0xDCE7 shader envelope (`0x086f8e0` / `0x51189f0`) and caches DXBC inventory by key.
-  const CachedShaderMetadata& unpack_and_register_shader(std::uint64_t shader_key,
-                                                         std::span<const std::byte> dce7_blob);
-  [[nodiscard]] const CachedShaderMetadata* find_cached_shader(std::uint64_t shader_key) const noexcept;
+  /// Unpacks a runtime 0xDCE7 shader envelope (`0x086f8e0` / `0x51189f0`) and caches DXBC inventory in a bounded LRU.
+  CachedShaderMetadata unpack_and_register_shader(std::uint64_t shader_key,
+                                                  std::span<const std::byte> dce7_blob);
+  [[nodiscard]] std::optional<CachedShaderMetadata> find_cached_shader(std::uint64_t shader_key) noexcept;
+  [[nodiscard]] std::size_t shader_cache_size() const noexcept;
 
   /// Blits from a resident mip of source (auto-clamping `source_mip`) into destination render target.
   void blit_resident(HostResourceId source, HostResourceId destination, const project6::rhi::BlitOptions& opts = {});
@@ -242,12 +253,12 @@ class ScarlettRhiBridge {
   [[nodiscard]] std::vector<std::byte> readback_texture_mip(HostResourceId id, std::uint32_t mip = 0);
   [[nodiscard]] std::vector<std::byte> readback_buffer(HostResourceId id, std::size_t offset, std::size_t bytes);
 
-  /// Queues a resource for destruction only once GPU/queue progress passes `completion_fence`.
+  /// Queues a resource for destruction only once GPU/queue progress passes `completion_fence` and its D3D12 fence.
   void schedule_retire(HostResourceId id, std::uint64_t completion_fence);
   std::size_t retire_completed_fences(std::uint64_t completed_fence);
-  [[nodiscard]] std::size_t live_resource_count() const noexcept { return resources_.size(); }
-  [[nodiscard]] std::size_t pending_retirement_count() const noexcept { return pending_retirements_.size(); }
-  [[nodiscard]] const std::vector<TransferRecord>& transfer_log() const noexcept { return transfers_; }
+  [[nodiscard]] std::size_t live_resource_count() const noexcept;
+  [[nodiscard]] std::size_t pending_retirement_count() const noexcept;
+  [[nodiscard]] std::vector<TransferRecord> transfer_log() const;
 
  private:
   struct Entry {
@@ -256,21 +267,37 @@ class ScarlettRhiBridge {
   };
   struct PendingRetirement {
     std::uint64_t completion_fence = 0;
+    std::uint64_t host_queue_fence = 0;
     Entry entry;
   };
+  struct PendingBarrier {
+    HostResourceId id{};
+    EngineResourceState state = EngineResourceState::Common;
+  };
+  struct ShaderCacheEntry {
+    CachedShaderMetadata metadata;
+    std::list<std::uint64_t>::iterator lru_it;
+  };
 
-  Entry& require_entry(HostResourceId id);
+  Entry& require_entry_locked(HostResourceId id);
+  std::size_t flush_barriers_locked();
+  void record_transfer_locked(TransferRecord rec);
 
   project6::rhi::Device& host_device_;
+  mutable std::mutex mutex_;
   GpuLinearPoolRange pool_;
+  std::size_t max_cached_shaders_ = 4096U;
+  std::size_t max_transfer_log_entries_ = 4096U;
   std::uint64_t next_id_ = 1;
   std::uint64_t next_fence_ = 1;
   std::unordered_map<std::uint64_t, Entry> resources_;
   std::unordered_map<std::uint64_t, HostResourceId> cpu_index_;
   std::unordered_map<std::uint64_t, HostResourceId> gpu_index_;
-  std::unordered_map<std::uint64_t, CachedShaderMetadata> shader_cache_;
+  std::list<std::uint64_t> shader_lru_;
+  std::unordered_map<std::uint64_t, ShaderCacheEntry> shader_cache_;
+  std::vector<PendingBarrier> pending_barriers_;
   std::vector<PendingRetirement> pending_retirements_;
-  std::vector<TransferRecord> transfers_;
+  std::deque<TransferRecord> transfers_;
 };
 
 }  // namespace project6::scarlett_abi

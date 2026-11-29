@@ -34,14 +34,28 @@ bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
   return true;
 }
 
+project6::rhi::ResourceState to_rhi_state(EngineResourceState state) noexcept {
+  switch (state) {
+    case EngineResourceState::Common: return project6::rhi::ResourceState::Common;
+    case EngineResourceState::CopyDest: return project6::rhi::ResourceState::CopyDest;
+    case EngineResourceState::CopySource: return project6::rhi::ResourceState::CopySource;
+    case EngineResourceState::ShaderResource: return project6::rhi::ResourceState::ShaderResource;
+    case EngineResourceState::RenderTarget: return project6::rhi::ResourceState::RenderTarget;
+    case EngineResourceState::UnorderedAccess: return project6::rhi::ResourceState::UnorderedAccess;
+    case EngineResourceState::DepthWrite: return project6::rhi::ResourceState::DepthWrite;
+  }
+  return project6::rhi::ResourceState::Common;
+}
+
 }  // namespace
 
 bool verify_build_identity(const BuildIdentityProbe& probe) noexcept {
   if (probe.time_date_stamp != ScarlettBuildConstants::kTimeDateStamp ||
-      probe.image_base != ScarlettBuildConstants::kImageBase) {
+      probe.image_base != ScarlettBuildConstants::kImageBase ||
+      probe.image_size != ScarlettBuildConstants::kImageSize) {
     return false;
   }
-  if (!probe.sha256_hex.empty() && !ascii_iequals(probe.sha256_hex, ScarlettBuildConstants::kSha256)) {
+  if (probe.sha256_hex.empty() || !ascii_iequals(probe.sha256_hex, ScarlettBuildConstants::kSha256)) {
     return false;
   }
   return true;
@@ -195,7 +209,9 @@ std::optional<RawGrcTextureDesc> decode_grc_texture_desc(
 
 ScarlettRhiBridge::ScarlettRhiBridge(project6::rhi::Device& host_device,
                                      const AdapterActivationOptions& options)
-    : host_device_(host_device) {
+    : host_device_(host_device),
+      max_cached_shaders_(std::max<std::size_t>(1U, options.max_cached_shaders)),
+      max_transfer_log_entries_(std::max<std::size_t>(1U, options.max_transfer_log_entries)) {
   if (!options.opt_in_enabled) {
     throw std::runtime_error("Scarlett ABI adapter is opt-in only and was not enabled");
   }
@@ -205,6 +221,8 @@ ScarlettRhiBridge::ScarlettRhiBridge(project6::rhi::Device& host_device,
 }
 
 ScarlettRhiBridge::~ScarlettRhiBridge() {
+  std::lock_guard lock(mutex_);
+  pending_barriers_.clear();
   if (!pending_retirements_.empty() || !resources_.empty()) {
     host_device_.wait_idle();
     pending_retirements_.clear();
@@ -213,30 +231,74 @@ ScarlettRhiBridge::~ScarlettRhiBridge() {
 }
 
 void ScarlettRhiBridge::set_linear_pool(const GpuLinearPoolRange& pool) noexcept {
+  std::lock_guard lock(mutex_);
   pool_ = pool;
 }
 
+GpuLinearPoolRange ScarlettRhiBridge::linear_pool() const noexcept {
+  std::lock_guard lock(mutex_);
+  return pool_;
+}
+
 std::optional<HostResourceId> ScarlettRhiBridge::find_by_guest_cpu(GuestCpuAddress cpu) const noexcept {
+  std::lock_guard lock(mutex_);
   const auto it = cpu_index_.find(cpu.value);
   return it != cpu_index_.end() ? std::optional<HostResourceId>(it->second) : std::nullopt;
 }
 
 std::optional<HostResourceId> ScarlettRhiBridge::find_by_guest_gpu(GuestGpuAddress gpu) const noexcept {
+  std::lock_guard lock(mutex_);
   const auto it = gpu_index_.find(gpu.value);
   return it != gpu_index_.end() ? std::optional<HostResourceId>(it->second) : std::nullopt;
 }
 
 std::optional<TrackedResourceMetadata> ScarlettRhiBridge::resource_info(HostResourceId id) const noexcept {
+  std::lock_guard lock(mutex_);
   const auto it = resources_.find(id.value);
   return it != resources_.end() ? std::optional<TrackedResourceMetadata>(it->second.meta) : std::nullopt;
 }
 
-ScarlettRhiBridge::Entry& ScarlettRhiBridge::require_entry(HostResourceId id) {
+ScarlettRhiBridge::Entry& ScarlettRhiBridge::require_entry_locked(HostResourceId id) {
   const auto it = resources_.find(id.value);
   if (it == resources_.end()) {
     throw std::invalid_argument("Unknown host resource ID in Scarlett ABI adapter");
   }
   return it->second;
+}
+
+void ScarlettRhiBridge::record_transfer_locked(TransferRecord rec) {
+  if (transfers_.size() >= max_transfer_log_entries_) {
+    transfers_.pop_front();
+  }
+  transfers_.push_back(rec);
+}
+
+std::size_t ScarlettRhiBridge::flush_barriers_locked() {
+  if (pending_barriers_.empty()) {
+    return 0U;
+  }
+  std::vector<project6::rhi::Device::TextureBarrier> tex_barriers;
+  std::vector<project6::rhi::Device::BufferBarrier> buf_barriers;
+  std::size_t dispatched = 0U;
+  for (const auto& pb : pending_barriers_) {
+    const auto it = resources_.find(pb.id.value);
+    if (it == resources_.end()) {
+      continue;
+    }
+    const auto rhi_state = to_rhi_state(pb.state);
+    if (const auto* tex = std::get_if<project6::rhi::Device::Texture2D>(&it->second.handle)) {
+      tex_barriers.push_back({tex, rhi_state, project6::rhi::Device::kAllMips});
+    } else if (const auto* buf = std::get_if<project6::rhi::Device::Buffer>(&it->second.handle)) {
+      buf_barriers.push_back({buf, rhi_state});
+    }
+    it->second.meta.state = pb.state;
+    ++dispatched;
+  }
+  pending_barriers_.clear();
+  if (!tex_barriers.empty() || !buf_barriers.empty()) {
+    host_device_.transition_barriers(tex_barriers, buf_barriers);
+  }
+  return dispatched;
 }
 
 HostResourceId ScarlettRhiBridge::create_buffer_from_raw(std::span<const std::byte> raw_bytes_from_0x08,
@@ -245,8 +307,9 @@ HostResourceId ScarlettRhiBridge::create_buffer_from_raw(std::span<const std::by
   if (!decoded.has_value() || decoded->byte_size == 0U) {
     throw std::invalid_argument("Invalid RAGE grcBuffer descriptor");
   }
-  const auto gpu_va = pool_.translate_cpu_to_gpu(guest_cpu);
   auto host_buf = host_device_.create_buffer(decoded->byte_size);
+  std::lock_guard lock(mutex_);
+  const auto gpu_va = pool_.translate_cpu_to_gpu(guest_cpu);
   const HostResourceId id{next_id_++};
   TrackedResourceMetadata meta;
   meta.id = id;
@@ -284,6 +347,7 @@ HostResourceId ScarlettRhiBridge::create_texture2d_from_raw(
                                    : project6::rhi::TextureUsage::Sampled;
   auto host_tex = host_device_.create_texture2d(
       decoded->width, decoded->height, *compat.host_format, usage, decoded->mip_levels);
+  std::lock_guard lock(mutex_);
   const auto gpu_va = pool_.translate_cpu_to_gpu(guest_cpu);
   const HostResourceId id{next_id_++};
   TrackedResourceMetadata meta;
@@ -305,27 +369,29 @@ HostResourceId ScarlettRhiBridge::create_texture2d_from_raw(
 }
 
 void ScarlettRhiBridge::upload_buffer(HostResourceId id, std::size_t offset, std::span<const std::byte> bytes) {
-  auto& entry = require_entry(id);
+  std::lock_guard lock(mutex_);
+  flush_barriers_locked();
+  auto& entry = require_entry_locked(id);
   auto* buf = std::get_if<project6::rhi::Device::Buffer>(&entry.handle);
   if (!buf) {
     throw std::invalid_argument("Target resource is not a host buffer");
   }
-  entry.meta.state = EngineResourceState::CopyDest;
   host_device_.upload(*buf, offset, bytes);
   entry.meta.state = EngineResourceState::Common;
-  transfers_.push_back({TransferDirection::GuestToHost, id, 0U, bytes.size(), next_fence_++});
+  record_transfer_locked({TransferDirection::GuestToHost, id, 0U, bytes.size(), next_fence_++});
 }
 
 void ScarlettRhiBridge::upload_texture_raw(HostResourceId id, std::span<const std::byte> packed_bytes, std::uint32_t mip) {
-  auto& entry = require_entry(id);
+  std::lock_guard lock(mutex_);
+  flush_barriers_locked();
+  auto& entry = require_entry_locked(id);
   auto* tex = std::get_if<project6::rhi::Device::Texture2D>(&entry.handle);
   if (!tex) {
     throw std::invalid_argument("Target resource is not a host Texture2D");
   }
-  entry.meta.state = EngineResourceState::CopyDest;
   host_device_.upload(*tex, packed_bytes, mip);
   entry.meta.state = EngineResourceState::Common;
-  transfers_.push_back({TransferDirection::GuestToHost, id, mip, packed_bytes.size(), next_fence_++});
+  record_transfer_locked({TransferDirection::GuestToHost, id, mip, packed_bytes.size(), next_fence_++});
 }
 
 HostResourceId ScarlettRhiBridge::create_depth_stencil_from_raw(
@@ -339,6 +405,13 @@ HostResourceId ScarlettRhiBridge::create_depth_stencil_from_raw(
   auto depth_tex = host_device_.create_texture2d(
       decoded->width, decoded->height, project6::rhi::TextureFormat::D32Float,
       project6::rhi::TextureUsage::DepthStencil, 1U);
+  std::optional<project6::rhi::Device::Texture2D> twin_tex;
+  if (decoded->wants_uav() || twin_uav_cpu.has_value()) {
+    twin_tex = host_device_.create_texture2d(
+        decoded->width, decoded->height, project6::rhi::TextureFormat::R32Uint,
+        project6::rhi::TextureUsage::RenderTarget, 1U);
+  }
+  std::lock_guard lock(mutex_);
   const auto gpu_va = pool_.translate_cpu_to_gpu(guest_cpu);
   const HostResourceId depth_id{next_id_++};
   TrackedResourceMetadata depth_meta;
@@ -349,10 +422,7 @@ HostResourceId ScarlettRhiBridge::create_depth_stencil_from_raw(
   depth_meta.mip_levels = 1U;
   depth_meta.host_format = project6::rhi::TextureFormat::D32Float;
 
-  if (decoded->wants_uav() || twin_uav_cpu.has_value()) {
-    auto twin_tex = host_device_.create_texture2d(
-        decoded->width, decoded->height, project6::rhi::TextureFormat::R32Uint,
-        project6::rhi::TextureUsage::RenderTarget, 1U);
+  if (twin_tex.has_value()) {
     const HostResourceId twin_id{next_id_++};
     TrackedResourceMetadata twin_meta;
     twin_meta.id = twin_id;
@@ -367,7 +437,7 @@ HostResourceId ScarlettRhiBridge::create_depth_stencil_from_raw(
     twin_meta.is_texture = true;
     twin_meta.mip_levels = 1U;
     twin_meta.host_format = project6::rhi::TextureFormat::R32Uint;
-    resources_.emplace(twin_id.value, Entry{twin_meta, std::move(twin_tex)});
+    resources_.emplace(twin_id.value, Entry{twin_meta, std::move(*twin_tex)});
     depth_meta.depth_uav_twin = twin_id;
   }
 
@@ -380,68 +450,98 @@ HostResourceId ScarlettRhiBridge::create_depth_stencil_from_raw(
 }
 
 void ScarlettRhiBridge::clear_depth(HostResourceId depth_id, float depth) {
-  auto& entry = require_entry(depth_id);
+  std::lock_guard lock(mutex_);
+  flush_barriers_locked();
+  auto& entry = require_entry_locked(depth_id);
   auto* tex = std::get_if<project6::rhi::Device::Texture2D>(&entry.handle);
   if (!tex) {
     throw std::invalid_argument("Resource is not a host Texture2D");
   }
-  entry.meta.state = EngineResourceState::DepthWrite;
   host_device_.clear_depth(*tex, depth);
   entry.meta.state = EngineResourceState::Common;
 }
 
 void ScarlettRhiBridge::sync_depth_uav_twin(HostResourceId depth_id) {
-  const auto& depth_entry = require_entry(depth_id);
+  std::lock_guard lock(mutex_);
+  flush_barriers_locked();
+  const auto& depth_entry = require_entry_locked(depth_id);
   if (!depth_entry.meta.depth_uav_twin.has_value()) {
     throw std::invalid_argument("Depth resource does not have a registered UAV twin");
   }
-  reinterpret_view_copy(depth_id, *depth_entry.meta.depth_uav_twin, 0U, 0U);
+  auto& src_entry = require_entry_locked(depth_id);
+  auto& dst_entry = require_entry_locked(*depth_entry.meta.depth_uav_twin);
+  auto* src_tex = std::get_if<project6::rhi::Device::Texture2D>(&src_entry.handle);
+  auto* dst_tex = std::get_if<project6::rhi::Device::Texture2D>(&dst_entry.handle);
+  if (!src_tex || !dst_tex) {
+    throw std::invalid_argument("Depth/UAV twin requires Texture2D resources");
+  }
+  host_device_.copy_reinterpret(*src_tex, *dst_tex, 0U, 0U);
+  src_entry.meta.state = EngineResourceState::Common;
+  dst_entry.meta.state = EngineResourceState::Common;
+  record_transfer_locked({TransferDirection::DeviceToDevice, *depth_entry.meta.depth_uav_twin, 0U, 0U, next_fence_++});
 }
 
 void ScarlettRhiBridge::reinterpret_view_copy(HostResourceId written_id,
                                               HostResourceId read_id,
                                               std::uint32_t source_mip,
                                               std::uint32_t destination_mip) {
-  auto& src_entry = require_entry(written_id);
-  auto& dst_entry = require_entry(read_id);
+  std::lock_guard lock(mutex_);
+  flush_barriers_locked();
+  auto& src_entry = require_entry_locked(written_id);
+  auto& dst_entry = require_entry_locked(read_id);
   auto* src_tex = std::get_if<project6::rhi::Device::Texture2D>(&src_entry.handle);
   auto* dst_tex = std::get_if<project6::rhi::Device::Texture2D>(&dst_entry.handle);
   if (!src_tex || !dst_tex) {
     throw std::invalid_argument("Reinterpret view copy requires Texture2D resources");
   }
-  src_entry.meta.state = EngineResourceState::CopySource;
-  dst_entry.meta.state = EngineResourceState::CopyDest;
   host_device_.copy_reinterpret(*src_tex, *dst_tex, source_mip, destination_mip);
   src_entry.meta.state = EngineResourceState::Common;
   dst_entry.meta.state = EngineResourceState::Common;
-  transfers_.push_back({TransferDirection::DeviceToDevice, read_id, destination_mip, 0U, next_fence_++});
+  record_transfer_locked({TransferDirection::DeviceToDevice, read_id, destination_mip, 0U, next_fence_++});
 }
 
-const CachedShaderMetadata& ScarlettRhiBridge::unpack_and_register_shader(
+CachedShaderMetadata ScarlettRhiBridge::unpack_and_register_shader(
     std::uint64_t shader_key,
     std::span<const std::byte> dce7_blob) {
   auto unpacked = project6::inspection::unpack_dce7_shader_blob(dce7_blob);
   auto inv = project6::inspection::inventory_shader_container(unpacked);
-  auto [it, inserted] = shader_cache_.insert_or_assign(
-      shader_key, CachedShaderMetadata{shader_key, std::move(unpacked), std::move(inv)});
-  (void)inserted;
-  return it->second;
+  CachedShaderMetadata value{shader_key, std::move(unpacked), std::move(inv)};
+  std::lock_guard lock(mutex_);
+  const auto existing = shader_cache_.find(shader_key);
+  if (existing != shader_cache_.end()) {
+    shader_lru_.splice(shader_lru_.begin(), shader_lru_, existing->second.lru_it);
+    existing->second.metadata = value;
+    return value;
+  }
+  while (shader_cache_.size() >= max_cached_shaders_ && !shader_lru_.empty()) {
+    const std::uint64_t victim = shader_lru_.back();
+    shader_lru_.pop_back();
+    shader_cache_.erase(victim);
+  }
+  shader_lru_.push_front(shader_key);
+  shader_cache_.emplace(shader_key, ShaderCacheEntry{value, shader_lru_.begin()});
+  return value;
 }
 
-const CachedShaderMetadata* ScarlettRhiBridge::find_cached_shader(std::uint64_t shader_key) const noexcept {
+std::optional<CachedShaderMetadata> ScarlettRhiBridge::find_cached_shader(std::uint64_t shader_key) noexcept {
+  std::lock_guard lock(mutex_);
   const auto it = shader_cache_.find(shader_key);
-  return it != shader_cache_.end() ? &it->second : nullptr;
+  if (it == shader_cache_.end()) {
+    return std::nullopt;
+  }
+  shader_lru_.splice(shader_lru_.begin(), shader_lru_, it->second.lru_it);
+  return it->second.metadata;
+}
+
+std::size_t ScarlettRhiBridge::shader_cache_size() const noexcept {
+  std::lock_guard lock(mutex_);
+  return shader_cache_.size();
 }
 
 void ScarlettRhiBridge::upload_tiled_texture_subresource(HostResourceId id,
                                                         const RawGrcTextureDesc& guest_desc,
                                                         std::uint32_t mip,
                                                         std::span<const std::byte> guest_tiled_bytes) {
-  auto& entry = require_entry(id);
-  auto* tex = std::get_if<project6::rhi::Device::Texture2D>(&entry.handle);
-  if (!tex) {
-    throw std::invalid_argument("Target resource is not a host Texture2D");
-  }
   project6::xbox::TextureDesc xb_desc;
   xb_desc.dimension = project6::xbox::TextureDimension::Tex2D;
   xb_desc.width = guest_desc.width;
@@ -465,21 +565,42 @@ void ScarlettRhiBridge::upload_tiled_texture_subresource(HostResourceId id,
   if (err != project6::xbox::LayoutError::None) {
     throw std::runtime_error("Guest tiled texture subresource detile failed or buffer too small");
   }
-  entry.meta.state = EngineResourceState::CopyDest;
+  std::lock_guard lock(mutex_);
+  flush_barriers_locked();
+  auto& entry = require_entry_locked(id);
+  auto* tex = std::get_if<project6::rhi::Device::Texture2D>(&entry.handle);
+  if (!tex) {
+    throw std::invalid_argument("Target resource is not a host Texture2D");
+  }
   host_device_.upload(*tex, linear, mip);
   entry.meta.state = EngineResourceState::Common;
-  transfers_.push_back({TransferDirection::GuestToHost, id, mip, linear.size(), next_fence_++});
+  record_transfer_locked({TransferDirection::GuestToHost, id, mip, linear.size(), next_fence_++});
 }
 
 void ScarlettRhiBridge::transition_resource(HostResourceId id, EngineResourceState new_state) {
-  require_entry(id).meta.state = new_state;
+  std::lock_guard lock(mutex_);
+  auto& entry = require_entry_locked(id);
+  entry.meta.state = new_state;
+  pending_barriers_.push_back(PendingBarrier{id, new_state});
+}
+
+std::size_t ScarlettRhiBridge::flush_barriers() {
+  std::lock_guard lock(mutex_);
+  return flush_barriers_locked();
+}
+
+std::size_t ScarlettRhiBridge::pending_barrier_count() const noexcept {
+  std::lock_guard lock(mutex_);
+  return pending_barriers_.size();
 }
 
 void ScarlettRhiBridge::blit_resident(HostResourceId source,
                                       HostResourceId destination,
                                       const project6::rhi::BlitOptions& opts) {
-  auto& src_entry = require_entry(source);
-  auto& dst_entry = require_entry(destination);
+  std::lock_guard lock(mutex_);
+  flush_barriers_locked();
+  auto& src_entry = require_entry_locked(source);
+  auto& dst_entry = require_entry_locked(destination);
   auto* src_tex = std::get_if<project6::rhi::Device::Texture2D>(&src_entry.handle);
   auto* dst_tex = std::get_if<project6::rhi::Device::Texture2D>(&dst_entry.handle);
   if (!src_tex || !dst_tex) {
@@ -487,66 +608,98 @@ void ScarlettRhiBridge::blit_resident(HostResourceId source,
   }
   project6::rhi::BlitOptions clamped = opts;
   clamped.source_mip = std::max(opts.source_mip, src_entry.meta.first_resident_mip);
-  src_entry.meta.state = EngineResourceState::ShaderResource;
-  dst_entry.meta.state = EngineResourceState::RenderTarget;
   host_device_.blit(*src_tex, *dst_tex, clamped);
   src_entry.meta.state = EngineResourceState::Common;
   dst_entry.meta.state = EngineResourceState::Common;
-  transfers_.push_back({TransferDirection::DeviceToDevice, destination, 0U, 0U, next_fence_++});
+  record_transfer_locked({TransferDirection::DeviceToDevice, destination, 0U, 0U, next_fence_++});
 }
 
 std::vector<std::byte> ScarlettRhiBridge::readback_texture_mip(HostResourceId id, std::uint32_t mip) {
-  auto& entry = require_entry(id);
+  std::lock_guard lock(mutex_);
+  flush_barriers_locked();
+  auto& entry = require_entry_locked(id);
   auto* tex = std::get_if<project6::rhi::Device::Texture2D>(&entry.handle);
   if (!tex) {
     throw std::invalid_argument("Resource is not a host Texture2D");
   }
   auto data = host_device_.readback(*tex, mip);
-  transfers_.push_back({TransferDirection::HostToGuest, id, mip, data.size(), next_fence_++});
+  entry.meta.state = EngineResourceState::Common;
+  record_transfer_locked({TransferDirection::HostToGuest, id, mip, data.size(), next_fence_++});
   return data;
 }
 
 std::vector<std::byte> ScarlettRhiBridge::readback_buffer(HostResourceId id,
                                                           std::size_t offset,
                                                           std::size_t bytes) {
-  auto& entry = require_entry(id);
+  std::lock_guard lock(mutex_);
+  flush_barriers_locked();
+  auto& entry = require_entry_locked(id);
   auto* buf = std::get_if<project6::rhi::Device::Buffer>(&entry.handle);
   if (!buf) {
     throw std::invalid_argument("Resource is not a host Buffer");
   }
   auto data = host_device_.readback(*buf, offset, bytes);
-  transfers_.push_back({TransferDirection::HostToGuest, id, 0U, bytes, next_fence_++});
+  entry.meta.state = EngineResourceState::Common;
+  record_transfer_locked({TransferDirection::HostToGuest, id, 0U, bytes, next_fence_++});
   return data;
 }
 
 void ScarlettRhiBridge::schedule_retire(HostResourceId id, std::uint64_t completion_fence) {
+  std::lock_guard lock(mutex_);
   const auto it = resources_.find(id.value);
   if (it == resources_.end()) {
     throw std::invalid_argument("Cannot schedule retirement of unknown resource");
   }
+  const std::uint64_t host_fence = host_device_.current_fence();
   cpu_index_.erase(it->second.meta.guest_cpu.value);
   if (it->second.meta.guest_gpu.has_value()) {
     gpu_index_.erase(it->second.meta.guest_gpu->value);
   }
-  pending_retirements_.push_back(PendingRetirement{completion_fence, std::move(it->second)});
+  pending_barriers_.erase(
+      std::remove_if(pending_barriers_.begin(), pending_barriers_.end(),
+                     [&](const PendingBarrier& pb) { return pb.id == id; }),
+      pending_barriers_.end());
+  pending_retirements_.push_back(PendingRetirement{completion_fence, host_fence, std::move(it->second)});
   resources_.erase(it);
 }
 
 std::size_t ScarlettRhiBridge::retire_completed_fences(std::uint64_t completed_fence) {
-  std::size_t retired = 0U;
-  auto it = std::remove_if(pending_retirements_.begin(), pending_retirements_.end(),
-                           [&](const PendingRetirement& p) {
-                             if (p.completion_fence <= completed_fence) {
-                               ++retired;
-                               return true;
-                             }
-                             return false;
-                           });
-  pending_retirements_.erase(it, pending_retirements_.end());
-  if (retired > 0U) {
-    host_device_.wait_idle();
+  std::vector<PendingRetirement> expired;
+  std::uint64_t max_host_fence = 0ULL;
+  {
+    std::lock_guard lock(mutex_);
+    auto it = std::partition(pending_retirements_.begin(), pending_retirements_.end(),
+                             [&](const PendingRetirement& p) { return p.completion_fence > completed_fence; });
+    for (auto move_it = it; move_it != pending_retirements_.end(); ++move_it) {
+      max_host_fence = std::max(max_host_fence, move_it->host_queue_fence);
+      expired.push_back(std::move(*move_it));
+    }
+    pending_retirements_.erase(it, pending_retirements_.end());
   }
+  // Wait for GPU completion strictly BEFORE destroying moved-out D3D12 resource handles in `expired`.
+  if (!expired.empty() && max_host_fence > 0ULL) {
+    if (host_device_.completed_fence() < max_host_fence) {
+      host_device_.wait_fence(max_host_fence);
+    }
+  }
+  const std::size_t retired = expired.size();
+  expired.clear();
   return retired;
+}
+
+std::size_t ScarlettRhiBridge::live_resource_count() const noexcept {
+  std::lock_guard lock(mutex_);
+  return resources_.size();
+}
+
+std::size_t ScarlettRhiBridge::pending_retirement_count() const noexcept {
+  std::lock_guard lock(mutex_);
+  return pending_retirements_.size();
+}
+
+std::vector<TransferRecord> ScarlettRhiBridge::transfer_log() const {
+  std::lock_guard lock(mutex_);
+  return {transfers_.begin(), transfers_.end()};
 }
 
 }  // namespace project6::scarlett_abi

@@ -5,6 +5,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -37,6 +38,7 @@ AdapterActivationOptions valid_options() {
   opt.opt_in_enabled = true;
   opt.build_identity.time_date_stamp = ScarlettBuildConstants::kTimeDateStamp;
   opt.build_identity.image_base = ScarlettBuildConstants::kImageBase;
+  opt.build_identity.image_size = ScarlettBuildConstants::kImageSize;
   opt.build_identity.sha256_hex = std::string(ScarlettBuildConstants::kSha256);
   return opt;
 }
@@ -55,7 +57,7 @@ void test_build_lock_and_address_translation() {
   }
   require(rejected_disabled, "Bridge must remain opt-in");
 
-  // Wrong timestamp or SHA must reject.
+  // Wrong timestamp, image size, or empty/wrong SHA-256 must reject.
   AdapterActivationOptions wrong_stamp = valid_options();
   wrong_stamp.build_identity.time_date_stamp = 0x12345678U;
   bool rejected_stamp = false;
@@ -65,6 +67,32 @@ void test_build_lock_and_address_translation() {
     rejected_stamp = true;
   }
   require(rejected_stamp, "Bridge must reject mismatched timestamp");
+
+  AdapterActivationOptions empty_sha = valid_options();
+  empty_sha.build_identity.sha256_hex.clear();
+  bool rejected_empty_sha = false;
+  try {
+    ScarlettRhiBridge bridge(dev, empty_sha);
+  } catch (const std::runtime_error&) {
+    rejected_empty_sha = true;
+  }
+  require(rejected_empty_sha, "Bridge must reject empty SHA-256");
+
+  AdapterActivationOptions wrong_size = valid_options();
+  wrong_size.build_identity.image_size = 0x1000U;
+  bool rejected_size = false;
+  try {
+    ScarlettRhiBridge bridge(dev, wrong_size);
+  } catch (const std::runtime_error&) {
+    rejected_size = true;
+  }
+  require(rejected_size, "Bridge must reject mismatched image size");
+
+  const auto& info = dev.adapter_info();
+  if (info.vendor_id == 0x10DEU && info.device_id == 0x25A2U) {
+    require(info.canonical_name == L"NVIDIA GeForce RTX 3050 Laptop GPU", "Canonical PCI name mismatch");
+    require(!info.is_uma, "Discrete RTX 3050 must not report UMA");
+  }
 
   // Format compatibility matrix checks (B5G5R5A1, R9G9B9E5, D+UAV twins).
   const auto b5a1 = map_console_dxgi_format(86U, true, false);
@@ -92,6 +120,11 @@ void test_build_lock_and_address_translation() {
 }
 
 void test_bridge_end_to_end(Device& dev) {
+  const auto& info = dev.adapter_info();
+  if (info.vendor_id == 0x10DEU && info.device_id == 0x25A2U) {
+    require(info.canonical_name == L"NVIDIA GeForce RTX 3050 Laptop GPU", "Hardware canonical PCI name mismatch");
+    require(!info.is_uma, "Discrete RTX 3050 must report !is_uma");
+  }
   ScarlettRhiBridge bridge(dev, valid_options());
   bridge.set_linear_pool({{0x2000000000ULL}, 0x10000000ULL, {0x9000000000ULL}});
 
@@ -265,13 +298,65 @@ void test_bridge_end_to_end(Device& dev) {
   put_u32(dce7_shader, 4, static_cast<std::uint32_t>(dce7_shader.size()));
   put_u32(dce7_shader, 8, static_cast<std::uint32_t>(dxbc_payload.size()));
   std::copy(dxbc_payload.begin(), dxbc_payload.end(), dce7_shader.begin() + 12);
-  const auto& cached_sh = bridge.unpack_and_register_shader(0xCAFE0001ULL, dce7_shader);
+  const auto cached_sh = bridge.unpack_and_register_shader(0xCAFE0001ULL, dce7_shader);
   require(cached_sh.inventory.parts.size() == 1U &&
               cached_sh.inventory.parts[0].priv_root_signature.has_value() &&
               cached_sh.inventory.parts[0].priv_root_signature->parameter_count == 2U,
           "Bridge runtime 0xDCE7 shader unpack/inventory failed");
-  require(bridge.find_cached_shader(0xCAFE0001ULL) == &cached_sh,
+  const auto lookup = bridge.find_cached_shader(0xCAFE0001ULL);
+  require(lookup.has_value() && lookup->shader_key == 0xCAFE0001ULL,
           "Bridge shader cache lookup failed");
+
+  // 7. Real D3D12 resource barrier flush + subsequent draw/readback compatibility under GPU validation.
+  bridge.transition_resource(r67_id, EngineResourceState::ShaderResource);
+  bridge.transition_resource(rt4_id, EngineResourceState::RenderTarget);
+  require(bridge.pending_barrier_count() == 2U, "Expected 2 queued resource barriers");
+  require(bridge.flush_barriers() == 2U && bridge.pending_barrier_count() == 0U,
+          "Real D3D12 barrier flush mismatch");
+  bridge.blit_resident(r67_id, rt4_id);
+  const auto post_barrier_out = bridge.readback_texture_mip(rt4_id, 0U);
+  require(post_barrier_out == e5_out, "Post-barrier blit altered pixel output");
+
+  // 8. Bounded shader LRU cache + bounded transfer ring + concurrent access safety.
+  AdapterActivationOptions bounded_opts = valid_options();
+  bounded_opts.max_cached_shaders = 2U;
+  bounded_opts.max_transfer_log_entries = 4U;
+  ScarlettRhiBridge bounded_bridge(dev, bounded_opts);
+  bounded_bridge.unpack_and_register_shader(1ULL, dce7_shader);
+  bounded_bridge.unpack_and_register_shader(2ULL, dce7_shader);
+  require(bounded_bridge.find_cached_shader(1ULL).has_value(), "Key 1 should be MRU");
+  bounded_bridge.unpack_and_register_shader(3ULL, dce7_shader);  // Must evict LRU key 2, keeping 1 and 3.
+  require(bounded_bridge.shader_cache_size() == 2U &&
+              !bounded_bridge.find_cached_shader(2ULL).has_value() &&
+              bounded_bridge.find_cached_shader(1ULL).has_value() &&
+              bounded_bridge.find_cached_shader(3ULL).has_value(),
+          "Bounded shader LRU eviction mismatch");
+
+  std::vector<std::byte> concurrent_raw_buf(9, std::byte{0});
+  put_u32(concurrent_raw_buf, 0, 16U);
+  concurrent_raw_buf[4] = std::byte{4};
+  concurrent_raw_buf[6] = std::byte{4};
+  std::vector<std::thread> workers;
+  for (int t = 0; t < 4; ++t) {
+    workers.emplace_back([&, t] {
+      const auto base_va = static_cast<std::uint64_t>(0x3000000000ULL + t * 0x10000ULL);
+      const auto id = bounded_bridge.create_buffer_from_raw(concurrent_raw_buf, GuestCpuAddress{base_va});
+      std::array<std::byte, 64> payload{};
+      payload.fill(static_cast<std::byte>(0x20 + t));
+      bounded_bridge.upload_buffer(id, 0U, payload);
+      bounded_bridge.transition_resource(id, EngineResourceState::ShaderResource);
+      bounded_bridge.flush_barriers();
+      const auto rb = bounded_bridge.readback_buffer(id, 0U, 64U);
+      require(rb == std::vector<std::byte>(payload.begin(), payload.end()), "Concurrent buffer roundtrip mismatch");
+      bounded_bridge.schedule_retire(id, static_cast<std::uint64_t>(t + 1));
+    });
+  }
+  for (auto& w : workers) {
+    w.join();
+  }
+  require(bounded_bridge.retire_completed_fences(4ULL) == 4U && bounded_bridge.pending_retirement_count() == 0U,
+          "Concurrent scheduled retirements failed");
+  require(bounded_bridge.transfer_log().size() == 4U, "Bounded transfer log cap failed");
 }
 
 }  // namespace

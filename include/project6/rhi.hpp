@@ -24,6 +24,22 @@ struct AdapterInfo {
     std::uint32_t subsystem_id;
     std::uint64_t luid;
     std::uint64_t dedicated_video_memory;
+    bool is_uma = false;
+    bool is_cache_coherent_uma = false;
+    std::uint32_t wave_lane_count_min = 0;
+    std::uint32_t wave_lane_count_max = 0;
+    std::wstring canonical_name;
+};
+
+enum class ResourceState : std::uint8_t {
+    Common = 0,
+    CopyDest,
+    CopySource,
+    ShaderResource,
+    UnorderedAccess,
+    RenderTarget,
+    DepthWrite,
+    DepthRead,
 };
 
 struct LocalVideoMemory {
@@ -192,6 +208,25 @@ public:
     // Draw a same-size RGBA8 UNORM texture to the current back buffer and present it.
     [[nodiscard]] PresentStatus present(const WindowSurface& surface, const Texture2D& source,
                                        std::uint32_t sync_interval = 1) const;
+    [[nodiscard]] std::uint64_t current_fence() const noexcept;
+    [[nodiscard]] std::uint64_t completed_fence() const;
+    void wait_fence(std::uint64_t value) const;
+
+    static constexpr std::uint32_t kAllMips = 0xFFFFFFFFU;
+    struct TextureBarrier {
+        const Texture2D* texture = nullptr;
+        ResourceState state = ResourceState::Common;
+        std::uint32_t mip = kAllMips;
+    };
+    struct BufferBarrier {
+        const Buffer* buffer = nullptr;
+        ResourceState state = ResourceState::Common;
+    };
+    void transition_texture(const Texture2D& texture, ResourceState new_state, std::uint32_t mip = kAllMips) const;
+    void transition_buffer(const Buffer& buffer, ResourceState new_state) const;
+    void transition_barriers(std::span<const TextureBarrier> textures,
+                             std::span<const BufferBarrier> buffers = {}) const;
+
     void wait_idle() const;
 
 private:

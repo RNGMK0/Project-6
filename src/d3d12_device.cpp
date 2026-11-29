@@ -43,7 +43,35 @@ struct TextureSubresource {
     UINT rows{};
     std::size_t row_bytes{};
     std::size_t staging_bytes{};
+    D3D12_RESOURCE_STATES current_state = D3D12_RESOURCE_STATE_COMMON;
 };
+
+std::wstring canonical_gpu_name(UINT vendor_id, UINT device_id, const wchar_t* dxgi_desc) {
+    // Registry DriverDesc strings on Windows can be stale or overridden (e.g. reporting RTX 4090 on 10DE:25A2).
+    // Identify hardware by PCI vendor/device IDs first.
+    if (vendor_id == 0x10DEU && device_id == 0x25A2U) {
+        return L"NVIDIA GeForce RTX 3050 Laptop GPU";
+    }
+    if (vendor_id == 0x1414U && device_id == 0x008CU) {
+        return L"Microsoft Basic Render Driver";
+    }
+    return dxgi_desc ? std::wstring(dxgi_desc) : L"Unknown D3D12 Adapter";
+}
+
+D3D12_RESOURCE_STATES to_d3d12_state(ResourceState state) {
+    switch (state) {
+    case ResourceState::Common: return D3D12_RESOURCE_STATE_COMMON;
+    case ResourceState::CopyDest: return D3D12_RESOURCE_STATE_COPY_DEST;
+    case ResourceState::CopySource: return D3D12_RESOURCE_STATE_COPY_SOURCE;
+    case ResourceState::ShaderResource:
+        return D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    case ResourceState::UnorderedAccess: return D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    case ResourceState::RenderTarget: return D3D12_RESOURCE_STATE_RENDER_TARGET;
+    case ResourceState::DepthWrite: return D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    case ResourceState::DepthRead: return D3D12_RESOURCE_STATE_DEPTH_READ;
+    }
+    throw std::invalid_argument("Unsupported RHI ResourceState");
+}
 
 FormatInfo describe_texture_format(TextureFormat format) {
     switch (format) {
@@ -291,7 +319,9 @@ struct BlitPipeline {
 
     void record(ID3D12Device& device, UINT index, ID3D12Resource* source, ID3D12Resource* target,
                 UINT width, UINT height, DXGI_FORMAT source_format, const BlitOptions& options,
-                const ConstantAllocation& allocation, const BlitTimestamps* timestamps) const {
+                const ConstantAllocation& allocation, const BlitTimestamps* timestamps,
+                D3D12_RESOURCE_STATES source_before = D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATES target_before = D3D12_RESOURCE_STATE_COMMON) const {
         D3D12_SHADER_RESOURCE_VIEW_DESC view{};
         view.Format = source_format;
         view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -319,12 +349,20 @@ struct BlitPipeline {
         if (timestamps) {
             timestamps->begin(*list, index);
         }
-        const std::array before{
-            transition(source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                       options.source_mip),
-            transition(target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET, 0),
-        };
-        list->ResourceBarrier(static_cast<UINT>(before.size()), before.data());
+        const D3D12_RESOURCE_STATES source_draw_state =
+            (source_before & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) != 0
+                ? source_before
+                : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        std::vector<D3D12_RESOURCE_BARRIER> before;
+        if (source_before != source_draw_state) {
+            before.push_back(transition(source, source_before, source_draw_state, options.source_mip));
+        }
+        if (target_before != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+            before.push_back(transition(target, target_before, D3D12_RESOURCE_STATE_RENDER_TARGET, 0));
+        }
+        if (!before.empty()) {
+            list->ResourceBarrier(static_cast<UINT>(before.size()), before.data());
+        }
         ID3D12DescriptorHeap* heaps[] = {descriptors.resource_heap()};
         list->SetDescriptorHeaps(1, heaps);
         list->SetGraphicsRootSignature(root.Get());
@@ -337,7 +375,7 @@ struct BlitPipeline {
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         list->DrawInstanced(3, 1, 0, 0);
         const std::array after{
-            transition(source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON,
+            transition(source, source_draw_state, D3D12_RESOURCE_STATE_COMMON,
                        options.source_mip),
             transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON, 0),
         };
@@ -418,7 +456,7 @@ struct Device::State {
     ComPtr<ID3D12GraphicsCommandList> commands;
     ComPtr<ID3D12Fence> fence;
     FenceEvent event;
-    std::mutex queue_mutex;
+    mutable std::mutex queue_mutex;
     UINT64 sequence = 0;
     HRESULT queue_error = S_OK;
     std::vector<std::byte> pipeline_cache_storage;
@@ -439,10 +477,27 @@ struct Device::State {
         check(dxgi_adapter->GetDesc1(&desc), "GetDesc1");
         const auto luid = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(desc.AdapterLuid.HighPart)) << 32) |
                           desc.AdapterLuid.LowPart;
-        adapter_info = {desc.Description, desc.VendorId, desc.DeviceId, desc.SubSysId, luid,
-                        desc.DedicatedVideoMemory};
         check(D3D12CreateDevice(dxgi_adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf())),
               "D3D12CreateDevice");
+
+        D3D12_FEATURE_DATA_ARCHITECTURE1 arch{};
+        bool is_uma = false;
+        bool is_cache_coherent_uma = false;
+        if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, &arch, sizeof(arch)))) {
+            is_uma = arch.UMA != FALSE;
+            is_cache_coherent_uma = arch.CacheCoherentUMA != FALSE;
+        }
+        D3D12_FEATURE_DATA_D3D12_OPTIONS1 options1{};
+        std::uint32_t wave_min = 0;
+        std::uint32_t wave_max = 0;
+        if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &options1, sizeof(options1))) &&
+            options1.WaveOps != FALSE) {
+            wave_min = options1.WaveLaneCountMin;
+            wave_max = options1.WaveLaneCountMax;
+        }
+        adapter_info = {desc.Description, desc.VendorId, desc.DeviceId, desc.SubSysId, luid,
+                        desc.DedicatedVideoMemory, is_uma, is_cache_coherent_uma, wave_min, wave_max,
+                        canonical_gpu_name(desc.VendorId, desc.DeviceId, desc.Description)};
 
         D3D12_COMMAND_QUEUE_DESC queue_desc{};
         queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -635,7 +690,9 @@ struct Device::State {
 
     HRESULT blit(const ComPtr<ID3D12Resource>& source, const ComPtr<ID3D12Resource>& target, UINT width, UINT height,
                  DXGI_FORMAT source_format, const BlitOptions& options, IDXGISwapChain3* swap_chain = nullptr,
-                 UINT sync_interval = 0) {
+                 UINT sync_interval = 0,
+                 D3D12_RESOURCE_STATES source_before = D3D12_RESOURCE_STATE_COMMON,
+                 D3D12_RESOURCE_STATES target_before = D3D12_RESOURCE_STATE_COMMON) {
         const std::lock_guard lock(queue_mutex);
         const auto complete = next_completion();
         ensure_blits_locked();
@@ -647,7 +704,7 @@ struct Device::State {
         }
         try {
             blits->record(*device.Get(), index, source.Get(), target.Get(), width, height, source_format, options,
-                          *allocation, blit_timestamps.get());
+                          *allocation, blit_timestamps.get(), source_before, target_before);
             const std::array resources{source.Get(), target.Get()};
             blits->descriptors.commit(complete, resources);
         } catch (...) {
@@ -659,6 +716,40 @@ struct Device::State {
         const auto present_status = swap_chain ? swap_chain->Present(sync_interval, 0) : S_OK;
         signal(complete);
         return present_status;
+    }
+
+    std::uint64_t current_fence() const {
+        const std::lock_guard lock(queue_mutex);
+        return sequence;
+    }
+
+    std::uint64_t completed_fence() const {
+        check(device->GetDeviceRemovedReason(), "D3D12 queue device status");
+        return fence->GetCompletedValue();
+    }
+
+    void wait_fence(std::uint64_t value) {
+        const std::lock_guard lock(queue_mutex);
+        check(queue_error, "D3D12 queue submission");
+        wait_for(std::min(value, sequence));
+    }
+
+    void submit_barriers(const std::vector<D3D12_RESOURCE_BARRIER>& barriers) {
+        if (barriers.empty()) {
+            return;
+        }
+        const std::lock_guard lock(queue_mutex);
+        const auto complete = next_completion();
+        if (copy_fence != 0) {
+            wait_for(copy_fence);
+        }
+        check(allocator->Reset(), "Reset barrier command allocator");
+        check(commands->Reset(allocator.Get(), nullptr), "Reset barrier command list");
+        commands->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+        check(commands->Close(), "Close barrier command list");
+        execute(commands.Get());
+        signal(complete);
+        wait_for(complete);
     }
 
     void wait_idle() {
@@ -807,12 +898,13 @@ struct Device::Buffer::Resource {
     std::shared_ptr<State> owner;
     ComPtr<ID3D12Resource> buffer;
     std::size_t size;
+    mutable D3D12_RESOURCE_STATES current_state = D3D12_RESOURCE_STATE_COMMON;
 };
 
 struct Device::Texture2D::Resource {
     std::shared_ptr<State> owner;
     ComPtr<ID3D12Resource> texture;
-    std::vector<TextureSubresource> mips;
+    mutable std::vector<TextureSubresource> mips;
     TextureUsage usage{};
     TextureFormat format{};
 };
@@ -859,7 +951,7 @@ bool Device::used_cached_blit_pipeline() const noexcept {
 }
 
 std::wstring Device::adapter_name() const {
-    return state_->adapter_info.name;
+    return state_->adapter_info.canonical_name;
 }
 
 const AdapterInfo& Device::adapter_info() const noexcept {
@@ -968,6 +1060,9 @@ const Device::Buffer::Resource& Device::check_range(
 
 void Device::upload(const Buffer& destination, std::size_t offset, std::span<const std::byte> bytes) const {
     const auto& resource = check_range(destination, offset, bytes.size());
+    if (resource.current_state != D3D12_RESOURCE_STATE_COMMON) {
+        transition_buffer(destination, ResourceState::Common);
+    }
     const auto staging = state_->allocate_buffer(
         bytes.size(), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
     const D3D12_RANGE no_reads{0, 0};
@@ -984,6 +1079,9 @@ void Device::upload(const Buffer& destination, std::size_t offset, std::span<con
 
 std::vector<std::byte> Device::readback(const Buffer& source, std::size_t offset, std::size_t bytes) const {
     const auto& resource = check_range(source, offset, bytes);
+    if (resource.current_state != D3D12_RESOURCE_STATE_COMMON) {
+        transition_buffer(source, ResourceState::Common);
+    }
     std::vector<std::byte> result(bytes);
     const auto staging = state_->allocate_buffer(bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
     state_->submit_copy(resource.buffer, staging, D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -1116,7 +1214,12 @@ void Device::upload_texture(const Texture2D::Resource& texture, const LinearRgba
 
 void Device::upload_texture_rows(const Texture2D::Resource& texture, const std::byte* pixels,
                                  std::size_t source_pitch, bool synchronous, std::uint32_t mip) const {
-    const auto& layout = texture.mips[mip];
+    auto& layout = texture.mips[mip];
+    if (layout.current_state != D3D12_RESOURCE_STATE_COMMON) {
+        state_->submit_barriers({transition(
+            texture.texture.Get(), layout.current_state, D3D12_RESOURCE_STATE_COMMON, mip)});
+        layout.current_state = D3D12_RESOURCE_STATE_COMMON;
+    }
     const auto staging = state_->allocate_buffer(
         layout.staging_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
     const D3D12_RANGE no_reads{0, 0};
@@ -1135,7 +1238,12 @@ void Device::upload_texture_rows(const Texture2D::Resource& texture, const std::
 
 std::vector<std::byte> Device::readback(const Texture2D& source, std::uint32_t mip) const {
     const auto& texture = check_texture(source);
-    const auto& layout = texture.mips.at(mip);
+    auto& layout = texture.mips.at(mip);
+    if (layout.current_state != D3D12_RESOURCE_STATE_COMMON) {
+        state_->submit_barriers({transition(
+            texture.texture.Get(), layout.current_state, D3D12_RESOURCE_STATE_COMMON, mip)});
+        layout.current_state = D3D12_RESOURCE_STATE_COMMON;
+    }
     std::vector<std::byte> pixels(layout.rows * layout.row_bytes);
     const auto staging = state_->allocate_buffer(
         layout.staging_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -1162,8 +1270,21 @@ void Device::copy_texture_region(const Texture2D& source, TextureRegion2D region
     if ((&input == &output && source_mip == destination_mip) || input.format != output.format) {
         throw std::invalid_argument("Texture region copy requires distinct subresources of the same format");
     }
-    const auto& from = input.mips.at(source_mip);
-    const auto& to = output.mips.at(destination_mip);
+    auto& from = input.mips.at(source_mip);
+    auto& to = output.mips.at(destination_mip);
+    if (from.current_state != D3D12_RESOURCE_STATE_COMMON ||
+        to.current_state != D3D12_RESOURCE_STATE_COMMON) {
+        std::vector<D3D12_RESOURCE_BARRIER> norm;
+        if (from.current_state != D3D12_RESOURCE_STATE_COMMON) {
+            norm.push_back(transition(input.texture.Get(), from.current_state, D3D12_RESOURCE_STATE_COMMON, source_mip));
+        }
+        if (to.current_state != D3D12_RESOURCE_STATE_COMMON) {
+            norm.push_back(transition(output.texture.Get(), to.current_state, D3D12_RESOURCE_STATE_COMMON, destination_mip));
+        }
+        state_->submit_barriers(norm);
+        from.current_state = D3D12_RESOURCE_STATE_COMMON;
+        to.current_state = D3D12_RESOURCE_STATE_COMMON;
+    }
     const auto block = describe_texture_format(input.format).block_extent;
     const TextureRegion2D target{destination_x, destination_y, region.width, region.height};
     if (!fits(region, blocks_for(from.width, block) * block, blocks_for(from.height, block) * block) ||
@@ -1185,8 +1306,21 @@ void Device::copy_reinterpret(const Texture2D& source, const Texture2D& destinat
     if (&input == &output && source_mip == destination_mip) {
         throw std::invalid_argument("Reinterpret copy requires distinct subresources");
     }
-    const auto& from = input.mips.at(source_mip);
-    const auto& to = output.mips.at(destination_mip);
+    auto& from = input.mips.at(source_mip);
+    auto& to = output.mips.at(destination_mip);
+    if (from.current_state != D3D12_RESOURCE_STATE_COMMON ||
+        to.current_state != D3D12_RESOURCE_STATE_COMMON) {
+        std::vector<D3D12_RESOURCE_BARRIER> norm;
+        if (from.current_state != D3D12_RESOURCE_STATE_COMMON) {
+            norm.push_back(transition(input.texture.Get(), from.current_state, D3D12_RESOURCE_STATE_COMMON, source_mip));
+        }
+        if (to.current_state != D3D12_RESOURCE_STATE_COMMON) {
+            norm.push_back(transition(output.texture.Get(), to.current_state, D3D12_RESOURCE_STATE_COMMON, destination_mip));
+        }
+        state_->submit_barriers(norm);
+        from.current_state = D3D12_RESOURCE_STATE_COMMON;
+        to.current_state = D3D12_RESOURCE_STATE_COMMON;
+    }
     const auto src_info = describe_texture_format(input.format);
     const auto dst_info = describe_texture_format(output.format);
     if (src_info.block_extent != 1U || dst_info.block_extent != 1U ||
@@ -1205,6 +1339,11 @@ void Device::clear_depth(const Texture2D& depth_target, float depth) const {
     if (target.usage != TextureUsage::DepthStencil || target.format != TextureFormat::D32Float) {
         throw std::invalid_argument("clear_depth requires a D32Float DepthStencil texture");
     }
+    if (target.mips.front().current_state != D3D12_RESOURCE_STATE_COMMON) {
+        state_->submit_barriers({transition(
+            target.texture.Get(), target.mips.front().current_state, D3D12_RESOURCE_STATE_COMMON, 0)});
+        target.mips.front().current_state = D3D12_RESOURCE_STATE_COMMON;
+    }
     state_->clear_depth(target.texture, depth);
 }
 
@@ -1217,13 +1356,16 @@ void Device::blit(const Texture2D& source, const Texture2D& destination, const B
     if (options.source_mip >= input.mips.size()) {
         throw std::invalid_argument("Blit source mip exceeds the texture mip chain");
     }
-    const auto& from = input.mips[options.source_mip];
-    const auto& to = output.mips.front();
+    auto& from = input.mips[options.source_mip];
+    auto& to = output.mips.front();
     if (&input == &output || output.usage != TextureUsage::RenderTarget ||
         from.width != to.width || from.height != to.height) {
         throw std::invalid_argument("Blit requires distinct, equally sized textures and a render target destination");
     }
-    state_->blit(input.texture, output.texture, from.width, from.height, from.footprint.Footprint.Format, options);
+    state_->blit(input.texture, output.texture, from.width, from.height, from.footprint.Footprint.Format, options,
+                 nullptr, 0, from.current_state, to.current_state);
+    from.current_state = D3D12_RESOURCE_STATE_COMMON;
+    to.current_state = D3D12_RESOURCE_STATE_COMMON;
 }
 
 Device::WindowSurface Device::create_window_surface(void* hwnd, std::uint32_t width, std::uint32_t height) const {
@@ -1269,7 +1411,7 @@ PresentStatus Device::present(const WindowSurface& surface, const Texture2D& sou
         throw std::invalid_argument("Present requires the live window on its thread and a sync interval of 0 to 4");
     }
     const auto& input = check_texture(source);
-    const auto& base = input.mips.front();
+    auto& base = input.mips.front();
     if (input.format != TextureFormat::Rgba8Unorm || base.width != output.width || base.height != output.height) {
         throw std::invalid_argument("Present requires an RGBA8 UNORM source matching the window surface");
     }
@@ -1278,9 +1420,124 @@ PresentStatus Device::present(const WindowSurface& surface, const Texture2D& sou
     const auto index = output.swap_chain->GetCurrentBackBufferIndex();
     check(output.swap_chain->GetBuffer(index, IID_PPV_ARGS(target.GetAddressOf())), "Get current swap-chain buffer");
     const auto status = state_->blit(input.texture, target, output.width, output.height,
-                                    DXGI_FORMAT_R8G8B8A8_UNORM, {}, output.swap_chain.Get(), sync_interval);
+                                    DXGI_FORMAT_R8G8B8A8_UNORM, {}, output.swap_chain.Get(), sync_interval,
+                                    base.current_state, D3D12_RESOURCE_STATE_COMMON);
+    base.current_state = D3D12_RESOURCE_STATE_COMMON;
     check(status, "Present D3D12 window surface");
     return status == DXGI_STATUS_OCCLUDED ? PresentStatus::Occluded : PresentStatus::Submitted;
+}
+
+std::uint64_t Device::current_fence() const noexcept {
+    return state_->current_fence();
+}
+
+std::uint64_t Device::completed_fence() const {
+    return state_->completed_fence();
+}
+
+void Device::wait_fence(std::uint64_t value) const {
+    state_->wait_fence(value);
+}
+
+void Device::transition_texture(const Texture2D& texture, ResourceState new_state, std::uint32_t mip) const {
+    const TextureBarrier single{&texture, new_state, mip};
+    transition_barriers(std::span<const TextureBarrier>(&single, 1U), {});
+}
+
+void Device::transition_buffer(const Buffer& buffer, ResourceState new_state) const {
+    const BufferBarrier single{&buffer, new_state};
+    transition_barriers({}, std::span<const BufferBarrier>(&single, 1U));
+}
+
+void Device::transition_barriers(std::span<const TextureBarrier> textures,
+                                 std::span<const BufferBarrier> buffers) const {
+    std::vector<D3D12_RESOURCE_BARRIER> barriers;
+    barriers.reserve(textures.size() + buffers.size());
+    struct PendingTexUpdate {
+        const Texture2D::Resource* res;
+        UINT mip_begin;
+        UINT mip_end;
+        D3D12_RESOURCE_STATES after;
+    };
+    struct PendingBufUpdate {
+        const Buffer::Resource* res;
+        D3D12_RESOURCE_STATES after;
+    };
+    std::vector<PendingTexUpdate> tex_updates;
+    std::vector<PendingBufUpdate> buf_updates;
+
+    for (const auto& tb : textures) {
+        if (!tb.texture) {
+            throw std::invalid_argument("Null texture pointer in transition_barriers");
+        }
+        const auto& tex = check_texture(*tb.texture);
+        const D3D12_RESOURCE_STATES after = to_d3d12_state(tb.state);
+        if ((after == D3D12_RESOURCE_STATE_RENDER_TARGET && tex.usage != TextureUsage::RenderTarget) ||
+            ((after == D3D12_RESOURCE_STATE_DEPTH_WRITE || after == D3D12_RESOURCE_STATE_DEPTH_READ) &&
+             tex.usage != TextureUsage::DepthStencil)) {
+            throw std::invalid_argument("Incompatible D3D12 resource state transition for texture usage");
+        }
+        if (tb.mip == kAllMips) {
+            bool all_same = true;
+            const auto first_state = tex.mips.front().current_state;
+            for (const auto& m : tex.mips) {
+                if (m.current_state != first_state) {
+                    all_same = false;
+                    break;
+                }
+            }
+            if (all_same) {
+                if (first_state != after) {
+                    barriers.push_back(transition(tex.texture.Get(), first_state, after, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES));
+                    tex_updates.push_back({&tex, 0U, static_cast<UINT>(tex.mips.size()), after});
+                }
+            } else {
+                for (UINT m = 0; m < tex.mips.size(); ++m) {
+                    if (tex.mips[m].current_state != after) {
+                        barriers.push_back(transition(tex.texture.Get(), tex.mips[m].current_state, after, m));
+                        tex_updates.push_back({&tex, m, m + 1U, after});
+                    }
+                }
+            }
+        } else {
+            if (tb.mip >= tex.mips.size()) {
+                throw std::out_of_range("Texture barrier mip index out of range");
+            }
+            if (tex.mips[tb.mip].current_state != after) {
+                barriers.push_back(transition(tex.texture.Get(), tex.mips[tb.mip].current_state, after, tb.mip));
+                tex_updates.push_back({&tex, tb.mip, tb.mip + 1U, after});
+            }
+        }
+    }
+
+    for (const auto& bb : buffers) {
+        if (!bb.buffer) {
+            throw std::invalid_argument("Null buffer pointer in transition_barriers");
+        }
+        if (!bb.buffer->resource_ || bb.buffer->resource_->owner != state_) {
+            throw std::invalid_argument("Buffer does not belong to this RHI device");
+        }
+        const auto& buf = *bb.buffer->resource_;
+        const D3D12_RESOURCE_STATES after = to_d3d12_state(bb.state);
+        if (after == D3D12_RESOURCE_STATE_RENDER_TARGET || after == D3D12_RESOURCE_STATE_DEPTH_WRITE ||
+            after == D3D12_RESOURCE_STATE_DEPTH_READ) {
+            throw std::invalid_argument("Incompatible D3D12 resource state transition for buffer");
+        }
+        if (buf.current_state != after) {
+            barriers.push_back(transition(buf.buffer.Get(), buf.current_state, after, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES));
+            buf_updates.push_back({&buf, after});
+        }
+    }
+
+    state_->submit_barriers(barriers);
+    for (const auto& u : tex_updates) {
+        for (UINT m = u.mip_begin; m < u.mip_end; ++m) {
+            u.res->mips[m].current_state = u.after;
+        }
+    }
+    for (const auto& u : buf_updates) {
+        u.res->current_state = u.after;
+    }
 }
 
 void Device::wait_idle() const {
