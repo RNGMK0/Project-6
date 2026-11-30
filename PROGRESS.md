@@ -222,6 +222,18 @@ hardware.
     same slot rebinds to the tail or the new high-resolution resource without leaking or sampling a
     freed resource. `MemoryStats` reports pool capacity/live/peak plus update/reuse/release counts.
     Covered by the new `rhi.descriptor_allocator` case and `test_descriptor_pool_rebinding`.
+  - **Persistent pipeline cache**: `BlitPipeline` now owns its `ID3D12PipelineLibrary` and a
+    versioned descriptor of the PSO: a key over the serialized root signature, compiled vertex and
+    pixel bytecode, RTV format/sample count, adapter vendor/device/subsystem and pipeline name. The
+    serialized library travels in an envelope (magic, format version, key, payload length, FNV-1a
+    checksum) stored atomically at `%LOCALAPPDATA%\Project6\pipeline-cache\blit.pso` (overridable via
+    `DeviceOptions::pipeline_cache_path`, disable with `enable_pipeline_cache=false`). The blob is
+    decoded and validated before a library is created from it; a missing, corrupt, truncated,
+    version-mismatched or key-mismatched file is rejected, the PSO is compiled fresh and the file
+    replaced, so a bad blob cannot leave a half-initialized device.
+    `Device::pipeline_cache_stats()` reports status/key/hits/misses/rebuilds. Covered by
+    `rhi.pipeline_cache` and a five-device persist/recreate/hit/corrupt/truncate sequence in
+    `rhi.warp.correctness`.
   - **Residency policy and monitoring**: `trim_vram_to_budget` evicts unpinned streaming textures'
     high-resolution mips by LRU until live usage is at or below 85% of the budget, then falls back to
     the whole-heap trim; capacity is deliberately not the metric. `Device::performance_snapshot()`
@@ -232,9 +244,9 @@ hardware.
     a dereferenceable CPU pointer, `DirtyRegionTracker`, and `Device::create_mapped_upload_buffer` /
     `create_mapped_readback_buffer` / `readback(MappedBuffer)` for persistent CPU visibility. No CPU
     mirror of GPU-local memory and no fabricated CPU-side GPU addresses.
-  - **Verification**: clean `/W4 /WX /EHsc /GR` Release build; `ctest -C Release` **17/17** on WARP
-    with the new `rhi.heap_allocator` and `rhi.descriptor_allocator` cases and the extended
-    `rhi.warp.memory_manager`;
+  - **Verification**: from-scratch clean `/W4 /WX /EHsc /GR` Release build; `ctest -C Release`
+    **18/18** on WARP with the new `rhi.heap_allocator`, `rhi.descriptor_allocator` and
+    `rhi.pipeline_cache` cases and the extended memory-manager/correctness tests;
     `rhi_memory_manager_test --hardware
     --validate` and `p6_scarlett_abi_test --hardware --validate` passed on the RTX 3050 Laptop with
     GPU-based validation. No new timing measurements were taken on this branch, so no speedup is

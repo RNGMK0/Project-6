@@ -53,8 +53,8 @@ ctest --test-dir build-memory -C Release --output-on-failure
     'D:\Project 6\rhi-memory\build-memory\Release\p6_scarlett_abi_test.exe' --hardware --validate
 ```
 
-Recorded on this machine: `ctest -C Release` 17/17 on WARP; hardware memory-manager, correctness,
-transfer, Scarlett ABI and replay runs with GPU-based validation; a 2,474-cycle validated 10 s soak
+Recorded on this machine: `ctest -C Release` 18/18 on WARP; hardware memory-manager, correctness,
+transfer, Scarlett ABI and replay runs with GPU-based validation; a 2,543-cycle validated 10 s soak
 (the mode takes any duration up to 3600 s). The decoder benchmark is
 `p6_xbox_texture_layout_test.exe --bench`.
 
@@ -65,8 +65,12 @@ transfer, Scarlett ABI and replay runs with GPU-based validation; a 2,474-cycle 
   unchanged, and rebound after evict/promote; `MemoryStats` reports pool usage. The pool is fixed at
   256 descriptors and is not exposed as a caller-facing descriptor API (integration still goes
   through the blit/root-signature path and `D3D12DescriptorSlots`).
-- **M9 persistent pipeline cache**: `ID3D12PipelineLibrary` export/reload with corrupt-blob fallback
-  already exists (see `PROGRESS.md`); no new caching work here.
+- **M9 persistent pipeline cache — shipped**: the blit PSO is keyed over root signature, shader
+  bytecode, format state and adapter identity, wrapped in a versioned/checksummed envelope and stored
+  at a deterministic path (`DeviceOptions::pipeline_cache_path`). Missing, corrupt or mismatched blobs
+  are rejected before use and the PSO recompiles. `Device::pipeline_cache_stats()` reports
+  hits/misses/rebuilds; `export_blit_pipeline_cache()` returns the same envelope. The blit pipeline
+  is currently the only cached PSO; the cache is consulted on first blit/export, not at construction.
 - **M10 command submission**: COPY queue, cross-queue waits and fence-guarded retirement exist; no
   batching/reordering work here.
 - **M11 native resource correctness**: formats, reinterpret copies and mip-clamped SRVs exist; no new

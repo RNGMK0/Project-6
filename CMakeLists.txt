@@ -7,6 +7,10 @@ target_include_directories(project6_descriptors PUBLIC include)
 target_compile_features(project6_descriptors PUBLIC cxx_std_20)
 target_link_libraries(project6_descriptors PRIVATE Threads::Threads)
 
+add_library(project6_pipeline_cache STATIC src/pipeline_cache.cpp)
+target_include_directories(project6_pipeline_cache PUBLIC include)
+target_compile_features(project6_pipeline_cache PUBLIC cxx_std_20)
+
 add_library(project6_constants STATIC src/constant_ring.cpp)
 target_include_directories(project6_constants PUBLIC include)
 target_compile_features(project6_constants PUBLIC cxx_std_20)
@@ -48,6 +52,10 @@ if(BUILD_TESTING)
     target_link_libraries(rhi_descriptor_allocator_test PRIVATE project6_descriptors)
     add_test(NAME rhi.descriptor_allocator COMMAND rhi_descriptor_allocator_test)
 
+    add_executable(rhi_pipeline_cache_test tests/pipeline_cache.cpp)
+    target_link_libraries(rhi_pipeline_cache_test PRIVATE project6_pipeline_cache)
+    add_test(NAME rhi.pipeline_cache COMMAND rhi_pipeline_cache_test)
+
     add_executable(rhi_constant_ring_test tests/constant_ring.cpp)
     target_link_libraries(rhi_constant_ring_test PRIVATE project6_constants)
     add_test(NAME rhi.constant_ring COMMAND rhi_constant_ring_test)
@@ -78,6 +86,7 @@ if(WIN32)
     target_compile_features(project6_rhi PUBLIC cxx_std_20)
     target_compile_definitions(project6_rhi PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_link_libraries(project6_rhi PUBLIC project6_descriptors project6_linear_texture project6_vram
+                          project6_pipeline_cache
                           PRIVATE project6_constants d3d12 dxgi d3dcompiler user32)
 
     add_library(project6_scarlett_abi STATIC src/scarlett_rhi_adapter.cpp)
@@ -129,7 +138,7 @@ if(WIN32)
         set_tests_properties(rhi.warp.root_signature rhi.warp.descriptor_dispatch
                              rhi.warp.transfer_roundtrip rhi.warp.texture_replay rhi.warp.presentation rhi.warp.blit_stress
                              rhi.warp.correctness rhi.warp.memory_manager rhi.heap_allocator
-                             rhi.descriptor_allocator
+                             rhi.descriptor_allocator rhi.pipeline_cache
                              rhi.warp.scarlett_abi_adapter
                              PROPERTIES TIMEOUT 60)
     endif()

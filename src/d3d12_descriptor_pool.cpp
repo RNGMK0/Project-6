@@ -18,10 +18,12 @@ void check(HRESULT result, const char* message) {
 } // namespace
 
 DescriptorPool::DescriptorPool(ID3D12Device& device, UINT capacity) : allocator_(capacity) {
+    // CPU-visible only: the pool is read as a descriptor-copy source into the shader-visible blit
+    // table, and D3D12 rejects reading a shader-visible heap on the CPU side.
     const D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, capacity,
-                                          D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+                                          D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
     check(device.CreateDescriptorHeap(&desc, IID_PPV_ARGS(heap_.GetAddressOf())),
-          "Create shader-visible descriptor pool");
+          "Create descriptor pool");
     stride_ = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 }
 
@@ -43,15 +45,6 @@ D3D12_CPU_DESCRIPTOR_HANDLE DescriptorPool::cpu(std::uint32_t index) const {
     }
     auto handle = heap_->GetCPUDescriptorHandleForHeapStart();
     handle.ptr += static_cast<SIZE_T>(index) * stride_;
-    return handle;
-}
-
-D3D12_GPU_DESCRIPTOR_HANDLE DescriptorPool::gpu(std::uint32_t index) const {
-    if (index >= allocator_.capacity()) {
-        throw std::out_of_range("Descriptor index is outside the pool");
-    }
-    auto handle = heap_->GetGPUDescriptorHandleForHeapStart();
-    handle.ptr += static_cast<UINT64>(index) * stride_;
     return handle;
 }
 

@@ -13,10 +13,11 @@ namespace project6::rhi::detail {
 
 /// Native CPU-writable descriptor memory owned by this backend.
 ///
-/// One shader-visible CBV/SRV/UAV heap whose descriptors are handed out by `DescriptorAllocator`:
-/// allocation is first-fit over the managed range, release is generation-checked and only recycled
-/// after the fence that used the descriptor has completed, and `cpu`/`gpu` address live descriptors
-/// so callers can write views and bind tables directly instead of rebuilding a private heap.
+/// One CPU-visible CBV/SRV/UAV heap whose descriptors are handed out by `DescriptorAllocator`:
+/// allocation is first-fit over the managed range, and release is generation-checked and only
+/// recycled after the fence that used the descriptor has completed. It is a descriptor cache, not
+/// the binding heap: D3D12 only allows a copy source to be CPU-readable, so the blit copies a cached
+/// view into the fence-gated shader-visible table before binding that table.
 class DescriptorPool {
 public:
     DescriptorPool(ID3D12Device& device, UINT capacity);
@@ -29,7 +30,6 @@ public:
     void retire(UINT64 completed_fence);
 
     [[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE cpu(std::uint32_t index) const;
-    [[nodiscard]] D3D12_GPU_DESCRIPTOR_HANDLE gpu(std::uint32_t index) const;
     [[nodiscard]] ID3D12DescriptorHeap* heap() const noexcept;
     [[nodiscard]] const DescriptorAllocator& allocator() const noexcept { return allocator_; }
 

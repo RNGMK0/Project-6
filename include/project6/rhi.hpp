@@ -1,6 +1,7 @@
 #pragma once
 
 #include "project6/linear_texture.hpp"
+#include "project6/pipeline_cache.hpp"
 #include "project6/vram_manager.hpp"
 
 #include <array>
@@ -53,6 +54,11 @@ struct DeviceOptions {
     std::size_t heap_chunk_bytes = 16ULL * 1024ULL * 1024ULL;
     bool enable_heap_suballocation = true;
     std::uint64_t budget_override_bytes = 0ULL;
+    // Native PSO cache. An empty path resolves to `%LOCALAPPDATA%\Project6\pipeline-cache\blit.pso`
+    // at device creation; set the path to place it elsewhere. Disable to compile fresh every device
+    // and never touch disk.
+    std::string pipeline_cache_path;
+    bool enable_pipeline_cache = true;
 };
 
 struct MemoryStats {
@@ -282,6 +288,9 @@ public:
 
     [[nodiscard]] std::vector<std::byte> export_blit_pipeline_cache() const;
     [[nodiscard]] bool used_cached_blit_pipeline() const noexcept;
+    // Load status, versioned key and hit/miss/rebuild accounting for the native PSO cache. Reports
+    // the state observed when the blit pipeline was prepared (lazily, on the first blit or export).
+    [[nodiscard]] PipelineCacheStats pipeline_cache_stats() const;
 
     [[nodiscard]] std::wstring adapter_name() const;
     [[nodiscard]] const AdapterInfo& adapter_info() const noexcept;

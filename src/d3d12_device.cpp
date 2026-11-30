@@ -3,6 +3,7 @@
 #include <chrono>
 #include "project6/constant_ring.hpp"
 #include "project6/d3d12_root_signature.hpp"
+#include "project6/pipeline_cache.hpp"
 #include "project6/memory_contracts.hpp"
 #include "project6/vram_manager.hpp"
 #include "d3d12_descriptor_pool.hpp"
@@ -18,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <filesystem>
 #include <bit>
 #include <cstdint>
 #include <cstring>
@@ -308,13 +310,33 @@ struct BlitPipeline {
     std::byte* mapped_constants = nullptr;
     UINT rtv_stride;
     bool loaded_from_library = false;
+    ComPtr<ID3D12PipelineLibrary> library;
+    std::vector<std::byte> library_storage;
+    std::filesystem::path cache_path;
+    PipelineCacheKey cache_key{};
+    PipelineCacheStatus cache_status = PipelineCacheStatus::Disabled;
+    std::uint64_t cache_hits = 0;
+    std::uint64_t cache_misses = 0;
+    std::uint64_t cache_rebuilds = 0;
+    std::size_t cache_blob_bytes = 0;
+    bool cache_stored = false;
+    bool loaded_from_disk = false;
     std::array<Slot, slot_count> slots;
 
+    struct CacheConfig {
+        std::filesystem::path path;
+        std::span<const std::byte> initial_blob;
+        std::uint32_t adapter_vendor_id = 0;
+        std::uint32_t adapter_device_id = 0;
+        std::uint32_t adapter_subsystem_id = 0;
+        bool enabled = true;
+    };
+
     BlitPipeline(ID3D12Device& device, ComPtr<ID3D12Resource> constant_upload,
-                 ID3D12PipelineLibrary* library, bool has_initial_library)
+                 const CacheConfig& cache)
         : descriptors(device, slot_count, views_per_slot, 0), upload(std::move(constant_upload)),
           rtv_stride(device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)) {
-        create_pipeline(device, library, has_initial_library);
+        create_pipeline(device, cache);
         rtvs = create_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, slot_count);
         for (auto& slot : slots) {
             check(device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -406,7 +428,7 @@ private:
         return heap;
     }
 
-    void create_pipeline(ID3D12Device& device, ID3D12PipelineLibrary* library, bool has_initial_library) {
+    void create_pipeline(ID3D12Device& device, const CacheConfig& cache) {
         constexpr std::array ranges{
             DescriptorTableRange{DescriptorKind::ShaderResource, 1, 0, 0},
             DescriptorTableRange{DescriptorKind::ConstantBuffer, 1, 0, 0},
@@ -443,16 +465,147 @@ private:
         desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
         desc.SampleDesc.Count = 1;
         static constexpr wchar_t kBlitPsoName[] = L"project6_blit_rgba8";
-        if (library && has_initial_library &&
-            SUCCEEDED(library->LoadGraphicsPipeline(kBlitPsoName, &desc, IID_PPV_ARGS(pipeline.GetAddressOf())))) {
+        PipelineCacheParts key_parts;
+        key_parts.root_signature = {
+            reinterpret_cast<const std::byte*>(serialized.data()), serialized.size()};
+        key_parts.vertex_shader = {static_cast<const std::byte*>(vertex->GetBufferPointer()),
+                                   vertex->GetBufferSize()};
+        key_parts.pixel_shader = {static_cast<const std::byte*>(pixel->GetBufferPointer()),
+                                  pixel->GetBufferSize()};
+        key_parts.render_target_format = static_cast<std::uint32_t>(DXGI_FORMAT_R8G8B8A8_UNORM);
+        key_parts.sample_count = 1U;
+        key_parts.adapter_vendor_id = cache.adapter_vendor_id;
+        key_parts.adapter_device_id = cache.adapter_device_id;
+        key_parts.adapter_subsystem_id = cache.adapter_subsystem_id;
+        key_parts.name = "project6_blit_rgba8";
+        cache_key = compute_pipeline_cache_key(key_parts);
+        cache_path = cache.path;
+
+        bool library_from_blob = false;
+        if (!cache.enabled) {
+            cache_status = PipelineCacheStatus::Disabled;
+        } else {
+            std::vector<std::byte> candidate;
+            bool have_candidate = false;
+            // An explicitly supplied cache is authoritative: if it is rejected the device compiles
+            // fresh instead of silently loading unrelated on-disk state.
+            const bool has_seed = !cache.initial_blob.empty();
+            if (has_seed) {
+                auto decoded = decode_pipeline_cache(cache.initial_blob, cache_key);
+                cache_status = decoded.status;
+                if (decoded.status == PipelineCacheStatus::Loaded) {
+                    candidate = std::move(decoded.blob);
+                    have_candidate = true;
+                }
+            }
+            if (!have_candidate && !has_seed && !cache.path.empty()) {
+                auto loaded = load_pipeline_cache_file(cache.path, cache_key);
+                if (loaded.status == PipelineCacheStatus::Loaded) {
+                    candidate = std::move(loaded.blob);
+                    have_candidate = true;
+                    loaded_from_disk = true;
+                    cache_status = PipelineCacheStatus::Loaded;
+                } else if (cache_status != PipelineCacheStatus::Corrupt &&
+                           cache_status != PipelineCacheStatus::VersionMismatch &&
+                           cache_status != PipelineCacheStatus::KeyMismatch) {
+                    cache_status = loaded.status;
+                }
+            } else if (!have_candidate && cache_status == PipelineCacheStatus::Disabled) {
+                cache_status = PipelineCacheStatus::Missing;
+            }
+            if (have_candidate) {
+                ComPtr<ID3D12Device1> device1;
+                if (SUCCEEDED(device.QueryInterface(IID_PPV_ARGS(device1.GetAddressOf())))) {
+                    library_storage = std::move(candidate);
+                    if (FAILED(device1->CreatePipelineLibrary(
+                            library_storage.data(), library_storage.size(),
+                            IID_PPV_ARGS(library.GetAddressOf())))) {
+                        library.Reset();
+                        library_storage.clear();
+                        cache_status = PipelineCacheStatus::Corrupt;
+                    } else {
+                        library_from_blob = true;
+                    }
+                } else {
+                    cache_status = PipelineCacheStatus::Corrupt;
+                }
+            }
+            if (!library) {
+                ComPtr<ID3D12Device1> device1;
+                if (SUCCEEDED(device.QueryInterface(IID_PPV_ARGS(device1.GetAddressOf())))) {
+                    (void)device1->CreatePipelineLibrary(nullptr, 0,
+                                                         IID_PPV_ARGS(library.GetAddressOf()));
+                }
+            }
+        }
+        const bool had_rejected_blob = cache_status == PipelineCacheStatus::Corrupt ||
+                                       cache_status == PipelineCacheStatus::VersionMismatch ||
+                                       cache_status == PipelineCacheStatus::KeyMismatch;
+        if (library_from_blob && SUCCEEDED(library->LoadGraphicsPipeline(
+                                    kBlitPsoName, &desc, IID_PPV_ARGS(pipeline.GetAddressOf())))) {
             loaded_from_library = true;
+            ++cache_hits;
+        }
+        if (!pipeline) {
+            check(device.CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(pipeline.GetAddressOf())),
+                  "Create blit pipeline state");
+            if (had_rejected_blob || library_from_blob) {
+                ++cache_rebuilds;
+            } else {
+                ++cache_misses;
+            }
+            if (library) {
+                (void)library->StorePipeline(kBlitPsoName, pipeline.Get());
+            }
+            store_cache();
+        }
+    }
+
+public:
+    // Export after creation: the freshly stored pipeline is serialized through the envelope so the
+    // next process can load it, and an in-memory seed is persisted when a path is configured.
+    void store_cache() {
+        if (!library || cache_path.empty() || cache_stored || loaded_from_disk) {
             return;
         }
-        check(device.CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(pipeline.GetAddressOf())),
-              "Create blit pipeline state");
-        if (library) {
-            (void)library->StorePipeline(kBlitPsoName, pipeline.Get());
+        const SIZE_T bytes = library->GetSerializedSize();
+        if (bytes == 0) {
+            return;
         }
+        std::vector<std::byte> blob(bytes);
+        if (FAILED(library->Serialize(blob.data(), blob.size()))) {
+            return;
+        }
+        cache_blob_bytes = blob.size();
+        cache_stored = store_pipeline_cache_file(cache_path, cache_key, blob);
+    }
+
+    [[nodiscard]] std::vector<std::byte> export_cache() const {
+        if (!library) {
+            return {};
+        }
+        const SIZE_T bytes = library->GetSerializedSize();
+        if (bytes == 0) {
+            return {};
+        }
+        std::vector<std::byte> out(bytes);
+        check(library->Serialize(out.data(), out.size()), "Serialize ID3D12PipelineLibrary");
+        // Exports carry the same versioned envelope the on-disk path uses, so a blob handed to
+        // another Device is validated against this pipeline's key before it can be loaded.
+        return encode_pipeline_cache(cache_key, out);
+    }
+
+    [[nodiscard]] PipelineCacheStats cache_stats() const {
+        PipelineCacheStats stats;
+        stats.status = cache_status;
+        stats.key = cache_key.hash;
+        stats.hits = cache_hits;
+        stats.misses = cache_misses;
+        stats.rebuilds = cache_rebuilds;
+        stats.blob_bytes = cache_blob_bytes;
+        stats.stored = cache_stored;
+        stats.path = cache_path.string();
+        return stats;
     }
 };
 
@@ -569,9 +722,7 @@ struct Device::State {
     std::atomic<std::uint64_t> frame_index{1};
     std::atomic<std::uint64_t> budget_override{0};
 
-    std::vector<std::byte> pipeline_cache_storage;
-    ComPtr<ID3D12PipelineLibrary> pipeline_library;
-    bool has_initial_pipeline_library = false;
+    std::vector<std::byte> pipeline_cache_seed;
     bool blit_loaded_from_cache = false;
     ComPtr<ID3D12DescriptorHeap> clear_dsv_heap;
     std::unique_ptr<BlitPipeline> blits;
@@ -663,21 +814,9 @@ struct Device::State {
         check(staging_ring_resource->Map(0, &no_reads, &mapped), "Map persistent upload staging ring");
         staging_ring_mapped = static_cast<std::byte*>(mapped);
 
-        ComPtr<ID3D12Device1> device1;
-        if (SUCCEEDED(device.As(&device1))) {
-            if (initial_pipeline_cache.size() >= 64) {
-                pipeline_cache_storage.assign(initial_pipeline_cache.begin(), initial_pipeline_cache.end());
-                if (SUCCEEDED(device1->CreatePipelineLibrary(
-                        pipeline_cache_storage.data(), pipeline_cache_storage.size(),
-                        IID_PPV_ARGS(pipeline_library.GetAddressOf())))) {
-                    has_initial_pipeline_library = true;
-                } else {
-                    pipeline_cache_storage.clear();
-                }
-            }
-            if (!pipeline_library) {
-                (void)device1->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(pipeline_library.GetAddressOf()));
-            }
+        pipeline_cache_seed.assign(initial_pipeline_cache.begin(), initial_pipeline_cache.end());
+        if (device_options.enable_pipeline_cache && device_options.pipeline_cache_path.empty()) {
+            device_options.pipeline_cache_path = default_pipeline_cache_path("blit").string();
         }
         descriptor_pool = std::make_unique<detail::DescriptorPool>(*device.Get(), 256U);
     }
@@ -1302,12 +1441,18 @@ struct Device::State {
 
     void ensure_blits_locked() {
         if (!blits) {
+            BlitPipeline::CacheConfig cache;
+            cache.path = device_options.pipeline_cache_path;
+            cache.initial_blob = {pipeline_cache_seed.data(), pipeline_cache_seed.size()};
+            cache.adapter_vendor_id = adapter_info.vendor_id;
+            cache.adapter_device_id = adapter_info.device_id;
+            cache.adapter_subsystem_id = adapter_info.subsystem_id;
+            cache.enabled = device_options.enable_pipeline_cache;
             blits = std::make_unique<BlitPipeline>(
                 *device.Get(),
                 allocate_buffer(BlitPipeline::upload_capacity, D3D12_HEAP_TYPE_UPLOAD,
                                 D3D12_RESOURCE_STATE_GENERIC_READ),
-                pipeline_library.Get(),
-                has_initial_pipeline_library);
+                cache);
             blit_loaded_from_cache = blits->loaded_from_library;
         }
     }
@@ -1315,16 +1460,19 @@ struct Device::State {
     std::vector<std::byte> export_blit_pipeline_cache() {
         const std::lock_guard lock(queue_mutex);
         ensure_blits_locked();
-        if (!pipeline_library) {
-            return {};
+        return blits->export_cache();
+    }
+
+    PipelineCacheStats pipeline_cache_stats() {
+        const std::lock_guard lock(queue_mutex);
+        if (!blits) {
+            PipelineCacheStats stats;
+            stats.status = device_options.enable_pipeline_cache ? PipelineCacheStatus::Empty
+                                                                : PipelineCacheStatus::Disabled;
+            stats.path = device_options.pipeline_cache_path;
+            return stats;
         }
-        const SIZE_T bytes = pipeline_library->GetSerializedSize();
-        if (bytes == 0) {
-            return {};
-        }
-        std::vector<std::byte> out(bytes);
-        check(pipeline_library->Serialize(out.data(), out.size()), "Serialize ID3D12PipelineLibrary");
-        return out;
+        return blits->cache_stats();
     }
 
     HRESULT blit(const ComPtr<ID3D12Resource>& source, const ComPtr<ID3D12Resource>& target,
@@ -1896,6 +2044,10 @@ Device::~Device() = default;
 
 std::vector<std::byte> Device::export_blit_pipeline_cache() const {
     return state_->export_blit_pipeline_cache();
+}
+
+PipelineCacheStats Device::pipeline_cache_stats() const {
+    return state_->pipeline_cache_stats();
 }
 
 bool Device::used_cached_blit_pipeline() const noexcept {

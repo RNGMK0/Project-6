@@ -5,7 +5,10 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -258,6 +261,111 @@ void test_depth_twin_reinterpret_and_pso_cache(const Device& device, Adapter ada
     require(cold_fallback.readback(dst3) == blue, "Fallback PSO draw pixels mismatched");
     if (validate) {
         cold_fallback.check_gpu_validation();
+    }
+
+    // 5. Native persistent cache: compile and export, recreate the device and hit the stored blob,
+    //    then reject a corrupted and a truncated file by recompiling instead of failing.
+    {
+        namespace fs = std::filesystem;
+        const auto cache_dir = fs::temp_directory_path() / "project6_pso_cache_test";
+        const auto cache_file = cache_dir / "blit.pso";
+        std::error_code ec;
+        fs::remove_all(cache_dir, ec);
+        project6::rhi::DeviceOptions cache_options;
+        cache_options.pipeline_cache_path = cache_file.string();
+
+        std::vector<std::byte> green(4 * 4 * 4, std::byte{0});
+        for (std::size_t i = 0; i < green.size(); i += 4) {
+            green[i + 1] = std::byte{255};
+            green[i + 3] = std::byte{255};
+        }
+        const auto render_with = [&](Device& target_device) {
+            auto source = target_device.create_rgba8_texture(4, 4, TextureUsage::Sampled);
+            auto destination = target_device.create_rgba8_texture(4, 4, TextureUsage::RenderTarget);
+            target_device.upload(source, green);
+            target_device.blit(source, destination);
+            return target_device.readback(destination);
+        };
+
+        std::vector<std::byte> fresh_pixels;
+        {
+            Device first(adapter, cache_options);
+            fresh_pixels = render_with(first);
+            const auto stats = first.pipeline_cache_stats();
+            require(stats.status == project6::rhi::PipelineCacheStatus::Missing && stats.hits == 0 &&
+                        stats.misses == 1 && stats.rebuilds == 0,
+                    "A first run must compile fresh from a missing cache file");
+            require(stats.stored && stats.blob_bytes > 0,
+                    "A fresh compile must be exported to the configured cache path");
+            require(fs::exists(cache_file), "The pipeline cache file was not written");
+            if (validate) {
+                first.check_gpu_validation();
+            }
+        }
+        {
+            Device second(adapter, cache_options);
+            const auto reloaded_pixels = render_with(second);
+            const auto stats = second.pipeline_cache_stats();
+            require(stats.status == project6::rhi::PipelineCacheStatus::Loaded && stats.hits == 1 &&
+                        stats.misses == 0 && stats.rebuilds == 0,
+                    "A recreated device must hit the persisted pipeline cache");
+            require(second.used_cached_blit_pipeline(),
+                    "The reloaded pipeline flag must report the persisted hit");
+            require(reloaded_pixels == fresh_pixels,
+                    "A cache-hit device must render exactly the fresh-compile output");
+            if (validate) {
+                second.check_gpu_validation();
+            }
+        }
+        {
+            std::ofstream out(cache_file, std::ios::binary | std::ios::trunc);
+            out.write("not-a-pipeline-cache", 20);
+        }
+        {
+            Device third(adapter, cache_options);
+            const auto fallback_pixels = render_with(third);
+            const auto stats = third.pipeline_cache_stats();
+            require(stats.status == project6::rhi::PipelineCacheStatus::Corrupt &&
+                        stats.rebuilds == 1 && stats.hits == 0 && stats.misses == 0,
+                    "A corrupt cache file must force a rebuild, not a hit");
+            require(stats.stored, "A rebuild must overwrite the rejected cache file");
+            require(fallback_pixels == fresh_pixels, "Corrupt-blob fallback pixels mismatched");
+            if (validate) {
+                third.check_gpu_validation();
+            }
+        }
+        {
+            std::ifstream in(cache_file, std::ios::binary);
+            const std::vector<char> all{std::istreambuf_iterator<char>(in),
+                                        std::istreambuf_iterator<char>()};
+            require(all.size() > 2U, "The rebuilt cache file is unexpectedly small");
+            std::ofstream out(cache_file, std::ios::binary | std::ios::trunc);
+            out.write(all.data(), static_cast<std::streamsize>(all.size() / 2U));
+        }
+        {
+            Device fourth(adapter, cache_options);
+            const auto fallback_pixels = render_with(fourth);
+            const auto stats = fourth.pipeline_cache_stats();
+            require(stats.status == project6::rhi::PipelineCacheStatus::Corrupt &&
+                        stats.rebuilds == 1 && stats.hits == 0,
+                    "A truncated cache file must force a rebuild");
+            require(fallback_pixels == fresh_pixels, "Truncated-blob fallback pixels mismatched");
+            if (validate) {
+                fourth.check_gpu_validation();
+            }
+        }
+        {
+            Device fifth(adapter, cache_options);
+            const auto repaired_pixels = render_with(fifth);
+            const auto stats = fifth.pipeline_cache_stats();
+            require(stats.hits == 1 && stats.misses == 0 && stats.rebuilds == 0,
+                    "The cache repaired by the rebuild must load on the next device");
+            require(repaired_pixels == fresh_pixels, "Repaired-cache pixels mismatched");
+            if (validate) {
+                fifth.check_gpu_validation();
+            }
+        }
+        fs::remove_all(cache_dir, ec);
     }
 }
 

@@ -21,7 +21,7 @@ through the shared GPU lease:
 - [x] **M6 — RDNA2 texture decoding optimization**
 - [x] **M7 — Advanced VRAM residency management**
 - [x] **M8 — Native descriptor management**
-- [ ] **M9 — Persistent pipeline caching**
+- [x] **M9 — Persistent pipeline caching**
 - [ ] **M10 — Command submission optimization**
 - [ ] **M11 — Native resource correctness**
 - [ ] **M12 — PC graphics settings infrastructure**
@@ -193,7 +193,8 @@ streamer that decides which mips to bring back is still the caller's.
 ### M8 — Native descriptor management — DONE (verified)
 
 Descriptors now come from native descriptor memory the backend owns: `detail::DescriptorPool` is one
-shader-visible CBV/SRV/UAV heap whose slots are handed out by the portable
+CPU-visible CBV/SRV/UAV heap (a copy source for the shader-visible blit table) whose slots are
+handed out by the portable
 `project6::rhi::DescriptorAllocator`. Allocation is first-fit over a sorted free list, so a released
 range is reused at the lowest free index deterministically; adjacent ranges coalesce; each release
 bumps its slot generation and is only recyclable after `retire(completed_fence)` observes the fence
@@ -227,6 +228,55 @@ shared GPU lease `rhi_memory_manager_test --hardware --validate` passed, `rhi_me
 Still open: the pool is sized statically (256 descriptors) and grows no further; exhaustion drains
 the queue and then reports a clear error instead of allocating another heap. There is no public
 caller-facing descriptor API yet — only the backend's own SRV path uses the pool.
+
+### M9 — Persistent pipeline caching — DONE (verified)
+
+Every PSO this backend creates is the blit pipeline in `BlitPipeline::create_pipeline`, and that is
+now the cache entry point. The pipeline's identity is a versioned key over the serialized root
+signature, the compiled vertex and pixel bytecode, the render-target format and sample count, the
+adapter vendor/device/subsystem ids and the pipeline name (`compute_pipeline_cache_key`). The
+serialized `ID3D12PipelineLibrary` is wrapped in an envelope carrying a magic, `kPipelineCacheFormatVersion`,
+the key, payload length and an FNV-1a checksum.
+
+`DeviceOptions::pipeline_cache_path` (empty resolves to `%LOCALAPPDATA%\Project6\pipeline-cache\blit.pso`)
+is read when the pipeline is prepared. The envelope is decoded and validated *before* any library is
+created from it; only then does `LoadGraphicsPipeline` supply the PSO. A missing, empty, corrupt,
+version-mismatched or key-mismatched blob never reaches the library: the device compiles fresh,
+stores the PSO in a fresh library and atomically replaces the file (temporary file + rename), so a
+rejected blob cannot leave a half-initialized device.
+`export_blit_pipeline_cache()` returns the same envelope, and the in-memory `Device(adapter, blob)`
+constructor validates it identically. An explicitly supplied blob is authoritative: if it is
+rejected the device rebuilds instead of silently loading unrelated on-disk state.
+`Device::pipeline_cache_stats()` reports the status, key, hits, misses, rebuilds, library bytes,
+whether the file was written and the resolved path.
+
+Tests: `rhi.pipeline_cache` proves key determinism and sensitivity to every key input, envelope
+round-trip, version mismatch, wrong magic, truncation, checksum damage, key mismatch, missing and
+empty files, atomic store/overwrite and deterministic default paths. `rhi.warp.correctness` adds a
+five-device sequence on a temp path: fresh compile and export (status Missing, 1 miss), device
+recreate with a disk load (status Loaded, 1 hit) rendering byte-identical output, a corrupt file
+(1 rebuild), a truncated file (1 rebuild), and the repaired file hitting again; each device checks
+GPU validation.
+
+Code: `include/project6/pipeline_cache.hpp`, `src/pipeline_cache.cpp`, `src/d3d12_device.cpp`,
+`include/project6/rhi.hpp`, `tests/pipeline_cache.cpp`, `tests/correctness.cpp`, `CMakeLists.txt`.
+Verified: from-scratch configure + Release build with `/W4 /WX /EHsc /GR` (zero warnings);
+`ctest -C Release` **18/18** on WARP (adds `rhi.pipeline_cache`); `rhi_correctness_test --warp
+--validate` passed; under the shared GPU lease `rhi_correctness_test --hardware --validate` passed
+(including the cache recreate path), `rhi_memory_manager_test --hardware --validate --soak 10` ran
+2,543 streaming cycles, and `rhi_blit_stress --hardware 3 4` verified all 16,588,800 readback bytes
+on the RTX 3050 Laptop.
+
+This validation pass also caught a real M8 defect: the descriptor pool was created shader-visible,
+and D3D12 rejects reading a shader-visible heap as a descriptor-copy source (debug layer 654). The
+pool is now CPU-visible, which is what its copy-source role requires; `rhi_correctness_test --warp
+--validate` and `--hardware --validate` both pass with the corrected pool.
+
+Still open: the blit pipeline is the only PSO this backend owns, so the cache surface is that one
+pipeline (the compute test creates its own PSO without a cache API). The cache is consulted when the
+pipeline is prepared, i.e. on the first blit or export, not eagerly at device construction. Two
+processes writing the same path race on the replace: the envelope validation guarantees one valid
+file, but libraries are not merged.
 
 ### M14 — Performance monitoring — DONE (verified)
 
@@ -298,7 +348,7 @@ Codex's worktree.
 | `a04b71e` | M16 bounded soak | 4,780 WARP cycles / 5 s, 6,824 hardware cycles / 30 s with validation |
 | `5eaa9a2` | M8 native descriptor management | ctest 17/17, hardware memory manager `--validate`, 2,474 validated soak cycles / 10 s, correctness + blit stress |
 
-**Next actionable milestone: M9 (persistent pipeline caching).** M9–M11 already have shipped
+**Next actionable milestone: M10 (command submission optimization).** M10–M11 already have shipped
 foundations recorded in `PROGRESS.md` but were not reworked in this mission; M12, M13 and M17 are not
 started; M15 is blocked on reference data.
 
