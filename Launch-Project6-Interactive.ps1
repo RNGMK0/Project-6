@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Launches Project 6 (XCL + project6_xcl_bridge.dll + pinned offline title) inside the
     logged-on user's interactive Windows session and WinSta0\Default desktop.
@@ -23,6 +23,7 @@ param(
     [string]$GpuLockScript = "",
     [string]$RunId = "",
     [int]$VerifyTimeoutSeconds = 45,
+    [switch]$D3D12Debug,
     [switch]$InnerRun,
     [switch]$HoldLockAndExec
 )
@@ -230,6 +231,7 @@ if ($HoldLockAndExec) {
     if (-not $env:P6_VRAM_HIGH_WATER_PCT) { $env:P6_VRAM_HIGH_WATER_PCT = '80' }
     if (-not $env:P6_COMMIT_WATERMARK_MB) { $env:P6_COMMIT_WATERMARK_MB = '12288' }
     if (-not $env:P6_TAIL_MAX_DIM) { $env:P6_TAIL_MAX_DIM = '128' }
+    if ($D3D12Debug) { $env:XCL_D3D12_DEBUG = '1' }
     $env:XCL_DRED = '1'
     $env:XCL_ACTIVITY = '1'
     $env:XCL_TEXTURE_LEVEL_PAGES = '1'
@@ -241,6 +243,14 @@ if ($HoldLockAndExec) {
     $env:XCL_PSO_REBUILD_RECIPES = '1'
     $env:XCL_PSO_PRESSURE_EVICT = '1'
     Remove-Item Env:XCL_RUN_SECONDS, Env:XCL_P6_COOPERATIVE_HOST, Env:XCL_CAPTURE_FRAME, Env:P6_XCL_OBSERVE -ErrorAction SilentlyContinue
+
+    [ordered]@{
+        xcl_sha256         = (Get-FileHash -LiteralPath $Xcl -Algorithm SHA256).Hash
+        bridge_sha256      = (Get-FileHash -LiteralPath $BridgeDll -Algorithm SHA256).Hash
+        title_sha256       = $PinnedSha256
+        d3d12_debug        = (Test-Path Env:XCL_D3D12_DEBUG)
+        run_id             = $RunId
+    } | ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $EvidenceDir 'executables.json')
 
     # Launch XCL visibly in normal windowed mode (1280x720 default XCL window) — no hidden flags.
     $proc = Start-Process -FilePath $Xcl `
@@ -276,11 +286,6 @@ if ($HoldLockAndExec) {
         $candidate = $wins | Where-Object {
             $_.Visible -and $_.Cloaked -eq 0 -and $_.ClassName -eq 'XCLGameWindow' -and $_.Width -ge 320 -and $_.Height -ge 200
         } | Select-Object -First 1
-        if (-not $candidate) {
-            $candidate = $wins | Where-Object {
-                $_.Visible -and $_.Cloaked -eq 0 -and $_.ClassName -ne 'PseudoConsoleWindow' -and $_.Width -ge 320 -and $_.Height -ge 200
-            } | Select-Object -First 1
-        }
 
         if ($candidate) {
             $hwnd = [IntPtr]$candidate.Hwnd
@@ -387,6 +392,7 @@ if ($InnerRun) {
         '-RunId', $RunId,
         '-VerifyTimeoutSeconds', "$VerifyTimeoutSeconds"
     )
+    if ($D3D12Debug) { $argsList += '-D3D12Debug' }
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $GpuLockScript powershell.exe @argsList
     exit $LASTEXITCODE
 }
@@ -406,38 +412,31 @@ Write-Host "Caller SessionId=$($info.SessionId) ExplorerSessionId=$($info.Explor
 
 $needsInteractiveDispatch = ($info.WindowStation -ne 'WinSta0') -or ($info.Desktop -ne 'Default') -or ($info.ExplorerSession -ge 0 -and $info.SessionId -ne $info.ExplorerSession)
 
+$argString = @(
+    '-NoProfile', '-ExecutionPolicy', 'Bypass',
+    '-File', ('"' + $ScriptPath + '"'),
+    '-InnerRun',
+    '-Xcl', ('"' + $Xcl + '"'),
+    '-Title', ('"' + $Title + '"'),
+    '-BridgeDll', ('"' + $BridgeDll + '"'),
+    '-WarmCacheDir', ('"' + $WarmCacheDir + '"'),
+    '-EvidenceDir', ('"' + $EvidenceDir + '"'),
+    '-GpuLockScript', ('"' + $GpuLockScript + '"'),
+    '-RunId', ('"' + $RunId + '"'),
+    '-VerifyTimeoutSeconds', "$VerifyTimeoutSeconds"
+) -join ' '
+if ($D3D12Debug) { $argString += ' -D3D12Debug' }
+
+$dispatchProcess = $null
 if (-not $needsInteractiveDispatch) {
     Write-Host "Already on interactive WinSta0\Default (Session $($info.SessionId)); launching directly with GPU lock..."
-    $innerArgs = @(
-        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath,
-        '-InnerRun',
-        '-Xcl', $Xcl,
-        '-Title', $Title,
-        '-BridgeDll', $BridgeDll,
-        '-WarmCacheDir', $WarmCacheDir,
-        '-EvidenceDir', $EvidenceDir,
-        '-GpuLockScript', $GpuLockScript,
-        '-RunId', $RunId,
-        '-VerifyTimeoutSeconds', "$VerifyTimeoutSeconds"
-    )
-    Start-Process -FilePath 'powershell.exe' -ArgumentList $innerArgs -WindowStyle Normal | Out-Null
+    $dispatchStderr = Join-Path $EvidenceDir 'launcher.stderr.log'
+    $dispatchProcess = Start-Process -FilePath 'powershell.exe' -ArgumentList $argString `
+        -WindowStyle Hidden -RedirectStandardError $dispatchStderr -PassThru
+    $null = $dispatchProcess.Handle
 } else {
     Write-Host "Detected isolated/non-default desktop ($($info.WindowStation)\$($info.Desktop)); dispatching via on-demand Interactive Scheduled Task to WinSta0\Default..."
     $taskName = 'Project6-Interactive-Launcher'
-    $argString = @(
-        '-NoProfile', '-ExecutionPolicy', 'Bypass',
-        '-File', ('"' + $ScriptPath + '"'),
-        '-InnerRun',
-        '-Xcl', ('"' + $Xcl + '"'),
-        '-Title', ('"' + $Title + '"'),
-        '-BridgeDll', ('"' + $BridgeDll + '"'),
-        '-WarmCacheDir', ('"' + $WarmCacheDir + '"'),
-        '-EvidenceDir', ('"' + $EvidenceDir + '"'),
-        '-GpuLockScript', ('"' + $GpuLockScript + '"'),
-        '-RunId', ('"' + $RunId + '"'),
-        '-VerifyTimeoutSeconds', "$VerifyTimeoutSeconds"
-    ) -join ' '
-
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $argString -WorkingDirectory $RepoRoot
     $principal = New-ScheduledTaskPrincipal -UserId $info.User -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 12) -MultipleInstances IgnoreNew
@@ -448,10 +447,18 @@ if (-not $needsInteractiveDispatch) {
 # Wait for the interactive launcher to report verified HWND on WinSta0\Default
 $sw = [Diagnostics.Stopwatch]::StartNew()
 while (-not (Test-Path -LiteralPath $verifyJson) -and $sw.Elapsed.TotalSeconds -lt ($VerifyTimeoutSeconds + 15)) {
+    if ($dispatchProcess -and $dispatchProcess.HasExited) {
+        break
+    }
     Start-Sleep -Milliseconds 500
 }
 
 if (-not (Test-Path -LiteralPath $verifyJson)) {
+    if ($dispatchProcess -and $dispatchProcess.HasExited) {
+        $dispatchProcess.WaitForExit()
+        Write-Host "Interactive launcher exited with code $($dispatchProcess.ExitCode). See $dispatchStderr."
+        if ($dispatchProcess.ExitCode -ne 0) { exit $dispatchProcess.ExitCode }
+    }
     throw "Interactive launcher did not produce $verifyJson within $($VerifyTimeoutSeconds + 15)s."
 }
 
