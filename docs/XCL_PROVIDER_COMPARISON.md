@@ -61,6 +61,15 @@ Entitlement behavior and Project 6's cooperative buffer route still require
 separate evidence. The present counter does not measure rendered image quality.
 [Pinned preparation behavior](https://github.com/xcl-dev/xcl/blob/d52ff48caade1f5350d513bfffd370396dadfeb6/crates/xcl/src/hle/d3d12x/present/preparation.rs#L35-L65)
 
+The merge scope for PR #7 covers three independently checked paths:
+
+- The stock Windows loader returned `0xC0000135`. The module name remains
+  unknown.
+- The pinned XCL loader reached its own native D3D12 presentation.
+- Project 6's preflight and provider fixtures exercise the import inventory,
+  Windows GameInput, app state and standalone DirectStorage factory staging.
+  The title's guest DLL binding and a live Project 6 render event remain open.
+
 ## Import routes
 
 **Unverified** means implementation present with compatibility unverified.
