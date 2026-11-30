@@ -51,6 +51,12 @@ Review the latest shared backend branches before each integration round.
 - The original A8 shader pair now passes the trace-sized 3840×2160 fixture on
   WARP and the RTX. Each draw preserves the alpha byte for all 8,294,400 pixels.
   Hardware validation reported zero errors. Source vertices are authored.
+- The indirect `DrawInstanced` call inside `0x0bfa70` can now report a typed
+  vertex range from a verified context. The worker also exposes one-plane
+  `PresentX` arguments and original HRESULT. The exact mapped probe checks
+  22 entry prefixes. The renderer lifecycle reference identifies where the
+  device's checked startup result and stale shutdown slots can be observed.
+  [Lifecycle notes](docs/RAGE_RENDERER_LIFECYCLE.md)
 
 ## Prioritized backlog
 
@@ -59,8 +65,8 @@ Review the latest shared backend branches before each integration round.
    and release through the native D3D12 resource lifetime.
 2. Capture the recorded UInt32 pipeline's original vertex bytes and draw range.
    Use the paired WARP and RTX readbacks as the regression baseline.
-3. Verify the renderer's initialization, command submission and presentation
-   boundaries before connecting native resource and draw callbacks.
+3. Capture the checked device startup result and join the worker submission
+   to a present by frame token, queue identity and observed fence progress.
 4. Generalize shader lowering from additional observed PSOs and explicit
    cross-lane semantics. A genuine game-generated frame is the acceptance gate
    before gameplay stability or performance can be measured.

@@ -9,10 +9,12 @@ extending the runtime adapter or D3D12 backend.
 `D:\Project 6\rhi-integration` tracks `rage-native-integration` from
 `origin/rhi-replacement` at `259699f`. `D:\Project 6\rhi` is Freebuff's
 worktree. The integration runtime's passive probe now verifies the title's
-file identity, 21 x64 entry ranges, and eight renderer storage locations.
-All 21 entry prefixes matched in a non-executing Windows image mapping.
+file identity, 22 x64 entry ranges, and eight renderer storage locations.
+All 22 entry prefixes matched in a non-executing Windows image mapping.
 The probe and corrections to the `RenderCtx` contract are documented in
 [RAGE runtime diagnostics](docs/RAGE_RUNTIME_DIAGNOSTICS.md).
+The static [renderer lifecycle notes](docs/RAGE_RENDERER_LIFECYCLE.md) record
+the device initializer, shutdown and display reset contracts.
 
 The compact `PRIV` direct-parameter translator round-tripped ten original root
 descriptions through desktop D3D12 1.1. The ten accompanying programs lack valid

@@ -44,6 +44,8 @@ enum class DrawProbeStatus : std::uint32_t {
     InvalidArgument,
     UnrecognizedReturnAddress,
     ContextUnavailable,
+    InstructionMismatch,
+    CommandListMismatch,
 };
 
 enum DrawContextPresence : std::uint32_t {
@@ -64,6 +66,14 @@ struct DrawObservation {
     std::uint8_t requested_topology;
     std::uint8_t cached_topology;
     std::uint8_t tracks_resource_states;
+};
+
+struct NonIndexedDrawObservation {
+    DrawObservation context;
+    std::uint32_t vertex_count;
+    std::uint32_t instance_count;
+    std::uint32_t first_vertex;
+    std::uint32_t first_instance;
 };
 
 enum class BufferProbeStatus : std::uint32_t {
@@ -168,6 +178,14 @@ extern "C" P6_RAGE_RUNTIME_API void p6_rage_close_passive_session_v1(PassiveSess
 extern "C" P6_RAGE_RUNTIME_API DrawProbeStatus p6_rage_observe_draw_v1(
     const PassiveSession* session, const void* original_return_address, const void* render_ctx,
     std::uint64_t dirty_mask, DrawObservation* observation) noexcept;
+
+// Call at the verified indirect DrawInstanced instruction, before dispatch.
+// Capture outer RenderCtx in RSI, command list in RCX and the EDX/R8D/R9D
+// draw arguments. The original call fixes the fifth argument at zero.
+extern "C" P6_RAGE_RUNTIME_API DrawProbeStatus p6_rage_observe_nonindexed_draw_v1(
+    const PassiveSession* session, const void* original_instruction, const void* render_ctx,
+    const void* command_list, std::uint32_t vertex_count, std::uint32_t instance_count,
+    std::uint32_t first_vertex, NonIndexedDrawObservation* observation) noexcept;
 
 // Capture original RCX and RDX before the selected buffer call and capture AL
 // at its return, on the same thread and before the caller resumes. Use the

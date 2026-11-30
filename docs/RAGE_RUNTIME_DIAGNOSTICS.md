@@ -122,6 +122,23 @@ publishing backing without a resource. Capture the branch, observed resource,
 and backing bounds before routing the event into the bridge. Use a single-layer,
 single-sampled 2D texture before adding more complex resource types.
 
+## Nonindexed draw dispatch
+
+The exact `[0x0bfa70, 0x0bffc9)` RAGE routine retains its incoming context and
+draw arguments, flushes state, and can emit `DrawInstanced` at `0x0bff03`.
+At this instruction RSI is the original context, RCX is the command list,
+EDX is vertex count, R8D is instance count and R9D is the starting vertex.
+The caller writes starting instance zero to `[rsp+0x20]` and ignores the
+return value. The command list was selected from `RenderCtx+0x127c8`.
+
+`p6_rage_observe_nonindexed_draw_v1` verifies the dispatch site and matches
+the captured list against the same context snapshot. It records the exact
+vertex range and topology metadata without opening any object. Another path
+in the same routine writes five dwords inline at `0x0bff9a..0x0bffa7` and
+publishes its command cursor at `0x0bffb2`. The callback covers the indirect
+dispatch. Inline packet publication and correlation to a particular traced
+shader pair still need live evidence.
+
 ## Present worker observation
 
 The worker at `0x2481e90` passes its queue in RCX, plane count in EDX, stack

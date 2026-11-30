@@ -402,7 +402,7 @@ void verify_mapped_session(const wchar_t* path) {
     const auto open_status = p6_rage_open_passive_session_v1(path, module.get(), &session, &report);
     const std::unique_ptr<PassiveSession, decltype(&p6_rage_close_passive_session_v1)> lease(
         session, p6_rage_close_passive_session_v1);
-    require(open_status == ProbeStatus::Verified && session && report.checked_loaded_entries == 21,
+    require(open_status == ProbeStatus::Verified && session && report.checked_loaded_entries == 22,
             "The pinned mapped image did not open an observation session");
 
     std::vector<std::byte> context(0x127d8);
@@ -440,6 +440,25 @@ void verify_mapped_session(const wchar_t* path) {
                 DrawProbeStatus::ContextUnavailable && observation.present_fields == 0,
             "Accepted an inaccessible or overflowing context range");
     std::cout << "Verified both exact mapped call sites with authored read-only RenderCtx observations\n";
+    NonIndexedDrawObservation recorded{};
+    constexpr std::uint32_t vertex_count = 3;
+    constexpr std::uint32_t first_vertex = 17;
+    const auto* verified_list = reinterpret_cast<const void*>(1);
+    const auto* wrong_list = reinterpret_cast<const void*>(2);
+    require(p6_rage_observe_nonindexed_draw_v1(session, base + 0x0bff03, context.data(), verified_list,
+                vertex_count, 1, first_vertex, &recorded) == DrawProbeStatus::Observed &&
+                recorded.context.call_rva == 0x0bff03 && (recorded.context.present_fields & HasOpenCommandList) != 0 &&
+                recorded.vertex_count == vertex_count && recorded.instance_count == 1 &&
+                recorded.first_vertex == first_vertex && recorded.first_instance == 0 && context == before,
+            "Lost the exact nonindexed arguments or changed the original context");
+    require(p6_rage_observe_nonindexed_draw_v1(session, base + 0x0bff03, context.data(), wrong_list,
+                vertex_count, 1, first_vertex, &recorded) == DrawProbeStatus::CommandListMismatch &&
+                recorded.vertex_count == 0,
+            "Accepted a command list from another context");
+    require(p6_rage_observe_nonindexed_draw_v1(session, base + 0x0bff06, context.data(), verified_list,
+                vertex_count, 1, first_vertex, &recorded) == DrawProbeStatus::UnrecognizedReturnAddress,
+            "Confused the nonindexed call instruction with its return site");
+    std::cout << "Verified the mapped nonindexed draw dispatch and authored arguments\n";
     PassiveSession* other_session = nullptr;
     const auto other_status = p6_rage_open_passive_session_v1(path, module.get(), &other_session, &report);
     const std::unique_ptr<PassiveSession, decltype(&p6_rage_close_passive_session_v1)> other_lease(

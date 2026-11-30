@@ -84,6 +84,11 @@ hardware.
   `A8_UNORM` target. WARP and RTX 3050 matched every alpha byte of both
   3840×2160 fixture draws and the red-channel control failed as expected.
   All 20 strict CTests passed and D3D12 GPU validation reported zero errors.
+- The mapped nonindexed dispatch at `0x0bff03` records vertex count, instance
+  count and first vertex after validating the original command-list identity.
+  The authored test verifies a nonzero first vertex and denials for a wrong
+  list and wrong site. Static lifecycle evidence now distinguishes checked
+  device initialization, resource reset and stale global slots after shutdown.
 
 ## Verified baseline
 

@@ -34,6 +34,10 @@ struct DrawCallSite {
 };
 
 constexpr std::size_t near_call_bytes = 5;
+constexpr std::uint32_t nonindexed_draw_call = 0x0bff03;
+constexpr std::array nonindexed_draw_instructions{
+    std::byte{0xff}, std::byte{0x50}, std::byte{0x60},
+};
 constexpr std::array draw_calls{
     DrawCallSite{0x248cf0c, ScarlettHookRvaTable::kDrawCtxFlush},
     DrawCallSite{0x248cf36, 0x32130},
@@ -101,6 +105,7 @@ struct FunctionRange {
 
 // Bounds independently checked against the pinned image's x64 exception directory.
 constexpr std::array boundary{
+    FunctionRange{0x0bfa70, 0x0bffc9},
     FunctionRange{ScarlettHookRvaTable::kSubsystemInit, 0x19f5297},
     FunctionRange{ScarlettHookRvaTable::kDeviceInit, 0x2479682},
     FunctionRange{ScarlettHookRvaTable::kRendererShutdown, 0x248be46},
@@ -366,6 +371,20 @@ ProbeStatus probe(const wchar_t* path, const void* module, bool map_image, Probe
             return ProbeStatus::LoadedImageMismatch;
         }
     }
+    const auto nonindexed = image.backed(nonindexed_draw_call,
+        static_cast<std::uint32_t>(nonindexed_draw_instructions.size()), IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE);
+    if (nonindexed.size() != nonindexed_draw_instructions.size() ||
+        std::memcmp(nonindexed.data(), nonindexed_draw_instructions.data(), nonindexed.size()) != 0) {
+        report.failed_rva = nonindexed_draw_call;
+        return ProbeStatus::BoundaryMismatch;
+    }
+    if (module) {
+        std::array<std::byte, nonindexed_draw_instructions.size()> mapped{};
+        if (!read_mapped(module, nonindexed_draw_call, mapped) || mapped != nonindexed_draw_instructions) {
+            report.failed_rva = nonindexed_draw_call;
+            return ProbeStatus::LoadedImageMismatch;
+        }
+    }
     for (const auto rva : globals) {
         IMAGE_SECTION_HEADER section{};
         if (!image.section(rva, sizeof(std::uint64_t), IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE, section)) {
@@ -422,7 +441,7 @@ PresentProbeStatus read_present_entry(const void* plane_parameters, const void* 
     return present_resource != 0 ? PresentProbeStatus::Accepted : PresentProbeStatus::InvocationShapeMismatch;
 }
 
-bool read_draw_context(const void* context, DrawObservation& out) noexcept {
+bool read_draw_context(const void* context, DrawObservation& out, std::uint64_t* command_list = nullptr) noexcept {
     // Read the two windows holding the observed fields. Never follow a guest pointer.
     constexpr std::size_t first = 0x12328;
     constexpr std::size_t last = 0x127d8;
@@ -436,7 +455,10 @@ bool read_draw_context(const void* context, DrawObservation& out) noexcept {
     if (pointer_present(0x12328)) out.present_fields |= HasEffectGroup;
     if (pointer_present(0x12330)) out.present_fields |= HasActivePso;
     if (pointer_present(0x123b0)) out.present_fields |= HasCachedPso;
-    if (pointer_present(0x127c8)) out.present_fields |= HasOpenCommandList;
+    std::uint64_t list = 0;
+    if (!read(bytes, 0x127c8 - first, list)) return false;
+    if (list != 0) out.present_fields |= HasOpenCommandList;
+    if (command_list) *command_list = list;
     if (pointer_present(0x127d0)) out.present_fields |= HasPoolRecord;
     out.tracks_resource_states = static_cast<std::uint8_t>(tracking[0] == std::byte{1});
     return read(bytes, 0x1237d - first, out.requested_topology) &&
@@ -638,6 +660,29 @@ DrawProbeStatus p6_rage_observe_draw_v1(const PassiveSession* session, const voi
         return DrawProbeStatus::Observed;
     }
     return DrawProbeStatus::UnrecognizedReturnAddress;
+}
+
+DrawProbeStatus p6_rage_observe_nonindexed_draw_v1(const PassiveSession* session, const void* original_instruction,
+    const void* render_ctx, const void* command_list, std::uint32_t vertex_count, std::uint32_t instance_count,
+    std::uint32_t first_vertex, NonIndexedDrawObservation* observation) noexcept {
+    if (!observation) return DrawProbeStatus::InvalidArgument;
+    *observation = {};
+    if (!session || !original_instruction || !render_ctx || !command_list) return DrawProbeStatus::InvalidArgument;
+    const auto base = reinterpret_cast<std::uintptr_t>(session->image_base);
+    const auto address = reinterpret_cast<std::uintptr_t>(original_instruction);
+    if (address < base || address - base != nonindexed_draw_call) return DrawProbeStatus::UnrecognizedReturnAddress;
+
+    std::array<std::byte, nonindexed_draw_instructions.size()> instruction{};
+    if (!read_mapped(session->image_base, nonindexed_draw_call, instruction) || instruction != nonindexed_draw_instructions) {
+        return DrawProbeStatus::InstructionMismatch;
+    }
+    DrawObservation context{};
+    std::uint64_t original_list = 0;
+    if (!read_draw_context(render_ctx, context, &original_list)) return DrawProbeStatus::ContextUnavailable;
+    if (original_list != reinterpret_cast<std::uintptr_t>(command_list)) return DrawProbeStatus::CommandListMismatch;
+    context.call_rva = nonindexed_draw_call;
+    *observation = NonIndexedDrawObservation{context, vertex_count, instance_count, first_vertex, 0};
+    return DrawProbeStatus::Observed;
 }
 
 BufferProbeStatus p6_rage_begin_buffer_v1(const PassiveSession* session, const void* original_return_address,
