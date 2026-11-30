@@ -1,16 +1,27 @@
 ﻿diff --git a/crates/xcl/src/hle/d3d12x/bind.rs b/crates/xcl/src/hle/d3d12x/bind.rs
-index 0c064f8f..c1b266e9 100644
+index 0c064f8f..1af4dede 100644
 --- a/crates/xcl/src/hle/d3d12x/bind.rs
 +++ b/crates/xcl/src/hle/d3d12x/bind.rs
-@@ -4117,6 +4117,7 @@ pub(super) unsafe extern "system" fn draw_instanced(this: *mut c_void, vertices:
+@@ -4115,6 +4115,10 @@ pub(super) unsafe extern "system" fn draw_instanced(this: *mut c_void, vertices:
+     DRAW_ARGS.with(|d| d.set((false, vertices, instances, first_vertex, 0)));
+     if let Some((list, pso)) = graphics_bound(this) {
          let t = super::gpu_profile::begin(this, with(this, |s| s.pso), super::gpu_profile::Kind::Draw, [vertices, instances, 0]);
++        super::p6_bridge::on_draw(this, vertices, instances, false, pso);
++        if list.as_raw() != this {
++            super::p6_bridge::on_draw(list.as_raw(), vertices, instances, false, pso);
++        }
          if !draw_rects(this, &list, pso, vertices, instances, first_vertex, first_instance) {
              super::list_x::sync_title_buffers(this, None, first_vertex, vertices, if first_instance != 0 { instances.max(2) } else { instances });
-+            super::p6_bridge::on_draw(this, vertices, instances, false, pso);
              list.DrawInstanced(vertices, instances, first_vertex, first_instance);
-         }
-         super::gpu_profile::end(this, t);
-@@ -4170,7 +4171,9 @@ pub(super) unsafe fn emit_prepared_indexed_draw(
+@@ -4143,6 +4147,7 @@ pub(super) unsafe extern "system" fn draw_indexed_instanced(this: *mut c_void, i
+     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::DrawRecord);
+     let _c = capture_work(this, || super::capture::WorkKind::DrawIndexed { indices, instances, first_index, base_vertex, first_instance }, true);
+     if let Some(list) = prepare_indexed_draw(this, indices, instances, first_index, base_vertex) {
++        super::p6_bridge::on_draw(this, indices, instances, true, with(this, |s| s.pso));
+         super::list_x::sync_title_buffers(this, Some((first_index, indices, base_vertex)), 0, 0, if first_instance != 0 { instances.max(2) } else { instances });
+         emit_prepared_indexed_draw(&list, indices, instances, first_index, base_vertex, first_instance);
+     }
+@@ -4170,7 +4175,9 @@ pub(super) unsafe fn emit_prepared_indexed_draw(
      first_instance: u32,
  ) {
      let this = list.as_raw();
@@ -128,7 +139,7 @@ index 943bfec1..3be7b580 100644
  mod placements;
 diff --git a/crates/xcl/src/hle/d3d12x/p6_bridge.rs b/crates/xcl/src/hle/d3d12x/p6_bridge.rs
 new file mode 100644
-index 00000000..d0b72254
+index 00000000..a58f2b2c
 --- /dev/null
 +++ b/crates/xcl/src/hle/d3d12x/p6_bridge.rs
 @@ -0,0 +1,288 @@
@@ -213,7 +224,7 @@ index 00000000..d0b72254
 +        std::env::var("P6_XCL_RUN_ID").unwrap_or_else(|_| "xcl-live-native-0001".into()),
 +    )
 +    .unwrap();
-+    let origin_kind = CString::new("live_title").unwrap();
++    let origin_kind = CString::new("live_session").unwrap();
 +
 +    unsafe {
 +        let module = LoadLibraryA(dll_c.as_ptr() as *const u8);
@@ -285,17 +296,17 @@ index 00000000..d0b72254
 +    }
 +    if queue_type == 0 && api.direct_queue_ptr.load(Ordering::Relaxed) == 0 {
 +        api.direct_queue_ptr.store(queue as usize, Ordering::Relaxed);
-+    } else if queue_type == 3 && api.copy_queue_ptr.load(Ordering::Relaxed) == 0 {
-+        api.copy_queue_ptr.store(queue as usize, Ordering::Relaxed);
 +    }
 +    let dq = api.direct_queue_ptr.load(Ordering::Relaxed);
-+    let cq = api.copy_queue_ptr.load(Ordering::Relaxed);
-+    if dq != 0 && cq != 0 {
++    if dq != 0 {
++        // Adopt immediately on the first DIRECT queue (before the title's first
++        // CreatePlacedResourceX buffer creation); Project 6 creates its own native COPY queue
++        // on the adopted RTX device when copy_queue is null.
 +        let ok = super::title_textures::own_work(|| unsafe {
 +            (api.adopt_device)(
 +                dev as *mut c_void,
 +                dq as *mut c_void,
-+                cq as *mut c_void,
++                std::ptr::null_mut(),
 +                api.trace_path.as_ptr(),
 +                api.title_sha.as_ptr(),
 +                api.run_id.as_ptr(),
@@ -307,7 +318,7 @@ index 00000000..d0b72254
 +            let luid = unsafe { (api.adopted_luid)() };
 +            api.adopted.store(true, Ordering::Release);
 +            crate::xlog_info!(
-+                "Project 6 bridge adopted live XCL D3D12 device {dev:#x} (direct={dq:#x}, copy={cq:#x}, luid={luid})"
++                "Project 6 bridge adopted live XCL D3D12 device {dev:#x} (direct={dq:#x}, copy=p6-native, luid={luid})"
 +            );
 +        } else {
 +            crate::xlog_warn!("Project 6 bridge failed to adopt live XCL D3D12 device {dev:#x}");

@@ -212,7 +212,7 @@ int p6_xcl_adopt_device(void* d3d12_device, void* direct_queue, void* copy_queue
         rec_opts.capture_run_id = rec_opts.session_id;
         rec_opts.origin_kind = (origin_kind && origin_kind[0] != '\0')
                                    ? std::string(origin_kind)
-                                   : std::string("live_title");
+                                   : std::string("live_session");
         rec_opts.build_id = (title_sha256 && title_sha256[0] != '\0')
                                 ? (std::string("sha256:") + title_sha256)
                                 : std::string("sha256:unknown");
@@ -266,8 +266,16 @@ int p6_xcl_on_ia_buffer_bind(void* command_list, std::uint64_t guest_va, std::ui
     if (!state.device || !state.recorder) {
         return 0;
     }
-    // Route one genuine game-created buffer cleanly through its full lifecycle first.
+    // If we already routed a buffer and it has not yet been submitted with a real draw, allow
+    // re-binding the same guest buffer on a new command list until a real draw consumes it.
     if (state.active.has_value()) {
+        if (!state.active->submitted && !state.active->has_draw &&
+            state.active->guest_va == guest_va && state.active->bytes == size_bytes) {
+            state.active->bound_list_ptr = reinterpret_cast<std::uintptr_t>(command_list);
+            state.active->command_list_id = state.next_command_list_id++;
+            *out_native_gpu_va = state.active->native_gpu_va;
+            return 1;
+        }
         return 0;
     }
     if (size_bytes < 16U || size_bytes > (1U << 20)) {
@@ -371,6 +379,11 @@ void p6_xcl_on_before_execute(void* queue, void* const* lists, std::uint32_t lis
     if (!matches) {
         return;
     }
+    // If this command list bound the buffer but executed no real draw (e.g. deferred PSO stand-in
+    // on an early frame), keep the native buffer live for the next command list that actually draws.
+    if (!state.active->has_draw) {
+        return;
+    }
     try {
         state.active->waited_copy_fence =
             state.device->ensure_buffer_copy_synced_for_direct(*state.active->buffer);
@@ -401,6 +414,11 @@ void p6_xcl_on_after_execute(void* queue, void* const* lists, std::uint32_t list
     if (!matches) {
         return;
     }
+    // If this command list bound the buffer but executed no real draw (e.g. deferred PSO stand-in
+    // on an early frame), keep the native buffer live for the next command list that actually draws.
+    if (!state.active->has_draw) {
+        return;
+    }
     try {
         const std::uint64_t direct_fence =
             state.device->signal_external_direct_submission(*state.active->buffer);
@@ -422,7 +440,7 @@ void p6_xcl_on_after_execute(void* queue, void* const* lists, std::uint32_t list
         } else if (state.active->copy_fence > 0ULL) {
             state.device->wait_copy_fence(state.active->copy_fence);
             state.recorder->buffer_wait_observed(state.active->buffer_id, state.active->generation,
-                                                 "cpu_wait", copy_fence);
+                                                 "cpu", copy_fence);
         }
 
         state.recorder->buffer_bind(state.active->buffer_id, state.active->generation, "direct-0",

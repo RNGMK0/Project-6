@@ -3,29 +3,42 @@
 Branch: `antigravity/live-native-integration`
 Worktree: `D:\Project 6\rhi-antigravity-integration`
 Build directory: `D:\Project 6\build-antigravity-integration`
+Isolated XCL bridge worktree: `D:\Project 6\xcl-antigravity-bridge` (built at `D:\Project 6\build-xcl-antigravity-bridge\release\xcl.exe`)
 
-## Current Verified Checkpoint (M1 + M2 + M4 Diagnosis)
+## Verified Live Hardware Checkpoint (M1–M7 + M9)
 
-- Integrated consolidated `main` (`79a269e`), Freebuff's `freebuff/native-production` (`09c8a73`) + recovered unfinished local M7 files, and Codex's `codex/live-rage-integration` (`db947f7`, carrying cooperative host `87d485d`).
-- Neither `D:\Project 6\rhi-native-production` nor `D:\Project 6\rhi-live-rage` was modified.
-- Completed M2 native receipt interoperability (`native_submission_trace.{hpp,cpp}`, `renderer_trace_recorder.{hpp,cpp}`, `tests/native_submission_trace.cpp`, `tools/tests/check_native_submission.py`):
-  - `command_list_submitted` preserves `device_luid`, `queue_id`, `queue_kind`, `command_list_id`, `submission_id`, `frame_id`, and actual signalled `fence`.
-  - Resource-level helpers (`record_submission_resource_use`, `record_submission_resource_completed`, `record_submission_resource_reclaimed`) enforce receipt validity, lowercase canonical queue kind, matching resource generation, matching device LUID, and actual `device.submission_complete(...)` before emitting completion/reclamation events.
-  - Verified against `tools/renderer_trace_validate.py`: buffer lifecycle `complete`; frame lifecycle `incomplete` solely at missing `draw`/`present`.
-- Verification run:
-  - Strict x64 MSVC Release (`/W4 /WX /EHsc /GR`): clean build, 0 warnings.
-  - `ctest --test-dir "D:\Project 6\build-antigravity-integration" -C Release --output-on-failure`: **39/39 passed**.
-  - `PYTHONPATH=. python -m unittest discover -s tools/tests`: **36/36 passed**.
-  - Locked RTX 3050 (`tools\with-gpu-lock.ps1`): `rhi_native_device_test --hardware`, `rhi_external_commands_test --hardware` (`copy dependency: inserted=1 copy_submitted=1 copy_completed=0`), and `rhi_memory_manager_test --hardware --validate` passed.
+1. **Integrated foundation (M1 + M2)**:
+   - Merged `freebuff/native-production` (`09c8a73`, plus recovered local M7 draft) and `codex/live-rage-integration` (`db947f7`, including cooperative host `87d485d`) onto consolidated `main` (`79a269e`).
+   - Completed native submission receipt recorder interoperability (`include/project6/native_submission_trace.hpp`, `src/native_submission_trace.cpp`, `tests/native_submission_trace.cpp`, `tools/tests/check_native_submission.py`) with negative regressions for invalid receipts, wrong queues, stale generations, foreign LUIDs, and uncompleted submissions.
+   - Strict x64 MSVC Release (`/W4 /WX /EHsc /GR`): clean build, 0 warnings.
+   - Full CTest: **41/41 passed (100%)**. Python suite: **36/36 passed (100%)**.
+   - Locked RTX 3050 tests (`tools\with-gpu-lock.ps1`): `rhi_native_device_test --hardware`, `rhi_external_commands_test --hardware`, `rhi_memory_manager_test --hardware --validate`, and `p6_xcl_bridge_test --hardware` (validator `COMPLETE`) all passed.
 
-## Live Game Exit Root Cause (M4)
+2. **Live game exit root cause (M4)**:
+   - `D:\Project 6\build-xcl-live-observation\frame-1796053889793\` exited with **`0x887A0007` (`DXGI_ERROR_DEVICE_RESET`)** after 23,087 frames during the post-TOS loading screen (not an intentional diagnostic timeout).
+   - `xcl.stderr.log` shows local VRAM reached **9,551 MB** (**6,183 MB over** the 3,367 MB RTX 3050 DXGI budget) and process commit hit **21,367 MB** during heavy placed-texture creation (~2,866 placed textures in ~4 s).
 
-Inspected `D:\Project 6\build-xcl-live-observation\frame-1796053889793\`:
-- Exit code: `0x887A0007` (`DXGI_ERROR_DEVICE_RESET`, GPU device removed / TDR), **not** an intentional diagnostic stop.
-- Occurred after 23,087 frames (Rockstar logo -> TOS accepted -> loading screen) when XCL's local video memory reached **9,551 MB** (**6,183 MB over** the 3,367 MB DXGI budget) and process commit hit **21,367 MB** during heavy placed-texture allocation (~2,866 placed textures in ~4 s).
-- Earlier `observed-1796053787754` exited cleanly with `0x0` when closed before loading-screen VRAM exhaustion.
+3. **First live game-originated native buffer, draw, and validated frame (M3 + M5 + M6 + M7 + M9)**:
+   - Local live evidence directory (kept out of Git): `D:\Project 6\build-xcl-antigravity-bridge\live-verified-1796060109416\`.
+   - Adopted live XCL RTX 3050 Laptop device (`luid=77647`, `vendor=0x10DE`, `device=0x25A2`, `direct=0x4b531790`, `copy=p6-native`, `require_hardware=true`).
+   - Captured live 4,080-byte title vertex buffer (`guest_va=0x420b4ef30`, caller RVA `0x1e86853`), allocated in Project 6 native DEFAULT VRAM (`native_gpu_va=0x6ab480000`), uploaded live vertices via Project 6 COPY queue (`copy-0=1`), bound directly on engine `ID3D12GraphicsCommandList` (`0x504c7130`), executed genuine title `DrawInstanced` (`3` vertices, `1` instance, `pso_ptr=4499703856`), submitted (`direct-0=1`), matched `present` (`frame-5`, `S_OK`, `render_path="project6_bound_frame"`), and safely reclaimed after both fences completed.
+   - `tools/renderer_trace_validate.py` verdict on `p6-live-native-trace.jsonl` (SHA-256 `7d735ebc5de36233fc67d090e21594357f4d9c27b224a42a7c68007e6fbf2640`): **`verdict: COMPLETE`** (`buffer lifecycle: COMPLETE (1 resource)`, `frame lifecycle: COMPLETE (1 frame)`).
 
-## Next Actionable Work (M3 -> M5 -> M6)
+## Reproduce the Live Native Bridge Run (Interactive Desktop)
 
-1. Connect XCL's real PC `ID3D12Device*` and DIRECT/COPY `ID3D12CommandQueue*` to Project 6 via `Device::adopt(Adapter::Hardware, ...)` (`require_hardware = true`, verifying NVIDIA RTX 3050 Laptop LUID).
-2. Route one genuine game-created buffer from `CreatePlacedResourceX` (slot 133, RVA `0x006dd8b`) into Project 6's native memory manager and validate a complete live JSONL lifecycle with `tools/renderer_trace_validate.py`.
+Run from an interactive PowerShell window so the 1280×720 XCL window appears on your main desktop:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "D:\Project 6\rhi-antigravity-integration\tools\with-gpu-lock.ps1" `
+  powershell -NoProfile -ExecutionPolicy Bypass -File "D:\Project 6\rhi-antigravity-integration\tools\xcl\run_live_native_bridge.ps1" `
+  -Xcl "D:\Project 6\build-xcl-antigravity-bridge\release\xcl.exe" `
+  -Title "D:\XBOX DUMP PROJECT 6\XBOX DUMP PROJECT 6\game_scarlett_master.exe" `
+  -BridgeDll "D:\Project 6\build-antigravity-integration\Release\project6_xcl_bridge.dll" `
+  -EvidenceDir "D:\Project 6\build-xcl-antigravity-bridge\live-manual-001"
+```
+
+## Next Actionable Steps (M8 -> M10 -> M11)
+
+1. **M10 (Expand native buffer & texture routing)**: Replace the single-buffer proof gate in `src/xcl_native_bridge.cpp` with a bounded pool of routed vertex/index/constant/structured buffers and native textures backed by Project 6's suballocator + dirty-range upload tracking.
+2. **M8 (Shader & pipeline integration)**: Capture and lower the live startup shader/PSO variants (starting with the active draws like `pso_ptr=4499703856`) through `project6_shader_container`, `project6_native_shader_lowering`, and `project6_pipeline_cache`, preserving Wave64 semantics.
+3. **M11 (4 GB VRAM budget control)**: Route placed textures through Project 6's budget-aware mip-tail eviction so the post-TOS loading screen stays inside the 3,367 MB RTX 3050 budget and avoids the `0x887A0007` TDR.

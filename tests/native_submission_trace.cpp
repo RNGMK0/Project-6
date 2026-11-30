@@ -257,7 +257,7 @@ int run(const char* output_path) {
         recorder.buffer_fence_completed(buf_id, bind_record.generation, copy_fence);
     } else {
         device.wait_copy_fence(copy_fence.value);
-        recorder.buffer_wait_observed(buf_id, bind_record.generation, "cpu_wait", copy_fence);
+        recorder.buffer_wait_observed(buf_id, bind_record.generation, "cpu", copy_fence);
     }
 
     require(record_submission(recorder, receipt, frame_id),
