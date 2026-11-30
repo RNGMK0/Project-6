@@ -198,6 +198,18 @@ ComPtr<IDXGIAdapter1> select_adapter(Adapter adapter) {
     }
 }
 
+ComPtr<IDXGIAdapter1> dxgi_adapter_for_luid(LUID luid) {
+    ComPtr<IDXGIFactory4> factory;
+    check(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())), "CreateDXGIFactory1 for adopted LUID");
+    ComPtr<IDXGIAdapter1> adapter;
+    const auto status = factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(adapter.GetAddressOf()));
+    if (status == DXGI_ERROR_NOT_FOUND) {
+        throw std::invalid_argument("Adopted D3D12 device reports an adapter LUID absent from DXGI");
+    }
+    check(status, "EnumAdapterByLuid");
+    return adapter;
+}
+
 D3D12_RESOURCE_BARRIER transition(
     ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after,
     UINT subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) {
@@ -665,6 +677,9 @@ struct Device::State {
     AdapterInfo adapter_info;
     ComPtr<IDXGIAdapter1> dxgi_adapter;
     ComPtr<ID3D12Device> device;
+    // True when the device and at least the DIRECT queue came from `ExternalDeviceContract`.
+    bool external_device = false;
+    bool owns_copy_queue = true;
     D3D12_RESOURCE_HEAP_TIER heap_tier = D3D12_RESOURCE_HEAP_TIER_1;
 
     ComPtr<ID3D12CommandQueue> queue;
@@ -779,11 +794,61 @@ struct Device::State {
           budget_override(init_options.budget_override_bytes) {
         DXGI_ADAPTER_DESC1 desc{};
         check(dxgi_adapter->GetDesc1(&desc), "GetDesc1");
-        const auto luid = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(desc.AdapterLuid.HighPart)) << 32) |
-                          desc.AdapterLuid.LowPart;
         check(D3D12CreateDevice(dxgi_adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf())),
               "D3D12CreateDevice");
+        capture_capabilities(desc);
+        create_owned_queues();
+        initialize_after_queues(initial_pipeline_cache);
+    }
 
+    // Adopts a runtime-owned device. This State takes exactly one COM reference to each borrowed
+    // object and releases only that reference, so cleanup never destroys the runtime's device or
+    // queues.
+    State(Adapter expected_adapter, const ExternalDeviceContract& contract,
+          const DeviceOptions& init_options = {},
+          std::span<const std::byte> initial_pipeline_cache = {})
+        : device_options(init_options),
+          suballocator(init_options.heap_chunk_bytes),
+          budget_override(init_options.budget_override_bytes) {
+        if (contract.device == nullptr) {
+            throw std::invalid_argument("Adopted D3D12 device is null");
+        }
+        if (contract.direct_queue == nullptr) {
+            throw std::invalid_argument("Adopted D3D12 device needs a DIRECT queue");
+        }
+        device = contract.device;
+        queue = contract.direct_queue;
+        external_device = true;
+        check(device->GetDeviceRemovedReason(), "Adopted D3D12 device is removed");
+        const LUID luid = device->GetAdapterLuid();
+        dxgi_adapter = dxgi_adapter_for_luid(luid);
+        DXGI_ADAPTER_DESC1 desc{};
+        check(dxgi_adapter->GetDesc1(&desc), "GetDesc1 on adopted adapter");
+        const bool software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 || desc.VendorId == 0x1414U;
+        if (expected_adapter == Adapter::Hardware && contract.require_hardware && software) {
+            throw std::invalid_argument(
+                "Adopted D3D12 device is a software adapter but hardware was required; no WARP fallback");
+        }
+        if (expected_adapter == Adapter::Warp && !software) {
+            throw std::invalid_argument("Adopted D3D12 device is not the requested WARP adapter");
+        }
+        capture_capabilities(desc);
+        if (contract.copy_queue != nullptr) {
+            copy_queue = contract.copy_queue;
+            owns_copy_queue = false;
+        } else {
+            D3D12_COMMAND_QUEUE_DESC copy_desc{};
+            copy_desc.Type = D3D12_COMMAND_LIST_TYPE_COPY;
+            check(device->CreateCommandQueue(&copy_desc, IID_PPV_ARGS(copy_queue.GetAddressOf())),
+                  "CreateCopyCommandQueue on adopted device");
+        }
+        validate_external_queues();
+        initialize_after_queues(initial_pipeline_cache);
+    }
+
+    void capture_capabilities(const DXGI_ADAPTER_DESC1& desc) {
+        const auto luid = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(desc.AdapterLuid.HighPart)) << 32) |
+                          desc.AdapterLuid.LowPart;
         D3D12_FEATURE_DATA_ARCHITECTURE1 arch{};
         bool is_uma = false;
         bool is_cache_coherent_uma = false;
@@ -806,29 +871,39 @@ struct Device::State {
         adapter_info = {desc.Description, desc.VendorId, desc.DeviceId, desc.SubSysId, luid,
                         desc.DedicatedVideoMemory, is_uma, is_cache_coherent_uma, wave_min, wave_max,
                         canonical_gpu_name(desc.VendorId, desc.DeviceId, desc.Description)};
+    }
 
+    void create_owned_queues() {
         D3D12_COMMAND_QUEUE_DESC queue_desc{};
         queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
         check(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(queue.GetAddressOf())), "CreateCommandQueue");
-        check(device->CreateCommandAllocator(queue_desc.Type, IID_PPV_ARGS(allocator.GetAddressOf())),
-              "CreateCommandAllocator");
-        check(device->CreateCommandList(
-                  0, queue_desc.Type, allocator.Get(), nullptr, IID_PPV_ARGS(commands.GetAddressOf())),
-              "CreateCommandList");
-        check(commands->Close(), "Close initial command list");
-        check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())), "CreateFence");
-
         D3D12_COMMAND_QUEUE_DESC copy_desc{};
         copy_desc.Type = D3D12_COMMAND_LIST_TYPE_COPY;
         check(device->CreateCommandQueue(&copy_desc, IID_PPV_ARGS(copy_queue.GetAddressOf())),
               "CreateCopyCommandQueue");
+    }
+
+    // Fences and command objects are always owned by this backend, even when the device and queues
+    // are borrowed. They are created on the adopted device and signalled on the adopted queue.
+    void initialize_after_queues(std::span<const std::byte> initial_pipeline_cache) {
+        check(device->CreateCommandAllocator(
+                  D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocator.GetAddressOf())),
+              "CreateCommandAllocator");
+        check(device->CreateCommandList(
+                  0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+                  IID_PPV_ARGS(commands.GetAddressOf())),
+              "CreateCommandList");
+        check(commands->Close(), "Close initial command list");
+        check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())), "CreateFence");
         check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(copy_queue_fence.GetAddressOf())),
               "CreateCopyFence");
         for (auto& slot : copy_slots) {
-            check(device->CreateCommandAllocator(copy_desc.Type, IID_PPV_ARGS(slot.allocator.GetAddressOf())),
+            check(device->CreateCommandAllocator(
+                      D3D12_COMMAND_LIST_TYPE_COPY, IID_PPV_ARGS(slot.allocator.GetAddressOf())),
                   "CreateCopyCommandAllocator");
             check(device->CreateCommandList(
-                      0, copy_desc.Type, slot.allocator.Get(), nullptr, IID_PPV_ARGS(slot.commands.GetAddressOf())),
+                      0, D3D12_COMMAND_LIST_TYPE_COPY, slot.allocator.Get(), nullptr,
+                      IID_PPV_ARGS(slot.commands.GetAddressOf())),
                   "CreateCopyCommandList");
             check(slot.commands->Close(), "Close initial copy command list");
         }
@@ -845,6 +920,70 @@ struct Device::State {
             device_options.pipeline_cache_path = default_pipeline_cache_path("blit").string();
         }
         descriptor_pool = std::make_unique<detail::DescriptorPool>(*device.Get(), 256U, 16U);
+    }
+
+    // The only trustworthy identity check for a queue is the device COM pointer it reports. Queue
+    // type is checked separately because a COPY queue cannot execute graphics work.
+    static ComPtr<ID3D12Device> queue_owner(ID3D12CommandQueue& candidate) {
+        ComPtr<ID3D12DeviceChild> child;
+        check(candidate.QueryInterface(IID_PPV_ARGS(child.GetAddressOf())), "QueryInterface queue device");
+        ComPtr<ID3D12Device> owner;
+        check(child->GetDevice(IID_PPV_ARGS(owner.GetAddressOf())), "GetDevice from queue");
+        return owner;
+    }
+
+    void validate_external_queues() {
+        if (queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+            throw std::invalid_argument("Adopted direct_queue is not a DIRECT command queue");
+        }
+        if (copy_queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_COPY) {
+            throw std::invalid_argument("Adopted copy_queue is not a COPY command queue");
+        }
+        if (queue_owner(*queue.Get()).Get() != device.Get()) {
+            throw std::invalid_argument("Adopted direct_queue belongs to a different D3D12 device");
+        }
+        if (queue_owner(*copy_queue.Get()).Get() != device.Get()) {
+            throw std::invalid_argument("Adopted copy_queue belongs to a different D3D12 device");
+        }
+
+        // A real submission on each borrowed queue proves it accepts this device's command lists.
+        // An empty list plus a fence signal cannot change rendering state and leaves the queue empty.
+        ComPtr<ID3D12Fence> probe;
+        check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(probe.GetAddressOf())),
+              "CreateFence for adopted queue probe");
+        HANDLE probe_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (probe_event == nullptr) {
+            throw std::runtime_error("CreateEvent for adopted queue probe failed");
+        }
+        struct EventGuard {
+            HANDLE handle;
+            ~EventGuard() { if (handle != nullptr) CloseHandle(handle); }
+        } guard{probe_event};
+
+        UINT64 value = 0;
+        for (ID3D12CommandQueue* candidate : {queue.Get(), copy_queue.Get()}) {
+            ComPtr<ID3D12CommandAllocator> probe_allocator;
+            check(device->CreateCommandAllocator(
+                      candidate->GetDesc().Type, IID_PPV_ARGS(probe_allocator.GetAddressOf())),
+                  "CreateCommandAllocator for adopted queue probe");
+            ComPtr<ID3D12GraphicsCommandList> probe_list;
+            check(device->CreateCommandList(0, candidate->GetDesc().Type, probe_allocator.Get(), nullptr,
+                                            IID_PPV_ARGS(probe_list.GetAddressOf())),
+                  "CreateCommandList for adopted queue probe");
+            check(probe_list->Close(), "Close adopted queue probe list");
+            ID3D12CommandList* lists[] = {probe_list.Get()};
+            candidate->ExecuteCommandLists(1, lists);
+            ++value;
+            check(candidate->Signal(probe.Get(), value), "Signal adopted queue probe fence");
+            if (probe->GetCompletedValue() < value) {
+                check(probe->SetEventOnCompletion(value, probe_event),
+                      "SetEventOnCompletion for adopted queue probe");
+                if (WaitForSingleObject(probe_event, 5000) != WAIT_OBJECT_0) {
+                    throw std::runtime_error("Adopted D3D12 queue did not complete the probe submission");
+                }
+            }
+            check(device->GetDeviceRemovedReason(), "Adopted queue probe device status");
+        }
     }
 
     ~State() {
@@ -2254,7 +2393,17 @@ Device::Device(Adapter adapter, std::span<const std::byte> initial_pipeline_cach
     : state_(std::make_shared<State>(adapter, DeviceOptions{}, initial_pipeline_cache)) {}
 Device::Device(Adapter adapter, const DeviceOptions& options, std::span<const std::byte> initial_pipeline_cache)
     : state_(std::make_shared<State>(adapter, options, initial_pipeline_cache)) {}
+Device::Device(std::shared_ptr<State> state) noexcept : state_(std::move(state)) {}
 Device::~Device() = default;
+
+Device Device::adopt(Adapter expected_adapter, const ExternalDeviceContract& contract,
+                     const DeviceOptions& options, std::span<const std::byte> initial_pipeline_cache) {
+    return Device(std::make_shared<State>(expected_adapter, contract, options, initial_pipeline_cache));
+}
+
+bool Device::is_external_device() const noexcept {
+    return state_->external_device;
+}
 
 std::vector<std::byte> Device::export_blit_pipeline_cache() const {
     return state_->export_blit_pipeline_cache();

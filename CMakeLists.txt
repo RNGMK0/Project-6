@@ -240,11 +240,15 @@ if(WIN32)
         target_link_libraries(p6_scarlett_abi_test PRIVATE project6_scarlett_abi)
         add_test(NAME rhi.warp.scarlett_abi_adapter COMMAND p6_scarlett_abi_test --warp)
 
+        add_executable(rhi_native_device_test tests/native_device.cpp)
+        target_link_libraries(rhi_native_device_test PRIVATE project6_rhi d3d12 dxgi)
+        add_test(NAME rhi.native.adopt_device COMMAND rhi_native_device_test)
+
         set_tests_properties(rhi.warp.root_signature rhi.warp.descriptor_dispatch
                              rhi.warp.transfer_roundtrip rhi.warp.texture_replay rhi.warp.presentation rhi.warp.blit_stress
                              rhi.warp.correctness rhi.warp.memory_manager rhi.heap_allocator
                              rhi.descriptor_allocator rhi.pipeline_cache
-                             rhi.warp.scarlett_abi_adapter
+                             rhi.warp.scarlett_abi_adapter rhi.native.adopt_device
                              PROPERTIES TIMEOUT 60)
     endif()
 endif()

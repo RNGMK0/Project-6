@@ -12,11 +12,33 @@
 #include <string>
 #include <vector>
 
+struct ID3D12Device;
+struct ID3D12CommandQueue;
+struct ID3D12GraphicsCommandList;
+
 namespace project6::rhi {
 
 namespace detail {
 struct DeviceTestAccess;
 }
+
+/// A compatible native D3D12 device and queues supplied by a cooperating runtime.
+///
+/// Project 6 does not take ownership of the objects: it holds one COM reference for the lifetime of
+/// the adopted `Device` and releases only that reference. The runtime must keep its own references
+/// and must not destroy the device before the adopted `Device`. A null `copy_queue` asks Project 6
+/// to create and own a COPY queue on the borrowed device.
+///
+/// Adoption validates the device's adapter LUID against DXGI, derives the adapter identity from the
+/// device itself (never from a caller-supplied name), rejects a queue that belongs to a different
+/// D3D12 device, requires DIRECT/COPY queue types, and probes both queues with a real submission.
+/// `require_hardware` refuses a software adapter instead of silently falling back to WARP.
+struct ExternalDeviceContract {
+    ID3D12Device* device = nullptr;
+    ID3D12CommandQueue* direct_queue = nullptr;
+    ID3D12CommandQueue* copy_queue = nullptr;
+    bool require_hardware = true;
+};
 
 enum class Adapter {
     Hardware,
@@ -311,6 +333,15 @@ public:
     Device(const Device&) = delete;
     Device& operator=(const Device&) = delete;
 
+    /// Adopts a compatible native device and queues instead of creating an internal one.
+    /// Throws `std::invalid_argument` for a null device/queue, a queue owned by another device, a
+    /// queue of the wrong type, a device whose adapter is not the requested kind, or a software
+    /// adapter when hardware was required. Throws on a failed queue probe. No WARP fallback exists.
+    [[nodiscard]] static Device adopt(Adapter expected_adapter, const ExternalDeviceContract& contract,
+                                      const DeviceOptions& options = {},
+                                      std::span<const std::byte> initial_pipeline_cache = {});
+    [[nodiscard]] bool is_external_device() const noexcept;
+
     [[nodiscard]] std::vector<std::byte> export_blit_pipeline_cache() const;
     [[nodiscard]] bool used_cached_blit_pipeline() const noexcept;
     // Load status, versioned key and hit/miss/rebuild accounting for the native PSO cache. Reports
@@ -456,6 +487,7 @@ public:
 
 private:
     friend struct detail::DeviceTestAccess;
+    explicit Device(std::shared_ptr<State> state) noexcept;
     [[nodiscard]] const Buffer::Resource& check_range(
         const Buffer& buffer, std::size_t offset, std::size_t bytes) const;
     [[nodiscard]] const Texture2D::Resource& check_texture(const Texture2D& texture) const;
