@@ -97,6 +97,12 @@ upload, bind and fence-gated release remain unverified pending that host.
 
 ## Windows compatibility host
 
+This branch now incorporates `main` at `ea47330` (PR #6 and PR #8) with merge
+commit `9779987`. The `CMakeLists.txt` resolution keeps the
+`PROJECT6_COPY_FAULT_TESTING` definition together with all host test
+registrations. A fresh strict x64 MSVC 19.44 Release build with
+`/W4 /WX /EHsc /GR` passed and all 28 CTests passed on the merged tree.
+
 The stock Windows launch under the shared GPU lock created a process and
 then exited with `0xC0000135` (`STATUS_DLL_NOT_FOUND`). Preflight found seven
 absent regular imports. The status establishes the loader failure without
