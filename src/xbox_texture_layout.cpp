@@ -206,6 +206,19 @@ std::uint64_t scatter_bits(std::uint32_t coord,
   return out;
 }
 
+// Element sizes are 1/2/4/8/16 bytes. A constant-size copy inlines, while memcpy(dst, src, n) with a
+// runtime n becomes an out-of-line call per texel, which dominated the old per-element loop.
+inline void copy_element(std::byte* dst, const std::byte* src, std::size_t n) noexcept {
+  switch (n) {
+  case 1: dst[0] = src[0]; break;
+  case 2: std::memcpy(dst, src, 2); break;
+  case 4: std::memcpy(dst, src, 4); break;
+  case 8: std::memcpy(dst, src, 8); break;
+  case 16: std::memcpy(dst, src, 16); break;
+  default: std::memcpy(dst, src, n); break;
+  }
+}
+
 constexpr std::uint32_t padded_mip_dim(std::uint32_t mip0_elements, std::uint32_t mip) noexcept {
   if (mip0_elements <= 1U || mip >= 32U) {
     return 1U;
@@ -602,6 +615,91 @@ LayoutError copy_subresource(const PlaneLayoutResult& layout,
     return LayoutError::BufferTooSmall;
   }
 
+  // Linear layouts are row-contiguous on both sides, so one memcpy per row replaces a
+  // per-texel element_offset() call.
+  if (layout.is_linear) {
+    for (std::uint32_t z = 0U; z < depth; ++z) {
+      const std::uint64_t tiled_base = static_cast<std::uint64_t>(first_slice + z) *
+                                       layout.slice_size_bytes + ml.offset;
+      for (std::uint32_t y = 0U; y < ml.height_elements; ++y) {
+        const std::size_t linear_off = static_cast<std::size_t>(z) * depth_pitch +
+                                       static_cast<std::size_t>(y) * row_pitch;
+        const std::uint64_t tiled_off =
+            tiled_base + static_cast<std::uint64_t>(y) * ml.pitch_elements * elem_bytes;
+        if (detile) {
+          std::memcpy(linear_dst + linear_off, tiled_src + tiled_off, active_row_bytes);
+        } else {
+          std::memcpy(tiled_dst + tiled_off, linear_src + linear_off, active_row_bytes);
+        }
+      }
+    }
+    return LayoutError::None;
+  }
+
+  const std::uint32_t block_w = layout.block_width;
+  const std::uint32_t block_h = layout.block_height;
+  const std::uint32_t block_d = layout.block_depth;
+  const std::uint32_t mask_y = block_h - 1U;
+  const std::uint32_t mask_z = block_d - 1U;
+  const std::uint64_t block_bytes =
+      static_cast<std::uint64_t>(block_w) * block_h * block_d * elem_bytes;
+
+  // The intra-block scatter depends only on (x, y), so it is computed once per mip instead of once
+  // per texel. Mip tails keep the generic path because their coordinates carry a per-mip offset.
+  // The scatter is separable in x and y, so a one-dimensional x table plus one scatter per row is
+  // enough even for the 64 KB interleave (256x256 texels at one byte per texel).
+  constexpr std::uint32_t kMaxBlockLine = 512U;
+  if (!ml.tail.has_value() && block_w <= kMaxBlockLine) {
+    std::array<std::uint32_t, kMaxBlockLine> x_intra{};
+    for (std::uint32_t bx = 0U; bx < block_w; ++bx) {
+      x_intra[bx] = static_cast<std::uint32_t>(
+          scatter_bits(bx, layout.x_masks, layout.x_bits_in_block));
+    }
+    const std::uint32_t tiles_x = ml.pitch_elements / block_w;
+    for (std::uint32_t z = 0U; z < depth; ++z) {
+      const std::uint32_t sz = first_slice + z;
+      const std::uint32_t slice_index = (block_d > 1U) ? (sz / block_d) : sz;
+      const std::uint32_t inner_z = (block_d > 1U) ? (sz & mask_z) : 0U;
+      const std::uint64_t slice_base =
+          static_cast<std::uint64_t>(slice_index) * layout.slice_size_bytes + ml.offset;
+      const std::uint32_t z_intra = static_cast<std::uint32_t>(
+          scatter_bits(inner_z, layout.z_masks, layout.z_bits_in_block));
+      for (std::uint32_t y = 0U; y < ml.height_elements; ++y) {
+        const std::size_t linear_row = static_cast<std::size_t>(z) * depth_pitch +
+                                       static_cast<std::size_t>(y) * row_pitch;
+        const std::uint32_t block_row = y / block_h;
+        const std::uint32_t y_intra = static_cast<std::uint32_t>(
+            scatter_bits(y & mask_y, layout.y_masks, layout.y_bits_in_block));
+        // The block column advances every block_w texels; keeping it incremental removes a division
+        // per texel.
+        std::uint32_t block_col = 0U;
+        std::uint32_t x_in_block = 0U;
+        std::uint64_t block_base =
+            slice_base + static_cast<std::uint64_t>(block_row) * tiles_x * block_bytes;
+        for (std::uint32_t x = 0U; x < ml.width_elements; ++x) {
+          if (x_in_block == block_w) {
+            x_in_block = 0U;
+            ++block_col;
+            block_base += block_bytes;
+          }
+          const std::uint64_t off = block_base + (x_intra[x_in_block] | y_intra | z_intra);
+          if (off + elem_bytes > tiled_len) {
+            return LayoutError::BufferTooSmall;
+          }
+          const std::size_t linear_off = linear_row + static_cast<std::size_t>(x) * elem_bytes;
+          if (detile) {
+            copy_element(linear_dst + linear_off, tiled_src + off, elem_bytes);
+          } else {
+            copy_element(tiled_dst + off, linear_src + linear_off, elem_bytes);
+          }
+          ++x_in_block;
+        }
+      }
+    }
+    return LayoutError::None;
+  }
+
+  // Generic path: mip tails and any micro-tile larger than the table. Per-element scatter.
   for (std::uint32_t z = 0U; z < depth; ++z) {
     const std::uint32_t sz = first_slice + z;
     for (std::uint32_t y = 0U; y < ml.height_elements; ++y) {
@@ -614,9 +712,9 @@ LayoutError copy_subresource(const PlaneLayoutResult& layout,
         }
         const std::size_t linear_off = linear_row + static_cast<std::size_t>(x) * elem_bytes;
         if (detile) {
-          std::memcpy(linear_dst + linear_off, tiled_src + *off, elem_bytes);
+          copy_element(linear_dst + linear_off, tiled_src + *off, elem_bytes);
         } else {
-          std::memcpy(tiled_dst + *off, linear_src + linear_off, elem_bytes);
+          copy_element(tiled_dst + *off, linear_src + linear_off, elem_bytes);
         }
       }
     }
