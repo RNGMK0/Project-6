@@ -1,0 +1,81 @@
+# Native RAGE integration handoff
+
+Work in `D:\Project 6\rhi-integration` on `rage-native-integration`.
+Freebuff owns `D:\Project 6\rhi`. Integration began at `259699f`, including
+XMem G1–G3. PR #4 merged to `main` as `63c3539` with an identical tree. The
+integration branch incorporates that commit and PR #5 targets `main`.
+Review the latest shared backend branches before each integration round.
+[Integration PR #5](https://github.com/RNGMK0/Project-6/pull/5)
+
+## Verified so far
+
+- `7e00600` adds a passive Windows runtime probe. The pinned title matched the
+  exact SHA-256, 20 x64 entry ranges, eight writable renderer locations and all
+  20 entry prefixes in a non-executing image map. The probe rejects unrelated
+  processes. The verified command-list helper publishes through `RenderCtx`.
+- Cooperative session registration and both passive draw callbacks pass an
+  exact mapped image check with authored contexts. All 20 CTest cases passed.
+  A real callback still needs the authorized offline host.
+- `5ff50bf` decodes compact `PRIV` direct parameters and serializes desktop
+  D3D12 root signatures. All ten original direct signatures round-tripped.
+  Desktop DXC rejected their accompanying four-byte LLVM placeholders.
+- Use the shared hardware-test wrapper for all RTX activity. It passed
+  two-process contention, nonzero exit forwarding and reacquisition tests.
+  The Scarlett ABI test passed on RTX 3050 Laptop with GPU validation enabled.
+  [Coordination](docs/AGENT_COORDINATION.md)
+- The XDAT extractor now reaches bounded native code bytes. One exact
+  `32_R` pixel variant lowers through SDK DXC to desktop `ps_6_0`. On WARP,
+  its translated original root signature and authored geometry produced
+  bit-exact `-2.5`, `0.125`, and `1.75` readbacks. All 19 strict CTests passed.
+  [Native shader bring-up](docs/NATIVE_SHADER_BRINGUP.md)
+
+- The trace-linked UInt32 32_R sibling now compiles to desktop DXIL. Its
+  original root signature and authored geometry reproduced three bit-exact
+  R32_UINT samples on WARP. All 20 strict CTest cases passed.
+- Both stages of the recorded UInt32 pipeline now lower to desktop DXIL.
+  Using the translated vertex-stage PRIV, WARP matched all pixels of the
+  10 by 12 pass for both an authored root buffer and an invalid varying
+  header. The raw SRV validator checks the full nonindexed vertex range before
+  binding. All 20 strict CTest cases passed again. The RTX 3050 Laptop GPU
+  (`10de:25a2`) matched all 120 pixels in each draw under the shared lease.
+  D3D12 GPU-based validation reported no errors.
+- The bridge preserves stage-specific buffer extent and current address lookup
+  across retirement. The paired passive buffer callback classifies success,
+  backing-only and failure with the original `AL` and typed metadata. It passed
+  with authored objects and the exact title mapped without execution.
+- The opt-in buffer route passes the verified create and release callbacks to
+  `ScarlettRhiBridge`. The exact image probe now matches 21 entry prefixes and
+  four release sites. WARP verified byte-exact buffer upload and readback,
+  same-address reuse, and fence-gated retirement with authored callbacks.
+
+- The original A8 shader pair now passes the trace-sized 3840×2160 fixture on
+  WARP and the RTX. Each draw preserves the alpha byte for all 8,294,400 pixels.
+  Hardware validation reported zero errors. Source vertices are authored.
+- Both `DrawInstanced` emission paths inside `0x0bfa70` report a typed vertex
+  range from the verified context. The worker exposes one-plane `PresentX`
+  arguments and original HRESULT. The lifecycle callback reports the checked
+  device result, subsystem completion and shutdown entry. The exact probe
+  checks 22 entry prefixes and nine renderer storage locations.
+- At the shared graphics SRV step, the first observed root parameter can
+  resolve its exact guest GPU address to the paired native buffer. The same
+  mapped WARP fixture checks bad slot and bad address cases.
+  [Lifecycle notes](docs/RAGE_RENDERER_LIFECYCLE.md)
+
+## Prioritized backlog
+
+1. Capture a typed engine-originated event from a licensing-preserving offline
+   host. Use the opt-in buffer route to verify one live creation, byte transfer,
+   and release through the native D3D12 resource lifetime.
+2. Capture the active PSO, root SRV and draw range together in the running
+   title. Use the paired WARP and RTX readbacks as the regression baseline
+   for executing the original buffer and shader pair on the native backend.
+3. Capture the checked device startup result and join the worker submission
+   to a present by frame token, queue identity and observed fence progress.
+4. Generalize shader lowering from additional observed PSOs and explicit
+   cross-lane semantics. A genuine game-generated frame is the acceptance gate
+   before gameplay stability or performance can be measured.
+
+Historical VIctory logs establish reference behavior. Inspected local
+launchers register a synthetic active-license provider. A fresh title
+session needs an entitlement-preserving offline host. Live resource routing,
+general shader lowering and the first genuine title frame remain open.

@@ -19,6 +19,12 @@ struct DxilBitcodeMetadata {
     std::uint8_t major_version;
     std::uint8_t minor_version;
     std::uint32_t size_bytes;
+    bool has_llvm_bitcode_magic = false;
+};
+
+struct XboxNativeBlobRange {
+    std::uint32_t part_offset;
+    std::uint32_t bytes;
 };
 
 struct XboxDxilExtensionMetadata {
@@ -26,6 +32,7 @@ struct XboxDxilExtensionMetadata {
     bool has_xbop = false;
     std::vector<std::uint32_t> xdat_entry_kinds;
     std::optional<std::uint64_t> xbch_unpacked_bytes;
+    std::optional<XboxNativeBlobRange> xbch_range;
 };
 
 struct ShaderProgramMetadata {
@@ -141,6 +148,11 @@ struct FssmInventory {
     std::vector<FssmStageSummary> stages;
 };
 
+struct FssmNativeStage {
+    FssmStageSummary metadata;
+    std::vector<std::byte> code;
+};
+
 // Expects exactly one DXBC 1.0 container. Reports metadata in part-table order.
 // Malformed containers throw std::runtime_error.
 ShaderContainerInventory inventory_shader_container(std::span<const std::byte> file);
@@ -163,5 +175,9 @@ std::vector<std::byte> unpack_dce7_shader_blob(std::span<const std::byte> blob);
 
 // Unpacks an XBCH zlib-compressed native FSSM blob and extracts active hardware stage metadata.
 FssmInventory unpack_xbch_fssm(std::span<const std::byte> xbch_blob);
+
+// Follows the bounded XDAT kind-0xD entry in one DXIL part and returns native stage code.
+// For a desktop program without XBCH, returns an empty vector.
+std::vector<FssmNativeStage> extract_xdat_fssm_stages(std::span<const std::byte> dxil_part);
 
 } // namespace project6::inspection
