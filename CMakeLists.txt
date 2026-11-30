@@ -111,11 +111,18 @@ if(WIN32)
     target_compile_features(project6_windows_game_input PUBLIC cxx_std_20)
     target_compile_definitions(project6_windows_game_input PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 
+    add_library(project6_windows_app_state STATIC src/windows_app_state.cpp)
+    target_include_directories(project6_windows_app_state PUBLIC include)
+    target_compile_features(project6_windows_app_state PUBLIC cxx_std_20)
+    target_compile_definitions(project6_windows_app_state PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+
     add_executable(p6_windows_host tools/windows_host.cpp)
     target_compile_definitions(p6_windows_host PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-    target_link_libraries(p6_windows_host PRIVATE project6_rage_runtime project6_pe_imports project6_windows_game_input)
+    target_link_libraries(p6_windows_host PRIVATE project6_rage_runtime project6_pe_imports
+                          project6_windows_game_input project6_windows_app_state)
 
     if(BUILD_TESTING)
+        add_test(NAME host.windows_app_state COMMAND p6_windows_host --app-state-check)
         add_executable(p6_windows_input_test tests/windows_game_input.cpp)
         target_link_libraries(p6_windows_input_test PRIVATE project6_windows_game_input)
         add_test(NAME host.windows_game_input COMMAND p6_windows_input_test)

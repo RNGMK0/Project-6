@@ -1,5 +1,6 @@
 #include "project6/pe_imports.hpp"
 #include "project6/rage_runtime.hpp"
+#include "project6/windows_app_state.hpp"
 #include "project6/windows_game_input.hpp"
 #include "read_image.hpp"
 
@@ -42,6 +43,12 @@ constexpr std::array providers{
              "DirectStorage IDStorageFactory and SetStagingBufferSize", "Xbox factory interface and queue ABI unverified."},
     Provider{"gameinput.dll", "Static ordinal 1 import. Startup call and Xbox interface version unverified.",
              "Windows SDK GameInputCreate and IGameInput", "Named Windows adapter implemented. Xbox ordinal binding unverified."},
+    Provider{"api-ms-win-core-psm-appnotify-l1-1-0.dll", "Static app state registration imports. Startup calls unverified.",
+             "Windows RegisterAppStateChangeNotification and its paired unregister",
+             "Desktop registration adapter implemented. Delivery in the title remains unverified."},
+    Provider{"api-ms-win-core-psm-appnotify-l1-1-1.dll", "Static constrained-state registration imports. Startup calls unverified.",
+             "Desktop app state notifications cover suspend and resume",
+             "Constrained-state semantics remain unverified."},
 };
 
 std::string lowercase(std::string value) {
@@ -75,10 +82,12 @@ int preflight(const std::filesystem::path& image) {
               << build.renderer_globals << " renderer locations verified.\n";
     unsigned absent_static_providers = 0;
     for (const auto& provider : providers) {
+        const bool api_set = provider.module.starts_with("api-ms-");
         const auto count = std::ranges::count_if(roots, [&](const auto& root) {
             return std::filesystem::is_regular_file(root / provider.module);
         });
-        std::cout << '\n' << provider.module << " (" << (count == 0 ? "missing from inspected roots" : "file present")
+        const auto presence = api_set ? "Windows API set" : (count == 0 ? "missing from inspected roots" : "file present");
+        std::cout << '\n' << provider.module << " (" << presence
                   << ")\n  Evidence: " << provider.evidence << "\n  Windows capability: " << provider.windows_candidate
                   << "\n  Disposition: " << provider.disposition << "\n  Imports:\n";
         bool has_static_import = false;
@@ -90,7 +99,7 @@ int preflight(const std::filesystem::path& image) {
             else std::cout << entry.name;
             std::cout << '\n';
         }
-        if (count == 0 && has_static_import) ++absent_static_providers;
+        if (!api_set && count == 0 && has_static_import) ++absent_static_providers;
     }
     std::cout << "\nStartup blocked. " << absent_static_providers
               << " static providers are absent from the inspected roots.\n";
@@ -102,6 +111,8 @@ int preflight(const std::filesystem::path& image) {
                  "verified provider resolution, and cooperative renderer callbacks.\n";
     return 3;
 }
+
+void CALLBACK on_app_state(BOOLEAN, void*) {}
 
 } // namespace
 
@@ -121,7 +132,20 @@ int wmain(int argc, wchar_t** argv) {
                       << ", native code 0x" << std::hex << static_cast<std::uint32_t>(report.native_code) << '\n';
             return 1;
         }
-        std::cerr << "Usage: p6_windows_host --preflight <image.exe> | --input-check\n";
+        if (argc == 2 && std::wstring_view(argv[1]) == L"--app-state-check") {
+            AppStateSubscription invalid(nullptr, nullptr);
+            if (invalid.status() != ERROR_INVALID_PARAMETER) return 1;
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                AppStateSubscription subscription(on_app_state, nullptr);
+                if (subscription.status() != ERROR_SUCCESS) {
+                    std::cerr << "Windows app state registration failed. Win32 code " << subscription.status() << '\n';
+                    return 1;
+                }
+            }
+            std::cout << "Windows app state registration, cleanup, and reopen passed.\n";
+            return 0;
+        }
+        std::cerr << "Usage: p6_windows_host --preflight <image.exe> | --input-check | --app-state-check\n";
         return 2;
     } catch (const std::exception& error) {
         std::cerr << "Windows host: " << error.what() << '\n';
