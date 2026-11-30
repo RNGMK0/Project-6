@@ -26,6 +26,12 @@ constexpr std::array<UCHAR, 32> uint32_pixel_sha256{
     0xf9, 0x69, 0xb8, 0x11, 0xcd, 0xf3, 0x92, 0x07,
     0x83, 0xa3, 0xfe, 0xb1, 0x6c, 0xf1, 0x83, 0x75,
 };
+constexpr std::array<UCHAR, 32> alpha8_pixel_sha256{
+    0xc9, 0xf9, 0x9c, 0xce, 0x12, 0x96, 0x03, 0xaf,
+    0xe7, 0x95, 0x04, 0x2c, 0xce, 0xd5, 0x90, 0xb5,
+    0xf2, 0x5e, 0xb6, 0x64, 0x15, 0x0a, 0xbf, 0xf1,
+    0x91, 0xf1, 0x49, 0x85, 0x39, 0xaa, 0xb8, 0x19,
+};
 constexpr std::array<UCHAR, 32> uint32_vertex_sha256{
     0x85, 0x74, 0xa8, 0x17, 0xbd, 0x27, 0x54, 0xb2,
     0x60, 0x39, 0x87, 0xe4, 0x5c, 0x84, 0x51, 0xdd,
@@ -46,6 +52,14 @@ float main(float4 position : SV_Position, nointerpolation float value : TEXCOORD
 constexpr std::string_view uint32_pixel_hlsl = R"hlsl(
 uint main(float4 position : SV_Position, nointerpolation float4 value : TEXCOORD0) : SV_Target0 {
     return asuint(value.x);
+}
+)hlsl";
+
+// The reference translator uses the full 32_ABGR patch. Four flat inputs
+// reach MRT0 unchanged before the A8_UNORM target stores the alpha component.
+constexpr std::string_view alpha8_pixel_hlsl = R"hlsl(
+float4 main(float4 position : SV_Position, nointerpolation float4 value : TEXCOORD0) : SV_Target0 {
+    return value;
 }
 )hlsl";
 
@@ -93,11 +107,15 @@ constexpr VerifiedPixel float32_pixel{
 constexpr VerifiedPixel uint32_pixel{
     native_uint32_pixel_container_bytes, uint32_pixel_sha256, {uint32_pixel_hlsl, "main", "ps_6_0", "R32_UINT"},
 };
+constexpr VerifiedPixel alpha8_pixel{
+    native_alpha8_pixel_container_bytes, alpha8_pixel_sha256, {alpha8_pixel_hlsl, "main", "ps_6_0", "A8_UNORM"},
+};
 
 const VerifiedPixel& verified_pixel(NativePixelExport export_variant) {
     switch (export_variant) {
     case NativePixelExport::Float32R: return float32_pixel;
     case NativePixelExport::UInt32R: return uint32_pixel;
+    case NativePixelExport::Abgr32A8: return alpha8_pixel;
     }
     throw std::invalid_argument("Unsupported native pixel export variant");
 }
@@ -109,7 +127,7 @@ void verify_shader_digest(std::span<const std::byte> dxbc, std::size_t expected_
     }
 
     constexpr auto max_container_bytes = (std::max)({native_float32_pixel_container_bytes,
-        native_uint32_pixel_container_bytes, native_uint32_vertex_container_bytes});
+        native_uint32_pixel_container_bytes, native_alpha8_pixel_container_bytes, native_uint32_vertex_container_bytes});
     std::array<UCHAR, max_container_bytes> input{};
     std::ranges::transform(dxbc, input.begin(), [](std::byte value) { return std::to_integer<UCHAR>(value); });
     std::array<UCHAR, 32> digest{};

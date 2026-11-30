@@ -48,6 +48,10 @@ Review the latest shared backend branches before each integration round.
   four release sites. WARP verified byte-exact buffer upload and readback,
   same-address reuse, and fence-gated retirement with authored callbacks.
 
+- The original A8 shader pair now passes the trace-sized 3840×2160 fixture on
+  WARP and the RTX. Each draw preserves the alpha byte for all 8,294,400 pixels.
+  Hardware validation reported zero errors. Source vertices are authored.
+
 ## Prioritized backlog
 
 1. Capture a typed engine-originated event from a licensing-preserving offline

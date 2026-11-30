@@ -80,6 +80,11 @@ hardware.
   invocations. Queue submission, fence completion and scanout are separate
   events and remain unverified in the live title.
 
+- Both original stages for a second trace-linked draw now run against a native
+  `A8_UNORM` target. WARP and RTX 3050 matched every alpha byte of both
+  3840×2160 fixture draws and the red-channel control failed as expected.
+  All 20 strict CTests passed and D3D12 GPU validation reported zero errors.
+
 ## Verified baseline
 
 - Descriptor write notifications and the reference snapshot scan have portable tests.

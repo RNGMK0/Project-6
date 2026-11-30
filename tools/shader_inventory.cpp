@@ -54,10 +54,11 @@ std::span<const std::byte> container_at(std::span<const std::byte> file, std::st
 int main(int argc, char** argv) {
     using project6::inspection::ShaderProgramEncoding;
     const auto option = argc == 4 ? std::string_view(argv[3]) : std::string_view{};
-    const bool lower_shader = option == "--lower-32-r" || option == "--lower-32-uint" || option == "--lower-vertex";
+    const bool lower_shader = option == "--lower-32-r" || option == "--lower-32-uint" ||
+                              option == "--lower-32-abgr-a8" || option == "--lower-vertex";
     if (argc != 2 && argc != 3 && !lower_shader) {
         std::cerr << "Usage: p6_shader_inventory <shader.cso|image.exe>"
-                     " [hex-container-offset [--lower-32-r|--lower-32-uint|--lower-vertex]]\n";
+                     " [hex-container-offset [--lower-32-r|--lower-32-uint|--lower-32-abgr-a8|--lower-vertex]]\n";
         return 2;
     }
     try {
@@ -69,8 +70,10 @@ int main(int argc, char** argv) {
             if (option == "--lower-vertex") {
                 std::cout << project6::inspection::lower_native_vertex_shader(bytes).hlsl;
             } else {
-                std::cout << project6::inspection::lower_native_pixel_shader(bytes,
-                    option == "--lower-32-uint" ? NativePixelExport::UInt32R : NativePixelExport::Float32R).hlsl;
+                auto export_variant = NativePixelExport::Float32R;
+                if (option == "--lower-32-uint") export_variant = NativePixelExport::UInt32R;
+                if (option == "--lower-32-abgr-a8") export_variant = NativePixelExport::Abgr32A8;
+                std::cout << project6::inspection::lower_native_pixel_shader(bytes, export_variant).hlsl;
             }
             return std::cout ? 0 : 1;
 #else

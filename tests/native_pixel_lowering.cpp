@@ -11,6 +11,8 @@ namespace {
 
 using project6::inspection::lower_native_pixel_shader;
 using project6::inspection::NativePixelExport;
+using project6::inspection::native_alpha8_pixel_container_bytes;
+using project6::inspection::native_alpha8_pixel_file_offset;
 using project6::inspection::native_float32_pixel_container_bytes;
 using project6::inspection::native_float32_pixel_file_offset;
 using project6::inspection::native_uint32_pixel_container_bytes;
@@ -35,10 +37,13 @@ void verify_guards() {
             "Lowered an empty shader container");
     const std::array<std::byte, native_float32_pixel_container_bytes> unrelated_float{};
     const std::array<std::byte, native_uint32_pixel_container_bytes> unrelated_uint{};
+    const std::array<std::byte, native_alpha8_pixel_container_bytes> unrelated_alpha{};
     rejects([&] { (void)lower_native_pixel_shader(unrelated_float, NativePixelExport::Float32R); },
             "Lowered an unrelated same-size Float32 shader container");
     rejects([&] { (void)lower_native_pixel_shader(unrelated_uint, NativePixelExport::UInt32R); },
             "Lowered an unrelated same-size UInt32 shader container");
+    rejects([&] { (void)lower_native_pixel_shader(unrelated_alpha, NativePixelExport::Abgr32A8); },
+            "Lowered an unrelated same-size A8 shader container");
     rejects([&] { (void)lower_native_pixel_shader(unrelated_float, static_cast<NativePixelExport>(255)); },
             "Lowered an unsupported native export variant");
     const std::array<std::byte, native_uint32_vertex_container_bytes> unrelated_vertex{};
@@ -124,6 +129,8 @@ int main(int argc, char** argv) {
                 NativePixelExport::Float32R, NativePixelExport::UInt32R, "R32_FLOAT");
             verify_local_shader<native_uint32_pixel_container_bytes>(argv[1], native_uint32_pixel_file_offset,
                 NativePixelExport::UInt32R, NativePixelExport::Float32R, "R32_UINT");
+            verify_local_shader<native_alpha8_pixel_container_bytes>(argv[1], native_alpha8_pixel_file_offset,
+                NativePixelExport::Abgr32A8, NativePixelExport::UInt32R, "A8_UNORM");
             verify_local_vertex(argv[1]);
         }
         std::cout << "Verified native pixel lowering rejects unsupported variants and inputs\n";

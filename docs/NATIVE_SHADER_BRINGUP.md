@@ -94,3 +94,26 @@ recorded 10 by 12 render target, viewport, scissor and triangle count. All
 clear. Start vertex and source buffer contents are authored. The trace
 contains neither. The run exercised the reconstructed shaders outside the
 title process.
+
+## Trace-linked A8 pass
+
+Historical VIctory `run-f0519502` frame 9000 and `run-102891af` frame 5400
+record a three-vertex, one-instance draw to a 3840×2160 `A8_UNORM` target
+using VS key `dfafaf385b2f94e8` and PS key `06295fb1d1aefb78`. The 964-byte
+pixel container at file offset `0x688e86f` matches the latter BLAKE3 key.
+Its `FSSM` path reads the four flat `TEXCOORD0` components. The explicit
+`32_ABGR` export patch replaces the packed path with a four-component export.
+The reachable instructions are lane-local. The reference draw records the
+target and shader keys. The original export preset and source pixels still
+need capture.
+
+Emit the pinned pixel stage with `p6_shader_inventory $title 0x688e86f
+--lower-32-abgr-a8`, compile it through SDK DXC as `ps_6_0`, then run
+`p6_d3d12_native_pixel_test <alpha.dxil> <paired-vertex.dxil> $title --alpha8
+--paired`. The fixture queries support for a native `A8_UNORM` render target
+and uses the translated original vertex-stage `PRIV`. Both WARP and the RTX
+3050 Laptop GPU (`10de:25a2`) verified all 8,294,400 bytes in each draw.
+Authored alpha 0.25 with red 1.0 produced `0x40`. A bad varying header produced
+zero against a nonzero clear. A red-channel control produced `0xff` and
+failed the test. The RTX run held the shared test lease and reported zero
+D3D12 GPU-based validation errors.

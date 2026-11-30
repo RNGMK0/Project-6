@@ -18,6 +18,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -30,6 +31,8 @@ using project6::inspection::inventory_shader_container;
 using project6::inspection::lower_native_pixel_shader;
 using project6::inspection::lower_native_vertex_shader;
 using project6::inspection::NativePixelExport;
+using project6::inspection::native_alpha8_pixel_container_bytes;
+using project6::inspection::native_alpha8_pixel_file_offset;
 using project6::inspection::native_float32_pixel_container_bytes;
 using project6::inspection::native_float32_pixel_file_offset;
 using project6::inspection::native_uint32_pixel_container_bytes;
@@ -43,7 +46,9 @@ using project6::rhi::serialize_d3d12_priv_direct_root_signature;
 
 constexpr UINT width = 3;
 constexpr UINT paired_width = 10;
+constexpr UINT alpha8_width = 3840;
 constexpr UINT paired_height = 12;
+constexpr UINT alpha8_height = 2160;
 constexpr auto command_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
 
 struct PixelFixture {
@@ -63,6 +68,10 @@ constexpr PixelFixture float32_fixture{
 constexpr PixelFixture uint32_fixture{
     NativePixelExport::UInt32R, native_uint32_pixel_file_offset, native_uint32_pixel_container_bytes,
     DXGI_FORMAT_R32_UINT, "R32_UINT", {0xbf800000u, 0x40200000u, 0x3f800123u},
+};
+constexpr PixelFixture alpha8_fixture{
+    NativePixelExport::Abgr32A8, native_alpha8_pixel_file_offset, native_alpha8_pixel_container_bytes,
+    DXGI_FORMAT_A8_UNORM, "A8_UNORM", {},
 };
 
 constexpr char authored_vertex_hlsl[] = R"hlsl(
@@ -138,8 +147,8 @@ std::vector<std::byte> translate_priv(std::span<const std::byte> original) {
 }
 
 std::vector<std::byte> verified_root_signature(const char* image_path, const PixelFixture& fixture, bool paired) {
-    constexpr auto max_pixel_bytes = native_uint32_pixel_container_bytes;
-    static_assert(native_float32_pixel_container_bytes <= max_pixel_bytes);
+    constexpr auto max_pixel_bytes = (std::max)({native_float32_pixel_container_bytes,
+        native_uint32_pixel_container_bytes, native_alpha8_pixel_container_bytes});
     std::array<std::byte, max_pixel_bytes> storage{};
     const auto original_pixel = std::span(storage).first(fixture.container_bytes);
     read_title_range(image_path, fixture.file_offset, original_pixel);
@@ -278,7 +287,7 @@ struct PairedInput {
     std::uint32_t value_bits;
 };
 
-PairedInput upload_paired_vertices(ID3D12Device& device, bool valid_varying) {
+PairedInput upload_paired_vertices(ID3D12Device& device, bool valid_varying, bool alpha8) {
     constexpr UINT position_base = 64;
     constexpr UINT position_stride = 28;
     constexpr UINT varying_base = 192;
@@ -287,11 +296,18 @@ PairedInput upload_paired_vertices(ID3D12Device& device, bool valid_varying) {
     constexpr std::array<std::array<float, 3>, 3> positions{{
         {-1.0f, 1.0f, 0.25f}, {3.0f, 1.0f, 0.25f}, {-1.0f, -3.0f, 0.25f},
     }};
-    constexpr std::array<std::array<std::uint32_t, 4>, 3> varyings{{
+    std::array<std::array<std::uint32_t, 4>, 3> varyings{{
         {0x3f800123u, 0x3e000000u, 0x3f000000u, 0x3f800000u},
         {0xbf800000u, 0x3e800000u, 0x3f800000u, 0x3f000000u},
         {0x40200000u, 0x3f000000u, 0x3e800000u, 0x3e000000u},
     }};
+    auto wanted_bits = varyings[0][0];
+    if (alpha8) {
+        // Flat output from the provoking vertex stores 0.25 alpha in A8.
+        // The red channel is 1.0, so red routing would differ visibly.
+        varyings[0] = {0x3f800000u, 0x3e000000u, 0x3f000000u, 0x3e800000u};
+        wanted_bits = 0x40u;
+    }
 
     std::array<std::uint32_t, 128> data;
     data.fill(0x7fc00000u);
@@ -313,7 +329,7 @@ PairedInput upload_paired_vertices(ID3D12Device& device, bool valid_varying) {
     check(vertices->Map(0, &no_read, &mapped), "Map authored raw vertex upload");
     std::memcpy(mapped, data.data(), sizeof(data));
     vertices->Unmap(0, &written);
-    return {std::move(vertices), valid_varying ? varyings[0][0] : 0u};
+    return {std::move(vertices), valid_varying ? wanted_bits : 0u};
 }
 
 void submit_and_drain(ID3D12Device& device, ID3D12CommandQueue& queue, ID3D12CommandList& list) {
@@ -340,36 +356,61 @@ void verify_pixels(ID3D12Resource& readback, const D3D12_PLACED_SUBRESOURCE_FOOT
                    const PixelFixture& fixture, const PairedInput* paired, std::string_view adapter_name) {
     const auto row_width = footprint.Footprint.Width;
     const auto row_count = footprint.Footprint.Height;
-    const auto row_bytes = static_cast<SIZE_T>(row_width) * sizeof(std::uint32_t);
+    const bool alpha8 = fixture.format == DXGI_FORMAT_A8_UNORM;
+    const auto bytes_per_pixel = alpha8 ? sizeof(std::byte) : sizeof(std::uint32_t);
+    const auto row_bytes = static_cast<SIZE_T>(row_width) * bytes_per_pixel;
     const auto row_pitch = static_cast<SIZE_T>(footprint.Footprint.RowPitch);
     const auto offset = static_cast<SIZE_T>(footprint.Offset);
-    std::vector<std::uint32_t> actual(static_cast<std::size_t>(row_width) * row_count);
+    const auto pixel_count = static_cast<std::size_t>(row_width) * row_count;
+    std::vector<std::byte> actual(pixel_count * bytes_per_pixel);
     const D3D12_RANGE bytes_read{offset, offset + row_pitch * (row_count - 1) + row_bytes};
     const D3D12_RANGE no_write{0, 0};
     void* mapped{};
     check(readback.Map(0, &bytes_read, &mapped), "Map D3D12 fixture readback");
     for (std::size_t row = 0; row < row_count; ++row) {
-        std::memcpy(actual.data() + row * row_width,
+        std::memcpy(actual.data() + row * row_bytes,
                     static_cast<const std::byte*>(mapped) + offset + row * row_pitch, row_bytes);
     }
     readback.Unmap(0, &no_write);
-    for (std::size_t x = 0; x < actual.size(); ++x) {
+    if (alpha8) {
+        const auto wanted_alpha = static_cast<std::byte>(paired->value_bits);
+        const auto mismatch = std::ranges::find_if(actual, [wanted_alpha](std::byte value) {
+            return value != wanted_alpha;
+        });
+        if (mismatch != actual.end()) {
+            std::ostringstream error;
+            error << "A8_UNORM pixel " << std::distance(actual.begin(), mismatch) << " expected alpha byte 0x"
+                  << std::hex << paired->value_bits << ", got 0x" << std::to_integer<unsigned>(*mismatch);
+            throw std::runtime_error(error.str());
+        }
+        std::cout << adapter_name << " paired original shader lowering with VS PRIV and authored vertex buffer matched all "
+                  << pixel_count << " A8_UNORM alpha bytes (0x" << std::hex << paired->value_bits << std::dec << ")\n";
+        return;
+    }
+    const auto value_at = [&](std::size_t index) {
+        std::uint32_t bits{};
+        std::memcpy(&bits, actual.data() + index * sizeof(bits), sizeof(bits));
+        return bits;
+    };
+    for (std::size_t x = 0; x < pixel_count; ++x) {
         const auto wanted_bits = paired ? paired->value_bits : fixture.value_bits[x];
-        if (actual[x] != wanted_bits) {
+        const auto actual_bits = value_at(x);
+        if (actual_bits != wanted_bits) {
             std::ostringstream error;
             error << fixture.format_name << " pixel " << x << " expected bits 0x" << std::hex << wanted_bits
-                  << ", got 0x" << actual[x];
+                  << ", got 0x" << actual_bits;
             throw std::runtime_error(error.str());
         }
     }
     if (paired) {
         std::cout << adapter_name << " paired original shader lowering with VS PRIV and authored vertex buffer matched all "
-                  << actual.size() << " R32_UINT pixels (0x" << std::hex << paired->value_bits << std::dec << ")\n";
+                  << pixel_count << " R32_UINT pixels (0x" << std::hex << paired->value_bits << std::dec << ")\n";
         return;
     }
     std::cout << adapter_name << " bitwise " << fixture.format_name
               << " readback with original PRIV and authored geometry:";
-    for (const auto bits : actual) {
+    for (std::size_t x = 0; x < pixel_count; ++x) {
+        const auto bits = value_at(x);
         if (fixture.variant == NativePixelExport::UInt32R) {
             std::cout << " 0x" << std::hex << bits;
         } else {
@@ -392,7 +433,8 @@ ComPtr<ID3D12PipelineState> create_pipeline(ID3D12Device& device, ID3D12RootSign
     blend.DestBlend = blend.DestBlendAlpha = D3D12_BLEND_ZERO;
     blend.BlendOp = blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
     blend.LogicOp = D3D12_LOGIC_OP_NOOP;
-    blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED;
+    blend.RenderTargetWriteMask = static_cast<UINT8>(format == DXGI_FORMAT_A8_UNORM
+        ? D3D12_COLOR_WRITE_ENABLE_ALL : D3D12_COLOR_WRITE_ENABLE_RED);
     pipeline_desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     pipeline_desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
     pipeline_desc.RasterizerState.DepthClipEnable = TRUE;
@@ -413,8 +455,9 @@ ComPtr<ID3D12PipelineState> create_pipeline(ID3D12Device& device, ID3D12RootSign
 
 void draw_and_verify(ID3D12Device& device, ID3D12RootSignature* root, ID3D12PipelineState* pipeline,
                      const PixelFixture& fixture, const PairedInput* paired, std::string_view adapter_name) {
-    const UINT render_width = paired ? paired_width : width;
-    const UINT render_height = paired ? paired_height : 1u;
+    const bool alpha8 = fixture.format == DXGI_FORMAT_A8_UNORM;
+    const UINT render_width = alpha8 ? alpha8_width : (paired ? paired_width : width);
+    const UINT render_height = alpha8 ? alpha8_height : (paired ? paired_height : 1u);
 
     D3D12_RESOURCE_DESC image_desc{};
     image_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -457,7 +500,7 @@ void draw_and_verify(ID3D12Device& device, ID3D12RootSignature* root, ID3D12Pipe
     commands->RSSetScissorRects(1, &scissor);
     commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     commands->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-    constexpr float clear[4]{17.0f, 0.0f, 0.0f, 0.0f};
+    const float clear[4]{alpha8 ? 1.0f : 17.0f, 0.0f, 0.0f, 1.0f};
     commands->ClearRenderTargetView(rtv, clear, 0, nullptr);
     commands->DrawInstanced(paired ? 3u : width * 6, 1, 0, 0);
 
@@ -482,15 +525,25 @@ void verify(const char* pixel_path, const char* vertex_path, const char* image_p
     const auto vertex = read_shader(vertex_path);
     const auto device = create_test_device(adapter);
     const std::string_view adapter_name = adapter == Adapter::Hardware ? "Hardware" : "WARP";
+    const bool alpha8 = fixture.format == DXGI_FORMAT_A8_UNORM;
+    if (alpha8) {
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support{fixture.format};
+        check(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support)),
+              "Query D3D12 A8_UNORM format support");
+        constexpr auto required = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_RENDER_TARGET;
+        if ((support.Support1 & required) != required) {
+            throw std::runtime_error("The selected D3D12 adapter does not support an A8_UNORM render target");
+        }
+    }
 
     ComPtr<ID3D12RootSignature> root;
     check(device->CreateRootSignature(0, signature.data(), signature.size(), IID_PPV_ARGS(root.GetAddressOf())),
           "Create the translated original root signature");
     const auto pipeline = create_pipeline(*device.Get(), root.Get(), pixel, vertex, fixture.format);
     if (paired) {
-        const auto input = upload_paired_vertices(*device.Get(), true);
+        const auto input = upload_paired_vertices(*device.Get(), true, alpha8);
         draw_and_verify(*device.Get(), root.Get(), pipeline.Get(), fixture, &input, adapter_name);
-        const auto invalid_varying = upload_paired_vertices(*device.Get(), false);
+        const auto invalid_varying = upload_paired_vertices(*device.Get(), false, alpha8);
         draw_and_verify(*device.Get(), root.Get(), pipeline.Get(), fixture, &invalid_varying, adapter_name);
     } else {
         draw_and_verify(*device.Get(), root.Get(), pipeline.Get(), fixture, nullptr, adapter_name);
@@ -515,16 +568,18 @@ int main(int argc, char** argv) {
         return 0;
     }
     const bool uint32 = argc >= 5 && std::string_view(argv[4]) == "--uint32";
-    const bool paired = argc >= 6 && uint32 && std::string_view(argv[5]) == "--paired";
+    const bool alpha8 = argc >= 5 && std::string_view(argv[4]) == "--alpha8";
+    const bool paired = argc >= 6 && (uint32 || alpha8) && std::string_view(argv[5]) == "--paired";
     const bool hardware = argc == 7 && paired && std::string_view(argv[6]) == "--hardware";
     if (argc != 4 && !(argc == 5 && uint32) && !(argc == 6 && paired) && !hardware) {
         std::cerr << "Usage: p6_d3d12_native_pixel_test <pixel.dxil> <vertex.dxil> <local_title_image>"
-                     " [--uint32 [--paired [--hardware]]]\n"
+                     " [--uint32 [--paired [--hardware]] | --alpha8 --paired [--hardware]]\n"
                   << "       p6_d3d12_native_pixel_test --emit-vs [--uint32]\n";
         return 2;
     }
     try {
-        verify(argv[1], argv[2], argv[3], uint32 ? uint32_fixture : float32_fixture, paired,
+        const auto& fixture = alpha8 ? alpha8_fixture : (uint32 ? uint32_fixture : float32_fixture);
+        verify(argv[1], argv[2], argv[3], fixture, paired,
                hardware ? Adapter::Hardware : Adapter::Warp);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
