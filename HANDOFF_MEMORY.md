@@ -71,9 +71,14 @@ Full contract table and ordering rules: `docs/MEMORY_ARCHITECTURE.md` §5.
 - Reclamation is whole-chunk and conservative by construction: a chunk that empties is held until
   both queues completed past the last submitted sequence at that moment, and a chunk holding one
   long-lived resource is never released even if the rest of it is idle.
-- Mip eviction is explicit and frame-boundary: `trim_vram_to_budget` does not yet choose streaming
-  textures for automatic eviction, and `promote_texture_mips` does not fetch contents (the streaming
-  policy is the caller's, until M5/M7 land).
+- Mip eviction is explicit and frame-boundary: `trim_vram_to_budget` evicts cold unpinned streaming
+  textures before whole-heap trimming, but choosing which textures to stream back remains the
+  caller's policy. `promote_texture_mips` allocates the resource without fetching contents.
+- Descriptor memory is a paged CPU-visible cache (256 entries per page, up to 16 pages) feeding the
+  shader-visible blit table; exhaustion drains the queues and then raises instead of growing further.
+- Pipeline cache: the blit PSO is the only cached PSO; the cache is consulted when the pipeline is
+  prepared (first blit/export), and two processes writing the same path race on the atomic replace
+  (one valid envelope survives, libraries are not merged).
 - No compaction/defragmentation, and a dedicated oversized chunk is not split into smaller classes.
 - `Device` has no public COPY-queue fence getter; reclamation observes both queues internally and
   callers that need copy completion use `wait_idle`.
@@ -87,7 +92,10 @@ Full contract table and ordering rules: `docs/MEMORY_ARCHITECTURE.md` §5.
 ## Verification recorded for this branch
 
 - Clean `/W4 /WX /EHsc /GR` Release build of the whole tree.
-- `ctest -C Release`: **16/16 passed** on WARP. `rhi.heap_allocator` covers the portable allocator
+- `ctest -C Release`: **18/18 passed** on WARP (adds `rhi.descriptor_allocator` and `rhi.pipeline_cache`; the blit-pipeline cache and the paged descriptor pool are covered on WARP and hardware).
+- `rhi_correctness_test --warp --validate` and `--hardware --validate`: passed, including the
+  persistent pipeline-cache sequence (fresh compile, device recreate with a disk hit, corrupt and
+  truncated blob rebuilds, repaired-file hit). `rhi.heap_allocator` covers the portable allocator
   rules (hardening, exact size-class placement and per-class accounting, the fence-quiescence matrix
   for withholding vs. allowing reclamation, dirty tracking, CPU-owned pages and guard page); the
   extended `rhi.warp.memory_manager` adds mapped-buffer GPU visibility, heap accounting
@@ -101,3 +109,26 @@ Full contract table and ordering rules: `docs/MEMORY_ARCHITECTURE.md` §5.
   `p6_scarlett_abi_test --hardware --validate` and `rhi_transfer_test --hardware --validate` all
   passed; GPU-based validation reports errors by throwing, so reaching the pass line means zero
   recorded D3D12 errors. No new timing measurements were taken on this branch.
+
+## Last pushed state (native-memory)
+
+- Branch `native-memory`, worktree `D:\Project 6\rhi-memory`; local-only work preserved at
+  `D:\Project 6\rhi-memory-recovery\20261130-091552` (binary-capable patches, bundle, untracked
+  copies and SHA-256 inventory).
+- `f2a47b8`: M9 persistent pipeline cache, plus the M8 descriptor-pool visibility fix its validation
+  exposed (the pool is now CPU-visible because D3D12 rejects a shader-visible heap as a copy source).
+- `9949e5c`: M10/M11 slice — streaming preflight with no side effects on rejection, one-submission
+  batched mip copies, exact-extent descriptor leases, and paged descriptor memory past 256 live
+  sampled textures.
+- Verified on `9949e5c`: clean `/W4 /WX /EHsc /GR` build, `ctest -C Release` 18/18 on WARP,
+  `rhi_correctness_test --warp --validate`, and under the shared GPU lease
+  `rhi_memory_manager_test --hardware --validate --soak 10` (2,309 cycles),
+  `rhi_correctness_test --hardware --validate`, `rhi_blit_stress --hardware 3 4` on the RTX 3050
+  Laptop (PCI `10de:25a2`, subsystem `13b61462`).
+- Draft PR from `native-memory` to `main`: **blocked** — this machine has no `gh` CLI and no
+  `GH_TOKEN`/`GITHUB_TOKEN`, and no PR URL is recorded in the repository. Push is verified with
+  `git ls-remote`; PR #5 was not touched.
+- Next action: remove the global drains in `evict_streaming_head` and budget trimming in favour of
+  targeted last-use DIRECT/COPY fences with a test that unrelated queued work no longer blocks
+  retirement; then start the M17 measurement baseline (live bytes, heap capacity, fragmentation,
+  staging/fallback peaks, descriptor pressure, DXGI usage/budget, process footprint) on the RTX 3050.

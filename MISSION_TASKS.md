@@ -393,6 +393,8 @@ Codex's worktree.
 | `e6e6f72` | M14 performance snapshots; M15 blocked | ctest 16/16, hardware memory manager `--validate` |
 | `a04b71e` | M16 bounded soak | 4,780 WARP cycles / 5 s, 6,824 hardware cycles / 30 s with validation |
 | `5eaa9a2` | M8 native descriptor management | ctest 17/17, hardware memory manager `--validate`, 2,474 validated soak cycles / 10 s, correctness + blit stress |
+| `f2a47b8` | M9 persistent pipeline cache + descriptor-pool visibility fix | ctest 18/18, WARP `--validate`, hardware correctness `--validate`, 2,543-cycle soak, blit stress |
+| `9949e5c` | M10/M11 slice: streaming preflight, batched copies, exact-extent leases, paged descriptors | ctest 18/18, WARP `--validate`, 2,309-cycle hardware soak `--validate`, hardware correctness + blit stress |
 
 **Next actionable milestone: M10/M11 remainder (targeted retirement instead of global drains; the
 resource-correctness matrix), then M17 measurements.** M12, M13 and the M15 tooling are independent
