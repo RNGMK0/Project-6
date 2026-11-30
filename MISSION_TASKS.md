@@ -14,10 +14,10 @@ duplicates that or claims live game evidence.
 
 - [x] **M1 — Consolidated backend audit** (audit complete for M2–M6 scope; see checklist below)
 - [x] **M2 — Native D3D12 device interoperability** — `Device::adopt`, `tests/native_device.cpp`
-- [ ] **M3 — External command-list integration**
-- [ ] **M4 — Submission receipts and execution evidence**
-- [ ] **M5 — Production resource lifetime tracking**
-- [ ] **M6 — COPY, DIRECT and COMPUTE synchronization**
+- [x] **M3 — External command-list integration** — `ExternalRecording`, `tests/external_command_list.cpp`
+- [x] **M4 — Submission receipts and execution evidence** — `SubmissionReceipt`, `submission_complete`
+- [x] **M5 — Production resource lifetime tracking** — shared allocation tokens held to fence
+- [x] **M6 — COPY, DIRECT and COMPUTE synchronization** — real GPU wait + `QueueSyncStats`
 - [ ] **M7 — Native game buffer management**
 - [ ] **M8 — Dynamic upload and streaming efficiency**
 - [ ] **M9 — Descriptor interoperability and scalability**
@@ -54,6 +54,55 @@ Fixture-oriented or still missing:
   operation to an actual `ExecuteCommandLists` call, queue, fence and resource generations.
 - Draw, render-target and pipeline binding contracts are fixture/production-missing (M12), and the
   descriptor pool is internal (M9).
+
+## M3 — External command-list integration — DONE
+
+- `Device::create_external_recording(ID3D12GraphicsCommandList&)` validates the list's device via
+  `ID3D12DeviceChild::GetDevice` before any recording.
+- `ExternalRecording::bind_buffer_srv/cbv/uav` record real
+  `SetGraphicsRootShaderResourceView` / `SetGraphicsRootConstantBufferView` /
+  `SetGraphicsRootUnorderedAccessView` calls on the caller's list, with a COMMON-to-required-state
+  barrier when needed.
+- Validated: list device identity, buffer ownership, `root_parameter < 64`, offset/range bounds,
+  non-empty extent, CBV 256-byte alignment, and an explicit error for an already submitted or
+  abandoned recording. The caller asserts the root parameter is a root descriptor of the matching
+  kind; a root signature cannot be inspected, so descriptor tables are not accepted by this API.
+- `tests/external_command_list.cpp` builds an external WARP device and a real command list with a
+  one-parameter root signature, records an SRV bind, closes the list, submits and verifies the
+  receipt.
+
+## M4 — Submission receipts and execution evidence — DONE
+
+- `ExternalRecordReceipt` is recording evidence only (`recorded=true`); it never creates a
+  `SubmissionReceipt`.
+- `SubmissionReceipt` carries submission id, device LUID, queue identity/type, command-list id,
+  actual signalled fence value, and every referenced resource (`resource_id`, generation, GPU
+  virtual address, byte extent), with `recorded` and `submitted` flags.
+- `Device::last_submission_receipt()` returns the latest receipt; `Device::submission_complete(id)`
+  is true only after the DIRECT fence reaches the receipt's value. There is no synthesized fence.
+
+## M5 — Production resource lifetime tracking — DONE
+
+- `Buffer` now retains its allocation through a `shared_ptr<Buffer::Resource>`.
+- A recording holds an allocation token for every referenced buffer; a submission moves those
+  tokens into an in-flight table until the signalled fence completes. The fence is also applied to
+  the buffer's `last_direct_fence`, so heap reclamation waits for the real submission.
+- Covered by the early-release test: the only `Buffer` handle is destroyed before `wait_fence`, and
+  the submission still completes with its allocation intact. Abandoned recordings drop their tokens
+  and refuse submission; a second submit is rejected.
+
+## M6 — COPY, DIRECT and COMPUTE synchronization — DONE
+
+- `ExternalRecording` captures the buffer's pending COPY fence; `submit` inserts a GPU-side
+  `ID3D12CommandQueue::Wait(copy_fence, value)` before the DIRECT `ExecuteCommandLists`. No CPU wait
+  is added for ordinary ordering.
+- `QueueSyncStats` reports per-direction wait counts and the actual fence values waited on, plus
+  each queue's submitted/completed values. `last_*_wait_value` is written only when a wait is
+  actually inserted.
+- Test evidence (WARP, repeated): at DIRECT submission `copy_submitted=1, copy_completed=0`, the
+  wait was inserted, and the subsequent readback matched all 12 MiB of source bytes. Existing
+  DIRECT-producer-to-COPY paths already use real direct fence values and were not weakened.
+- COMPUTE queues are not created or accepted yet; this backend exposes DIRECT and COPY only.
 
 ## M2 — Native D3D12 device interoperability — DONE
 

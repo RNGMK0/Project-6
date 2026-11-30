@@ -25,6 +25,8 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -712,6 +714,18 @@ struct Device::State {
 
     std::atomic<std::uint64_t> staging_fallback_allocations{0};
     std::atomic<std::uint64_t> copy_queue_submissions{0};
+
+    // External command-list submissions. Tokens keep each referenced Buffer::Resource (and its
+    // heap allocation) alive until the DIRECT fence covering the submission completes.
+    struct ExternalInflight {
+        SubmissionReceipt receipt;
+        std::vector<std::shared_ptr<const void>> tokens;
+    };
+    std::deque<SubmissionReceipt> external_receipts;
+    std::deque<ExternalInflight> external_inflight;
+    std::uint64_t next_submission_id = 1;
+    std::uint64_t next_command_list_id = 1;
+    std::atomic<std::uint64_t> external_submissions{0};
     std::atomic<std::uint64_t> uploaded_bytes{0};
     struct PerformanceBaseline {
         bool valid = false;
@@ -727,6 +741,8 @@ struct Device::State {
     mutable std::mutex perf_mutex;
     std::atomic<std::uint64_t> direct_queue_wait_on_copy_count{0};
     std::atomic<std::uint64_t> copy_queue_wait_on_direct_count{0};
+    std::atomic<std::uint64_t> last_direct_wait_value{0};
+    std::atomic<std::uint64_t> last_copy_wait_value{0};
     std::atomic<std::uint64_t> direct_committed_allocations{0};
     std::atomic<std::uint64_t> eviction_count{0};
     std::atomic<std::uint64_t> promotion_count{0};
@@ -1506,6 +1522,7 @@ struct Device::State {
         if (max_needed > 0ULL) {
             check(queue->Wait(copy_queue_fence.Get(), max_needed), "Direct queue Wait on Copy fence");
             ++direct_queue_wait_on_copy_count;
+            last_direct_wait_value = max_needed;
         }
     }
 
@@ -1612,6 +1629,7 @@ struct Device::State {
             if (direct_dep_fence > fence->GetCompletedValue()) {
                 check(copy_queue->Wait(fence.Get(), direct_dep_fence), "Copy queue Wait on Direct fence");
                 ++copy_queue_wait_on_direct_count;
+                last_copy_wait_value = direct_dep_fence;
             }
         } catch (...) {
             staging_ring->cancel_last(complete);
@@ -1793,6 +1811,48 @@ struct Device::State {
     std::uint64_t current_fence() const {
         const std::lock_guard lock(queue_mutex);
         return sequence.load();
+    }
+
+    void prune_external_locked() {
+        const UINT64 completed = fence ? fence->GetCompletedValue() : 0ULL;
+        external_inflight.erase(
+            std::remove_if(external_inflight.begin(), external_inflight.end(),
+                           [&](const ExternalInflight& item) {
+                               return item.receipt.fence_value <= completed;
+                           }),
+            external_inflight.end());
+    }
+
+    SubmissionReceipt last_submission_receipt() const {
+        const std::lock_guard lock(queue_mutex);
+        return external_receipts.empty() ? SubmissionReceipt{} : external_receipts.back();
+    }
+
+    bool submission_complete(std::uint64_t submission_id) const {
+        const std::lock_guard lock(queue_mutex);
+        if (!fence) {
+            return false;
+        }
+        const auto completed = fence->GetCompletedValue();
+        for (const auto& receipt : external_receipts) {
+            if (receipt.submission_id == submission_id) {
+                return receipt.fence_value != 0ULL && completed >= receipt.fence_value;
+            }
+        }
+        return false;
+    }
+
+    QueueSyncStats queue_sync_stats() const {
+        QueueSyncStats stats{};
+        stats.direct_waits_on_copy = direct_queue_wait_on_copy_count.load();
+        stats.copy_waits_on_direct = copy_queue_wait_on_direct_count.load();
+        stats.last_direct_wait_value = last_direct_wait_value.load();
+        stats.last_copy_wait_value = last_copy_wait_value.load();
+        stats.direct_submitted = sequence.load();
+        stats.copy_submitted = copy_sequence.load();
+        stats.direct_completed = fence ? fence->GetCompletedValue() : 0ULL;
+        stats.copy_completed = copy_queue_fence ? copy_queue_fence->GetCompletedValue() : 0ULL;
+        return stats;
     }
 
     std::uint64_t completed_fence() const {
@@ -1984,6 +2044,25 @@ struct Device::State {
             *out_fence = f;
         }
     }
+};
+
+// One open recording on a runtime-supplied list. It keeps the Device alive through the list's
+// lifetime and retains every referenced allocation until the submission fence completes.
+struct ExternalRecording::RecordingState {
+    struct Pending {
+        ExternalRecordReceipt record;
+        std::shared_ptr<const void> token;
+        std::function<void(UINT64)> apply_fence;
+    };
+
+    Device* device = nullptr;
+    ID3D12GraphicsCommandList* list = nullptr;
+    std::uint64_t list_id = 0;
+    std::vector<Pending> pending;
+    // COPY-queue fence values that must complete before this list may run on DIRECT.
+    std::vector<UINT64> copy_dependencies;
+    bool submitted = false;
+    bool abandoned = false;
 };
 
 struct Device::Buffer::Resource {
@@ -2266,7 +2345,16 @@ struct Device::MappedBuffer::Resource {
     }
 };
 
-Device::Buffer::Buffer(std::unique_ptr<Resource> resource) : resource_(std::move(resource)) {}
+Device::Buffer::Buffer(std::shared_ptr<Resource> resource) : resource_(std::move(resource)) {}
+
+std::uint64_t Device::Buffer::resource_id() const noexcept {
+    return resource_ ? resource_->vram_id : 0ULL;
+}
+
+std::uint32_t Device::Buffer::generation() const noexcept {
+    // One allocation identity per resource id; heap addresses are reused only behind a new id.
+    return resource_ ? 1U : 0U;
+}
 Device::Buffer::Buffer(Buffer&&) noexcept = default;
 Device::Buffer& Device::Buffer::operator=(Buffer&&) noexcept = default;
 Device::Buffer::~Buffer() = default;
@@ -2405,6 +2493,245 @@ bool Device::is_external_device() const noexcept {
     return state_->external_device;
 }
 
+ExternalRecording::ExternalRecording(std::shared_ptr<RecordingState> state) noexcept
+    : state_(std::move(state)) {}
+ExternalRecording::ExternalRecording(ExternalRecording&&) noexcept = default;
+ExternalRecording& ExternalRecording::operator=(ExternalRecording&&) noexcept = default;
+ExternalRecording::~ExternalRecording() = default;
+
+bool ExternalRecording::submitted() const noexcept {
+    return state_ && state_->submitted;
+}
+
+std::uint64_t ExternalRecording::command_list_id() const noexcept {
+    return state_ ? state_->list_id : 0ULL;
+}
+
+void ExternalRecording::abandon() noexcept {
+    if (!state_) {
+        return;
+    }
+    state_->pending.clear();
+    state_->abandoned = true;
+}
+
+ExternalRecordReceipt ExternalRecording::record_buffer(const Device::Buffer& buffer,
+                                                       ExternalRootBinding binding,
+                                                       std::uint32_t root_parameter,
+                                                       std::uint64_t offset, std::uint64_t bytes) {
+    if (!state_ || state_->device == nullptr || state_->list == nullptr) {
+        throw std::logic_error("External recording has no command list");
+    }
+    if (state_->submitted) {
+        throw std::logic_error("External recording was already submitted");
+    }
+    if (state_->abandoned) {
+        throw std::logic_error("External recording was abandoned");
+    }
+    auto& state = *state_->device->state_;
+    ComPtr<ID3D12DeviceChild> child;
+    check(state_->list->QueryInterface(IID_PPV_ARGS(child.GetAddressOf())),
+          "QueryInterface external command list device");
+    ComPtr<ID3D12Device> list_device;
+    check(child->GetDevice(IID_PPV_ARGS(list_device.GetAddressOf())),
+          "GetDevice from external command list");
+    if (list_device.Get() != state.device.Get()) {
+        throw std::invalid_argument(
+            "Command list belongs to a different D3D12 device than this RHI device");
+    }
+    if (!buffer.resource_ || buffer.resource_->owner != state_->device->state_) {
+        throw std::invalid_argument("Buffer does not belong to this RHI device");
+    }
+    if (root_parameter >= 64U) {
+        throw std::out_of_range("Root parameter index must be below the D3D12 maximum of 64");
+    }
+
+    const auto& resource = *buffer.resource_;
+    const std::uint64_t size = resource.size;
+    if (offset > size) {
+        throw std::out_of_range("External buffer binding offset is out of bounds");
+    }
+    const std::uint64_t extent = bytes == 0ULL ? size - offset : bytes;
+    if (extent == 0ULL || extent > size - offset) {
+        throw std::out_of_range("External buffer binding range is empty or out of bounds");
+    }
+    const std::uint64_t alignment = binding == ExternalRootBinding::ConstantBufferView ? 256ULL : 4ULL;
+    if (offset % alignment != 0ULL) {
+        throw std::invalid_argument("External buffer binding offset violates root descriptor alignment");
+    }
+
+    D3D12_RESOURCE_STATES required = D3D12_RESOURCE_STATE_COMMON;
+    switch (binding) {
+    case ExternalRootBinding::ShaderResourceView:
+        required = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        break;
+    case ExternalRootBinding::ConstantBufferView:
+        required = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+        break;
+    case ExternalRootBinding::UnorderedAccessView:
+        required = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        break;
+    }
+
+    state.ensure_resident(resource.vram_id, resource.block);
+    if (resource.pending_copy_fence > 0ULL) {
+        state_->copy_dependencies.push_back(resource.pending_copy_fence);
+    }
+    if (resource.current_state != required) {
+        auto barrier = transition(resource.buffer.Get(), resource.current_state, required);
+        state_->list->ResourceBarrier(1, &barrier);
+        resource.current_state = required;
+    }
+
+    const std::uint64_t gpu_address = resource.buffer->GetGPUVirtualAddress() + offset;
+    switch (binding) {
+    case ExternalRootBinding::ShaderResourceView:
+        state_->list->SetGraphicsRootShaderResourceView(root_parameter, gpu_address);
+        break;
+    case ExternalRootBinding::ConstantBufferView:
+        state_->list->SetGraphicsRootConstantBufferView(root_parameter, gpu_address);
+        break;
+    case ExternalRootBinding::UnorderedAccessView:
+        state_->list->SetGraphicsRootUnorderedAccessView(root_parameter, gpu_address);
+        break;
+    }
+
+    ExternalRecordReceipt receipt{};
+    receipt.command_list_id = state_->list_id;
+    receipt.resource_id = resource.vram_id;
+    receipt.generation = 1U;
+    receipt.gpu_address = gpu_address;
+    receipt.bytes = extent;
+    receipt.root_parameter = root_parameter;
+    receipt.binding = binding;
+    receipt.recorded = true;
+
+    auto* tracked = const_cast<Device::Buffer::Resource*>(&resource);
+    state_->pending.push_back(RecordingState::Pending{
+        receipt, std::shared_ptr<const void>(buffer.resource_),
+        [tracked](UINT64 fence) {
+            tracked->last_direct_fence = std::max(tracked->last_direct_fence, fence);
+        }});
+    return receipt;
+}
+
+ExternalRecordReceipt ExternalRecording::bind_buffer_srv(const Device::Buffer& buffer,
+                                                         std::uint32_t root_parameter) {
+    return record_buffer(buffer, ExternalRootBinding::ShaderResourceView, root_parameter, 0ULL,
+                         static_cast<std::uint64_t>(buffer.size()));
+}
+
+ExternalRecordReceipt ExternalRecording::bind_buffer_cbv(const Device::Buffer& buffer,
+                                                         std::uint32_t root_parameter,
+                                                         std::uint64_t offset, std::uint64_t bytes) {
+    return record_buffer(buffer, ExternalRootBinding::ConstantBufferView, root_parameter, offset, bytes);
+}
+
+ExternalRecordReceipt ExternalRecording::bind_buffer_uav(const Device::Buffer& buffer,
+                                                         std::uint32_t root_parameter,
+                                                         std::uint64_t offset, std::uint64_t bytes) {
+    return record_buffer(buffer, ExternalRootBinding::UnorderedAccessView, root_parameter, offset, bytes);
+}
+
+SubmissionReceipt ExternalRecording::submit() {
+    if (!state_ || state_->device == nullptr || state_->list == nullptr) {
+        throw std::logic_error("External recording has no command list");
+    }
+    if (state_->submitted) {
+        throw std::logic_error("External recording was already submitted");
+    }
+    if (state_->abandoned) {
+        throw std::logic_error("External recording was abandoned");
+    }
+    auto& state = *state_->device->state_;
+    ComPtr<ID3D12DeviceChild> child;
+    check(state_->list->QueryInterface(IID_PPV_ARGS(child.GetAddressOf())),
+          "QueryInterface external command list device");
+    ComPtr<ID3D12Device> list_device;
+    check(child->GetDevice(IID_PPV_ARGS(list_device.GetAddressOf())),
+          "GetDevice from external command list");
+    if (list_device.Get() != state.device.Get()) {
+        throw std::invalid_argument(
+            "Command list belongs to a different D3D12 device than this RHI device");
+    }
+
+    const std::lock_guard lock(state.queue_mutex);
+    check(state.queue_error, "D3D12 queue submission");
+    state.wait_for_copy_dependencies_locked(
+        std::span<const UINT64>(state_->copy_dependencies.data(), state_->copy_dependencies.size()));
+    const UINT64 complete = state.next_completion();
+    state.execute(state_->list);
+    state.signal(complete);
+
+    SubmissionReceipt receipt{};
+    receipt.submission_id = state.next_submission_id++;
+    receipt.device_luid = state.adapter_info.luid;
+    receipt.queue_identity = "direct-0";
+    receipt.queue_type = "DIRECT";
+    receipt.command_list_id = state_->list_id;
+    receipt.fence_value = complete;
+    receipt.recorded = true;
+    receipt.submitted = true;
+
+    std::vector<std::shared_ptr<const void>> tokens;
+    tokens.reserve(state_->pending.size());
+    for (auto& pending : state_->pending) {
+        receipt.resources.push_back(SubmissionResourceRef{
+            pending.record.resource_id, pending.record.generation, pending.record.gpu_address,
+            pending.record.bytes});
+        if (pending.apply_fence) {
+            pending.apply_fence(complete);
+        }
+        tokens.push_back(std::move(pending.token));
+    }
+    state_->pending.clear();
+    state_->submitted = true;
+
+    state.prune_external_locked();
+    state.external_receipts.push_back(receipt);
+    while (state.external_receipts.size() > 64U) {
+        state.external_receipts.pop_front();
+    }
+    state.external_inflight.push_back(
+        Device::State::ExternalInflight{receipt, std::move(tokens)});
+    ++state.external_submissions;
+    return receipt;
+}
+
+ExternalRecording Device::create_external_recording(ID3D12GraphicsCommandList& list) {
+    ComPtr<ID3D12DeviceChild> child;
+    check(list.QueryInterface(IID_PPV_ARGS(child.GetAddressOf())),
+          "QueryInterface external command list device");
+    ComPtr<ID3D12Device> list_device;
+    check(child->GetDevice(IID_PPV_ARGS(list_device.GetAddressOf())),
+          "GetDevice from external command list");
+    if (list_device.Get() != state_->device.Get()) {
+        throw std::invalid_argument(
+            "Command list belongs to a different D3D12 device than this RHI device");
+    }
+    auto recording = std::make_shared<ExternalRecording::RecordingState>();
+    recording->device = this;
+    recording->list = &list;
+    recording->list_id = state_->next_command_list_id++;
+    return ExternalRecording(std::move(recording));
+}
+
+SubmissionReceipt Device::last_submission_receipt() const {
+    return state_->last_submission_receipt();
+}
+
+bool Device::submission_complete(std::uint64_t submission_id) const {
+    return state_->submission_complete(submission_id);
+}
+
+std::uint64_t Device::external_submission_count() const noexcept {
+    return state_->external_submissions.load();
+}
+
+QueueSyncStats Device::queue_sync_stats() const noexcept {
+    return state_->queue_sync_stats();
+}
+
 std::vector<std::byte> Device::export_blit_pipeline_cache() const {
     return state_->export_blit_pipeline_cache();
 }
@@ -2517,7 +2844,7 @@ Device::Buffer Device::create_buffer(std::size_t bytes) const {
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 
-    auto res = std::make_unique<Buffer::Resource>();
+    auto res = std::make_shared<Buffer::Resource>();
     res->owner = state_;
     res->size = bytes;
     std::uint64_t allocated_bytes = 0;

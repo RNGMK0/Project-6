@@ -75,6 +75,52 @@ struct LocalVideoMemory {
     std::uint64_t usage_bytes;
 };
 
+// How a buffer is bound on a caller-supplied command list. The caller asserts the root parameter is
+// a root descriptor of this kind (not a descriptor table); Project 6 validates the index, the
+// buffer, the offset, the GPU address and the device, but cannot inspect an arbitrary root
+// signature. Unsupported combinations are rejected explicitly.
+enum class ExternalRootBinding {
+    ShaderResourceView,
+    ConstantBufferView,
+    UnorderedAccessView,
+};
+
+// Evidence for one recorded operation. `recorded` is not execution evidence; only `submit`
+// produces a SubmissionReceipt with a real fence.
+struct ExternalRecordReceipt {
+    std::uint64_t command_list_id = 0;
+    std::uint64_t resource_id = 0;
+    std::uint32_t generation = 0;
+    std::uint64_t gpu_address = 0;
+    std::uint64_t bytes = 0;
+    std::uint32_t root_parameter = 0;
+    ExternalRootBinding binding = ExternalRootBinding::ShaderResourceView;
+    bool recorded = false;
+};
+
+struct SubmissionResourceRef {
+    std::uint64_t resource_id = 0;
+    std::uint32_t generation = 0;
+    std::uint64_t gpu_address = 0;
+    std::uint64_t bytes = 0;
+};
+
+// A real ExecuteCommandLists receipt. It records which device, queue, command list and fence value
+// carried the work, and which resources (by backend id and generation) the list referenced. It
+// says nothing about whether a draw produced pixels; `Device::submission_complete` is the only
+// completion signal.
+struct SubmissionReceipt {
+    std::uint64_t submission_id = 0;
+    std::uint64_t device_luid = 0;
+    std::string queue_identity;
+    std::string queue_type;
+    std::uint64_t command_list_id = 0;
+    std::uint64_t fence_value = 0;
+    std::vector<SubmissionResourceRef> resources;
+    bool recorded = false;
+    bool submitted = false;
+};
+
 struct DeviceOptions {
     std::size_t staging_ring_bytes = 16ULL * 1024ULL * 1024ULL;
     std::size_t heap_chunk_bytes = 16ULL * 1024ULL * 1024ULL;
@@ -213,6 +259,19 @@ struct CopyFenceObservation {
     std::uint64_t completed = 0;
 };
 
+/// Cross-queue synchronization evidence. The two queues have independent fence timelines; the wait
+/// counters and values are recorded only when this backend actually inserted a GPU-side queue wait.
+struct QueueSyncStats {
+    std::uint64_t direct_waits_on_copy = 0;
+    std::uint64_t copy_waits_on_direct = 0;
+    std::uint64_t last_direct_wait_value = 0;
+    std::uint64_t last_copy_wait_value = 0;
+    std::uint64_t direct_submitted = 0;
+    std::uint64_t direct_completed = 0;
+    std::uint64_t copy_submitted = 0;
+    std::uint64_t copy_completed = 0;
+};
+
 struct BlitOptions {
     std::array<float, 4> color_multiplier{1.0f, 1.0f, 1.0f, 1.0f};
     std::uint32_t source_mip = 0;
@@ -223,6 +282,9 @@ struct TextureMipUpload {
     std::uint32_t mip = 0;
     std::span<const std::byte> pixels;
 };
+
+class Device;
+class ExternalRecording;
 
 class Device {
     struct State;
@@ -235,14 +297,19 @@ public:
         ~Buffer();
 
         [[nodiscard]] std::size_t size() const noexcept;
+        // Backend identity for receipts and generation checks. Stable for the lifetime of the
+        // allocation; a reused heap address gets a new resource id.
+        [[nodiscard]] std::uint64_t resource_id() const noexcept;
+        [[nodiscard]] std::uint32_t generation() const noexcept;
 
     private:
         friend class Device;
+        friend class ExternalRecording;
         friend struct detail::DeviceTestAccess;
         struct Resource;
 
-        explicit Buffer(std::unique_ptr<Resource> resource);
-        std::unique_ptr<Resource> resource_;
+        explicit Buffer(std::shared_ptr<Resource> resource);
+        std::shared_ptr<Resource> resource_;
     };
 
     class Texture2D {
@@ -341,6 +408,18 @@ public:
                                       const DeviceOptions& options = {},
                                       std::span<const std::byte> initial_pipeline_cache = {});
     [[nodiscard]] bool is_external_device() const noexcept;
+
+    /// Starts a checked recording on a runtime-supplied command list. The list must be closed before
+    /// `ExternalRecording::submit` and must belong to this device.
+    [[nodiscard]] ExternalRecording create_external_recording(ID3D12GraphicsCommandList& list);
+    /// Most recent executed submission, or a default receipt when none exists.
+    [[nodiscard]] SubmissionReceipt last_submission_receipt() const;
+    /// True only after the queue fence covering that submission actually reached its value.
+    [[nodiscard]] bool submission_complete(std::uint64_t submission_id) const;
+    /// Total external command-list submissions executed through this device.
+    [[nodiscard]] std::uint64_t external_submission_count() const noexcept;
+    /// Real cross-queue wait counts and the most recent fence values this backend waited on.
+    [[nodiscard]] QueueSyncStats queue_sync_stats() const noexcept;
 
     [[nodiscard]] std::vector<std::byte> export_blit_pipeline_cache() const;
     [[nodiscard]] bool used_cached_blit_pipeline() const noexcept;
@@ -486,6 +565,7 @@ public:
     void wait_idle() const;
 
 private:
+    friend class ExternalRecording;
     friend struct detail::DeviceTestAccess;
     explicit Device(std::shared_ptr<State> state) noexcept;
     [[nodiscard]] const Buffer::Resource& check_range(
@@ -511,6 +591,50 @@ private:
                                       std::uint32_t mip) const;
 
     std::shared_ptr<State> state_;
+};
+
+/// Checks and records Project 6 buffer bindings onto a command list supplied by a cooperating
+/// runtime. The list must belong to the adopted/owned D3D12 device and must be closed before
+/// `submit`. Recorded resources are retained (including their heap allocations) until the
+/// submission fence completes, even if the caller releases its Buffer first. An abandoned recording
+/// drops that protection, so the caller must not execute a list it abandons.
+class ExternalRecording {
+public:
+    ExternalRecording(ExternalRecording&&) noexcept;
+    ExternalRecording& operator=(ExternalRecording&&) noexcept;
+    ~ExternalRecording();
+    ExternalRecording(const ExternalRecording&) = delete;
+    ExternalRecording& operator=(const ExternalRecording&) = delete;
+
+    [[nodiscard]] ExternalRecordReceipt bind_buffer_srv(const Device::Buffer& buffer,
+                                                        std::uint32_t root_parameter);
+    [[nodiscard]] ExternalRecordReceipt bind_buffer_cbv(const Device::Buffer& buffer,
+                                                        std::uint32_t root_parameter,
+                                                        std::uint64_t offset = 0,
+                                                        std::uint64_t bytes = 0);
+    [[nodiscard]] ExternalRecordReceipt bind_buffer_uav(const Device::Buffer& buffer,
+                                                        std::uint32_t root_parameter,
+                                                        std::uint64_t offset = 0,
+                                                        std::uint64_t bytes = 0);
+
+    /// Executes the list on the Device's DIRECT queue, signals its fence and returns the receipt.
+    /// Throws if the list belongs to another device or the recording was already submitted.
+    [[nodiscard]] SubmissionReceipt submit();
+
+    /// Drops the pending recording without executing it. The caller must not execute the list.
+    void abandon() noexcept;
+    [[nodiscard]] bool submitted() const noexcept;
+    [[nodiscard]] std::uint64_t command_list_id() const noexcept;
+
+private:
+    friend class Device;
+    struct RecordingState;
+    explicit ExternalRecording(std::shared_ptr<RecordingState> state) noexcept;
+    [[nodiscard]] ExternalRecordReceipt record_buffer(const Device::Buffer& buffer,
+                                                      ExternalRootBinding binding,
+                                                      std::uint32_t root_parameter,
+                                                      std::uint64_t offset, std::uint64_t bytes);
+    std::shared_ptr<RecordingState> state_;
 };
 
 namespace detail {

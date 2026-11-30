@@ -244,11 +244,16 @@ if(WIN32)
         target_link_libraries(rhi_native_device_test PRIVATE project6_rhi d3d12 dxgi)
         add_test(NAME rhi.native.adopt_device COMMAND rhi_native_device_test)
 
+        add_executable(rhi_external_commands_test tests/external_command_list.cpp)
+        target_link_libraries(rhi_external_commands_test PRIVATE project6_rhi d3d12 dxgi)
+        add_test(NAME rhi.native.external_commands COMMAND rhi_external_commands_test)
+
         set_tests_properties(rhi.warp.root_signature rhi.warp.descriptor_dispatch
                              rhi.warp.transfer_roundtrip rhi.warp.texture_replay rhi.warp.presentation rhi.warp.blit_stress
                              rhi.warp.correctness rhi.warp.memory_manager rhi.heap_allocator
                              rhi.descriptor_allocator rhi.pipeline_cache
                              rhi.warp.scarlett_abi_adapter rhi.native.adopt_device
+                             rhi.native.external_commands
                              PROPERTIES TIMEOUT 60)
     endif()
 endif()
