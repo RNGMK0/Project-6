@@ -135,4 +135,14 @@ PROJECT6_XCL_BRIDGE_API void p6_xcl_get_texture_stats(P6XclTextureStats* out_sta
 PROJECT6_XCL_BRIDGE_API std::uint32_t p6_xcl_capture_dred_diagnostics(
     char* out_buf, std::uint32_t buf_bytes);
 
+// M11: Per-category live allocation profiler (category: 1=gpu_target, 2=sampled_pages,
+// 3=sampled_committed, 4=sampled_p6, 5=committed_other, 6=heap_other).
+PROJECT6_XCL_BRIDGE_API void p6_xcl_profile_allocation(
+    void* resource, std::uint32_t category, std::uint32_t dim, std::uint32_t width,
+    std::uint32_t height, std::uint32_t depth_or_array, std::uint32_t mips,
+    std::uint32_t dxgi_format, std::uint32_t samples, std::uint32_t flags,
+    std::uint64_t estimated_bytes);
+
+PROJECT6_XCL_BRIDGE_API void p6_xcl_profile_release(void* resource);
+
 } // extern "C"

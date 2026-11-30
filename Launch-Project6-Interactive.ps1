@@ -235,6 +235,7 @@ if ($HoldLockAndExec) {
     $env:XCL_SMALL_TEXTURES = '1'
     $env:XCL_SPARSE_LAZY = '1'
     $env:XCL_VRAM_KEEP_SPARE_POOLS = '0'
+    $env:XCL_VRAM_POOL_MB = '16'
     $env:XCL_PSO_PRELOAD = '0'
     $env:XCL_PSO_REBUILD_RECIPES = '1'
     $env:XCL_PSO_PRESSURE_EVICT = '1'

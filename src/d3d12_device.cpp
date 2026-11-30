@@ -103,8 +103,15 @@ FormatInfo describe_texture_format(TextureFormat format) {
     switch (format) {
     case TextureFormat::Rgba8Unorm: return {DXGI_FORMAT_R8G8B8A8_UNORM, 4};
     case TextureFormat::Rgba8Srgb: return {DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 4};
+    case TextureFormat::Rgba8Typeless: return {DXGI_FORMAT_R8G8B8A8_TYPELESS, 4};
     case TextureFormat::Bgra8Unorm: return {DXGI_FORMAT_B8G8R8A8_UNORM, 4};
     case TextureFormat::Bgra8Srgb: return {DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, 4};
+    case TextureFormat::R8Unorm: return {DXGI_FORMAT_R8_UNORM, 1};
+    case TextureFormat::R8Typeless: return {DXGI_FORMAT_R8_TYPELESS, 1};
+    case TextureFormat::Rg8Unorm: return {DXGI_FORMAT_R8G8_UNORM, 2};
+    case TextureFormat::Rg8Typeless: return {DXGI_FORMAT_R8G8_TYPELESS, 2};
+    case TextureFormat::R16Float: return {DXGI_FORMAT_R16_FLOAT, 2};
+    case TextureFormat::Rg16Float: return {DXGI_FORMAT_R16G16_FLOAT, 4};
     case TextureFormat::R32Float: return {DXGI_FORMAT_R32_FLOAT, 4};
     case TextureFormat::R32Uint: return {DXGI_FORMAT_R32_UINT, 4};
     case TextureFormat::R9G9B9E5SharedExp: return {DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 4};
@@ -117,9 +124,15 @@ FormatInfo describe_texture_format(TextureFormat format) {
     case TextureFormat::Bc3Unorm: return {DXGI_FORMAT_BC3_UNORM, 16, 4};
     case TextureFormat::Bc3Srgb: return {DXGI_FORMAT_BC3_UNORM_SRGB, 16, 4};
     case TextureFormat::Bc3Typeless: return {DXGI_FORMAT_BC3_TYPELESS, 16, 4};
+    case TextureFormat::Bc4Unorm: return {DXGI_FORMAT_BC4_UNORM, 8, 4};
+    case TextureFormat::Bc4Snorm: return {DXGI_FORMAT_BC4_SNORM, 8, 4};
+    case TextureFormat::Bc4Typeless: return {DXGI_FORMAT_BC4_TYPELESS, 8, 4};
     case TextureFormat::Bc5Unorm: return {DXGI_FORMAT_BC5_UNORM, 16, 4};
     case TextureFormat::Bc5Snorm: return {DXGI_FORMAT_BC5_SNORM, 16, 4};
     case TextureFormat::Bc5Typeless: return {DXGI_FORMAT_BC5_TYPELESS, 16, 4};
+    case TextureFormat::Bc6hUf16: return {DXGI_FORMAT_BC6H_UF16, 16, 4};
+    case TextureFormat::Bc6hSf16: return {DXGI_FORMAT_BC6H_SF16, 16, 4};
+    case TextureFormat::Bc6hTypeless: return {DXGI_FORMAT_BC6H_TYPELESS, 16, 4};
     case TextureFormat::Bc7Unorm: return {DXGI_FORMAT_BC7_UNORM, 16, 4};
     case TextureFormat::Bc7Srgb: return {DXGI_FORMAT_BC7_UNORM_SRGB, 16, 4};
     case TextureFormat::Bc7Typeless: return {DXGI_FORMAT_BC7_TYPELESS, 16, 4};
@@ -133,6 +146,10 @@ bool is_blit_source_format(TextureFormat format) noexcept {
     case TextureFormat::Rgba8Srgb:
     case TextureFormat::Bgra8Unorm:
     case TextureFormat::Bgra8Srgb:
+    case TextureFormat::R8Unorm:
+    case TextureFormat::Rg8Unorm:
+    case TextureFormat::R16Float:
+    case TextureFormat::Rg16Float:
     case TextureFormat::R9G9B9E5SharedExp:
     case TextureFormat::D32Float:
     case TextureFormat::Rgba16Float:
@@ -140,14 +157,23 @@ bool is_blit_source_format(TextureFormat format) noexcept {
     case TextureFormat::Bc1Srgb:
     case TextureFormat::Bc3Unorm:
     case TextureFormat::Bc3Srgb:
+    case TextureFormat::Bc4Unorm:
+    case TextureFormat::Bc4Snorm:
     case TextureFormat::Bc5Unorm:
     case TextureFormat::Bc5Snorm:
+    case TextureFormat::Bc6hUf16:
+    case TextureFormat::Bc6hSf16:
     case TextureFormat::Bc7Unorm:
     case TextureFormat::Bc7Srgb:
         return true;
+    case TextureFormat::Rgba8Typeless:
+    case TextureFormat::R8Typeless:
+    case TextureFormat::Rg8Typeless:
     case TextureFormat::Bc1Typeless:
     case TextureFormat::Bc3Typeless:
+    case TextureFormat::Bc4Typeless:
     case TextureFormat::Bc5Typeless:
+    case TextureFormat::Bc6hTypeless:
     case TextureFormat::Bc7Typeless:
     case TextureFormat::R32Float:
     case TextureFormat::R32Uint:

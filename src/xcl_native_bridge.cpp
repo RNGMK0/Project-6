@@ -50,27 +50,47 @@ std::uint64_t env_u64(const char* name, std::uint64_t fallback) {
     return (end != buf) ? static_cast<std::uint64_t>(val) : fallback;
 }
 
-std::optional<TextureFormat> map_bc_dxgi_format(std::uint32_t dxgi_format, bool& is_bc7) noexcept {
+std::optional<TextureFormat> map_sampled_dxgi_format(
+    std::uint32_t dxgi_format, bool& is_bc7, bool& is_block_compressed) noexcept {
+    is_bc7 = false;
+    is_block_compressed = true;
     switch (dxgi_format) {
-    case 70U: is_bc7 = false; return TextureFormat::Bc1Typeless;
-    case 71U: is_bc7 = false; return TextureFormat::Bc1Unorm;
-    case 72U: is_bc7 = false; return TextureFormat::Bc1Srgb;
-    case 76U: is_bc7 = false; return TextureFormat::Bc3Typeless;
-    case 77U: is_bc7 = false; return TextureFormat::Bc3Unorm;
-    case 78U: is_bc7 = false; return TextureFormat::Bc3Srgb;
-    case 82U: is_bc7 = false; return TextureFormat::Bc5Typeless;
-    case 83U: is_bc7 = false; return TextureFormat::Bc5Unorm;
-    case 84U: is_bc7 = false; return TextureFormat::Bc5Snorm;
+    case 70U: return TextureFormat::Bc1Typeless;
+    case 71U: return TextureFormat::Bc1Unorm;
+    case 72U: return TextureFormat::Bc1Srgb;
+    case 76U: return TextureFormat::Bc3Typeless;
+    case 77U: return TextureFormat::Bc3Unorm;
+    case 78U: return TextureFormat::Bc3Srgb;
+    case 79U: return TextureFormat::Bc4Typeless;
+    case 80U: return TextureFormat::Bc4Unorm;
+    case 81U: return TextureFormat::Bc4Snorm;
+    case 82U: return TextureFormat::Bc5Typeless;
+    case 83U: return TextureFormat::Bc5Unorm;
+    case 84U: return TextureFormat::Bc5Snorm;
+    case 94U: return TextureFormat::Bc6hTypeless;
+    case 95U: return TextureFormat::Bc6hUf16;
+    case 96U: return TextureFormat::Bc6hSf16;
     case 97U: is_bc7 = true; return TextureFormat::Bc7Typeless;
     case 98U: is_bc7 = true; return TextureFormat::Bc7Unorm;
     case 99U: is_bc7 = true; return TextureFormat::Bc7Srgb;
+    case 10U: is_block_compressed = false; return TextureFormat::Rgba16Float;
+    case 27U: is_block_compressed = false; return TextureFormat::Rgba8Typeless;
+    case 28U: is_block_compressed = false; return TextureFormat::Rgba8Unorm;
+    case 29U: is_block_compressed = false; return TextureFormat::Rgba8Srgb;
+    case 34U: is_block_compressed = false; return TextureFormat::Rg16Float;
+    case 48U: is_block_compressed = false; return TextureFormat::Rg8Typeless;
+    case 49U: is_block_compressed = false; return TextureFormat::Rg8Unorm;
+    case 54U: is_block_compressed = false; return TextureFormat::R16Float;
+    case 60U: is_block_compressed = false; return TextureFormat::R8Typeless;
+    case 61U: is_block_compressed = false; return TextureFormat::R8Unorm;
     default: return std::nullopt;
     }
 }
 
 std::uint32_t compute_streaming_head_mips(
     std::uint32_t width, std::uint32_t height, std::uint32_t mip_levels,
-    std::uint32_t tail_max_dim, std::uint32_t min_streaming_mips) noexcept {
+    std::uint32_t tail_max_dim, std::uint32_t min_streaming_mips,
+    bool is_block_compressed) noexcept {
     if (mip_levels < min_streaming_mips || std::max(width, height) <= tail_max_dim) {
         return 0U;
     }
@@ -82,12 +102,77 @@ std::uint32_t compute_streaming_head_mips(
         }
         const std::uint32_t next_w = std::max(1U, width >> (m + 1U));
         const std::uint32_t next_h = std::max(1U, height >> (m + 1U));
-        if (next_w < 4U || next_h < 4U || (next_w % 4U) != 0U || (next_h % 4U) != 0U) {
+        if (is_block_compressed &&
+            (next_w < 4U || next_h < 4U || (next_w % 4U) != 0U || (next_h % 4U) != 0U)) {
             break;
         }
         head_mips = m + 1U;
     }
     return head_mips;
+}
+
+struct AllocBucketKey {
+    std::uint32_t category = 0;
+    std::uint32_t dim = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t depth_or_array = 0;
+    std::uint32_t mips = 0;
+    std::uint32_t dxgi_format = 0;
+    std::uint32_t samples = 0;
+    std::uint32_t flags = 0;
+
+    bool operator==(const AllocBucketKey& o) const noexcept {
+        return category == o.category && dim == o.dim && width == o.width && height == o.height &&
+               depth_or_array == o.depth_or_array && mips == o.mips &&
+               dxgi_format == o.dxgi_format && samples == o.samples && flags == o.flags;
+    }
+};
+
+struct AllocBucketKeyHash {
+    std::size_t operator()(const AllocBucketKey& k) const noexcept {
+        std::uint64_t h = 14695981039346656037ULL;
+        const auto mix = [&](std::uint32_t v) {
+            h ^= v;
+            h *= 1099511628211ULL;
+        };
+        mix(k.category);
+        mix(k.dim);
+        mix(k.width);
+        mix(k.height);
+        mix(k.depth_or_array);
+        mix(k.mips);
+        mix(k.dxgi_format);
+        mix(k.samples);
+        mix(k.flags);
+        return static_cast<std::size_t>(h);
+    }
+};
+
+struct AllocBucketStats {
+    std::uint64_t live_count = 0;
+    std::uint64_t peak_count = 0;
+    std::uint64_t total_created = 0;
+    std::uint64_t total_released = 0;
+    std::uint64_t live_bytes = 0;
+    std::uint64_t peak_bytes = 0;
+};
+
+struct LiveAllocRecord {
+    AllocBucketKey key{};
+    std::uint64_t bytes = 0;
+};
+
+const char* category_name(std::uint32_t cat) noexcept {
+    switch (cat) {
+    case 1U: return "gpu_target";
+    case 2U: return "sampled_pages";
+    case 3U: return "sampled_committed";
+    case 4U: return "sampled_p6";
+    case 5U: return "committed_other";
+    case 6U: return "heap_other";
+    default: return "unknown";
+    }
 }
 
 struct RoutedTexture {
@@ -187,6 +272,67 @@ struct BridgeState {
     bool always_stream_tail = false;
     std::unordered_map<std::uintptr_t, RoutedTexture> routed_textures;
     P6XclTextureStats tex_stats{};
+    std::unordered_map<std::uintptr_t, LiveAllocRecord> profile_live;
+    std::unordered_map<AllocBucketKey, AllocBucketStats, AllocBucketKeyHash> profile_buckets;
+
+    void log_profiler_top_locked(const char* tag) {
+        if (profile_buckets.empty()) {
+            return;
+        }
+        std::vector<std::pair<AllocBucketKey, AllocBucketStats>> rows;
+        rows.reserve(profile_buckets.size());
+        std::uint64_t cat_live_bytes[7]{};
+        std::uint64_t cat_live_count[7]{};
+        for (const auto& [k, v] : profile_buckets) {
+            if (k.category < 7U) {
+                cat_live_bytes[k.category] += v.live_bytes;
+                cat_live_count[k.category] += v.live_count;
+            }
+            if (v.live_bytes >= (4ULL << 20U) || v.peak_bytes >= (16ULL << 20U)) {
+                rows.emplace_back(k, v);
+            }
+        }
+        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+            if (a.second.live_bytes != b.second.live_bytes) {
+                return a.second.live_bytes > b.second.live_bytes;
+            }
+            return a.second.peak_bytes > b.second.peak_bytes;
+        });
+        std::fprintf(
+            stderr,
+            "p6_prof[%s] frame=%llu totals(MB/cnt): gpu_target=%llu/%llu sampled_pages=%llu/%llu "
+            "sampled_comm=%llu/%llu sampled_p6=%llu/%llu comm_other=%llu/%llu heap_other=%llu/%llu\n",
+            tag, static_cast<unsigned long long>(frame_counter),
+            static_cast<unsigned long long>(cat_live_bytes[1] >> 20U),
+            static_cast<unsigned long long>(cat_live_count[1]),
+            static_cast<unsigned long long>(cat_live_bytes[2] >> 20U),
+            static_cast<unsigned long long>(cat_live_count[2]),
+            static_cast<unsigned long long>(cat_live_bytes[3] >> 20U),
+            static_cast<unsigned long long>(cat_live_count[3]),
+            static_cast<unsigned long long>(cat_live_bytes[4] >> 20U),
+            static_cast<unsigned long long>(cat_live_count[4]),
+            static_cast<unsigned long long>(cat_live_bytes[5] >> 20U),
+            static_cast<unsigned long long>(cat_live_count[5]),
+            static_cast<unsigned long long>(cat_live_bytes[6] >> 20U),
+            static_cast<unsigned long long>(cat_live_count[6]));
+        const std::size_t limit = std::min<std::size_t>(rows.size(), 15U);
+        for (std::size_t i = 0; i < limit; ++i) {
+            const auto& [k, s] = rows[i];
+            std::fprintf(
+                stderr,
+                "  p6_prof_top[%zu] cat=%s dim=%u %ux%ux%u mips=%u fmt=%u msaa=%u flags=0x%x "
+                "live=%lluMB(%llu) peak=%lluMB(%llu) tot=%llu rel=%llu\n",
+                i, category_name(k.category), k.dim, k.width, k.height, k.depth_or_array, k.mips,
+                k.dxgi_format, k.samples, k.flags,
+                static_cast<unsigned long long>(s.live_bytes >> 20U),
+                static_cast<unsigned long long>(s.live_count),
+                static_cast<unsigned long long>(s.peak_bytes >> 20U),
+                static_cast<unsigned long long>(s.peak_count),
+                static_cast<unsigned long long>(s.total_created),
+                static_cast<unsigned long long>(s.total_released));
+        }
+        std::fflush(stderr);
+    }
 
     void refresh_memory_peaks_locked(const project6::rhi::MemoryStats& ms) noexcept {
         tex_stats.heap_allocated_bytes = ms.heap_allocated_bytes;
@@ -621,6 +767,9 @@ void p6_xcl_on_present(void* queue, std::int32_t original_hresult) {
     if ((state.frame_counter % 300ULL) == 0ULL) {
         state.log_m11_telemetry_locked("present");
     }
+    if ((state.frame_counter % 600ULL) == 0ULL) {
+        state.log_profiler_top_locked("present");
+    }
     if (!state.active || !state.active->submitted) {
         return;
     }
@@ -648,6 +797,7 @@ void p6_xcl_shutdown() {
     const std::lock_guard lock(state.mutex);
     if (state.device) {
         state.log_m11_telemetry_locked("shutdown");
+        state.log_profiler_top_locked("shutdown");
         const auto dred = state.device->capture_dred_diagnostics();
         std::fprintf(stderr, "p6_m11[dred] %s\n", dred.c_str());
         std::fflush(stderr);
@@ -687,13 +837,17 @@ int p6_xcl_try_create_placed_texture(
     void* d3d12_device, std::uint64_t guest_va, std::uint32_t width, std::uint32_t height,
     std::uint32_t mip_levels, std::uint32_t dxgi_format, std::uint32_t /*initial_state*/,
     std::uint64_t /*caller_rva*/, void** out_d3d12_resource, std::uint32_t* out_mip_offset) {
-    if (!d3d12_device || !out_d3d12_resource || !out_mip_offset || width < 4U || height < 4U ||
-        (width % 4U) != 0U || (height % 4U) != 0U || mip_levels == 0U) {
+    if (!d3d12_device || !out_d3d12_resource || !out_mip_offset || width == 0U || height == 0U ||
+        mip_levels == 0U) {
         return 0;
     }
     bool is_bc7 = false;
-    const auto fmt = map_bc_dxgi_format(dxgi_format, is_bc7);
+    bool is_bc = true;
+    const auto fmt = map_sampled_dxgi_format(dxgi_format, is_bc7, is_bc);
     if (!fmt.has_value()) {
+        return 0;
+    }
+    if (is_bc && (width < 4U || height < 4U || (width % 4U) != 0U || (height % 4U) != 0U)) {
         return 0;
     }
     const auto max_mips = static_cast<std::uint32_t>(std::bit_width(std::max(width, height)));
@@ -740,7 +894,7 @@ int p6_xcl_try_create_placed_texture(
 
         const std::uint32_t head_mips = compute_streaming_head_mips(
             width, height, mip_levels, state.profile.streaming_tail_max_dim,
-            state.profile.min_streaming_mips);
+            state.profile.min_streaming_mips, is_bc);
         const bool use_tail = (head_mips > 0U) && (state.always_stream_tail || pressure);
 
         Device::Texture2D tex = use_tail
@@ -905,6 +1059,52 @@ std::uint32_t p6_xcl_capture_dred_diagnostics(char* out_buf, std::uint32_t buf_b
     std::memcpy(out_buf, diag.data(), copy_len);
     out_buf[copy_len] = '\0';
     return static_cast<std::uint32_t>(copy_len);
+}
+
+void p6_xcl_profile_allocation(
+    void* resource, std::uint32_t category, std::uint32_t dim, std::uint32_t width,
+    std::uint32_t height, std::uint32_t depth_or_array, std::uint32_t mips,
+    std::uint32_t dxgi_format, std::uint32_t samples, std::uint32_t flags,
+    std::uint64_t estimated_bytes) {
+    if (!resource) {
+        return;
+    }
+    auto& state = bridge();
+    const std::lock_guard lock(state.mutex);
+    const auto ptr = reinterpret_cast<std::uintptr_t>(resource);
+    if (const auto prev = state.profile_live.find(ptr); prev != state.profile_live.end()) {
+        auto& ps = state.profile_buckets[prev->second.key];
+        if (ps.live_count > 0U) --ps.live_count;
+        ps.live_bytes = (ps.live_bytes >= prev->second.bytes) ? (ps.live_bytes - prev->second.bytes) : 0ULL;
+        state.profile_live.erase(prev);
+    }
+    const AllocBucketKey key{
+        category, dim, width, height, depth_or_array, mips, dxgi_format, samples, flags};
+    state.profile_live.emplace(ptr, LiveAllocRecord{key, estimated_bytes});
+    auto& st = state.profile_buckets[key];
+    ++st.live_count;
+    ++st.total_created;
+    st.live_bytes += estimated_bytes;
+    st.peak_count = std::max(st.peak_count, st.live_count);
+    st.peak_bytes = std::max(st.peak_bytes, st.live_bytes);
+}
+
+void p6_xcl_profile_release(void* resource) {
+    if (!resource) {
+        return;
+    }
+    auto& state = bridge();
+    const std::lock_guard lock(state.mutex);
+    const auto ptr = reinterpret_cast<std::uintptr_t>(resource);
+    const auto it = state.profile_live.find(ptr);
+    if (it == state.profile_live.end()) {
+        return;
+    }
+    auto& st = state.profile_buckets[it->second.key];
+    if (st.live_count > 0U) --st.live_count;
+    ++st.total_released;
+    st.live_bytes = (st.live_bytes >= it->second.bytes) ? (st.live_bytes - it->second.bytes) : 0ULL;
+    state.profile_live.erase(it);
 }
 
 } // extern "C"
