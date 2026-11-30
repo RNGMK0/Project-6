@@ -527,7 +527,8 @@ public:
     // Packed uploads and readbacks use texel rows or BC1 block rows, respectively.
     [[nodiscard]] Texture2D create_texture2d(std::uint32_t width, std::uint32_t height, TextureFormat format,
                                              TextureUsage usage = TextureUsage::Sampled,
-                                             std::uint32_t mip_levels = 1) const;
+                                             std::uint32_t mip_levels = 1,
+                                             std::uint32_t d3d12_initial_state = 0U) const;
     [[nodiscard]] Texture2D create_rgba8_texture(
         std::uint32_t width, std::uint32_t height, TextureUsage usage = TextureUsage::Sampled) const;
     // A sampled texture split in two placed resources: mips [0, resident_mips) in the
@@ -538,7 +539,13 @@ public:
     [[nodiscard]] Texture2D create_streaming_texture2d(std::uint32_t width, std::uint32_t height,
                                                        TextureFormat format,
                                                        std::uint32_t resident_mips,
-                                                       std::uint32_t mip_levels = 0) const;
+                                                       std::uint32_t mip_levels = 0,
+                                                       std::uint32_t d3d12_initial_state = 0U) const;
+    // Creates a split sampled texture with only the tail allocated initially.
+    [[nodiscard]] Texture2D create_streaming_texture2d_tail(
+        std::uint32_t width, std::uint32_t height, TextureFormat format,
+        std::uint32_t head_mips, std::uint32_t mip_levels,
+        std::uint32_t d3d12_initial_state = 0U) const;
     // Switches subsequent draws to the resident tail and returns the high-resolution bytes
     // scheduled for release. The allocation remains in heap_allocated_bytes until both
     // last-use fences complete. Throws for a non-streaming texture or an already evicted head.
@@ -660,7 +667,9 @@ private:
     [[nodiscard]] Texture2D create_texture2d_impl(std::uint32_t width, std::uint32_t height,
                                                   TextureFormat format, TextureUsage usage,
                                                   std::uint32_t mip_levels,
-                                                  std::uint32_t head_mips) const;
+                                                  std::uint32_t head_mips,
+                                                  std::uint32_t d3d12_initial_state = 0U,
+                                                  bool allocate_head = true) const;
     std::uint64_t upload_buffer_range(const Buffer& destination, std::size_t offset,
                              std::span<const std::byte> bytes, bool synchronous) const;
     void upload_texture(const Texture2D::Resource& texture, const LinearRgba8View& pixels, bool synchronous) const;

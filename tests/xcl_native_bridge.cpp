@@ -226,7 +226,7 @@ int run(const char* output_path, bool hardware) {
     void* tail_bc7_raw = nullptr;
     std::uint32_t tail_offset = 0U;
     require(p6_xcl_try_create_placed_texture(rt.device.Get(), populated_va, 1024U, 1024U, 11U,
-                                             99U, 0U, 0x6dd8bULL, &tail_bc7_raw,
+                                             99U, D3D12_RESOURCE_STATE_COPY_DEST, 0x6dd8bULL, &tail_bc7_raw,
                                              &tail_offset) == 1,
             "Tail-mode BC7 SRGB texture must route through Project 6");
     require(tail_bc7_raw != nullptr && tail_offset == 3U,
@@ -276,16 +276,26 @@ int run(const char* output_path, bool hardware) {
     tail_barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     tail_barrier.Transition.pResource = tail_res;
     tail_barrier.Transition.Subresource = mapped_mip5;
-    tail_barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+    tail_barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
     tail_barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     list->ResourceBarrier(1U, &tail_barrier);
     require(SUCCEEDED(list->Close()), "Close command list after mapped tail barrier failed");
+    rt.direct->ExecuteCommandLists(1U, cmd_lists);
+    ComPtr<ID3D12Fence> tail_fence;
+    require(SUCCEEDED(rt.device->CreateFence(0ULL, D3D12_FENCE_FLAG_NONE,
+                                             IID_PPV_ARGS(tail_fence.GetAddressOf()))),
+            "Create fence for tail barrier failed");
+    require(SUCCEEDED(rt.direct->Signal(tail_fence.Get(), 1ULL)) &&
+                SUCCEEDED(tail_fence->SetEventOnCompletion(1ULL, nullptr)) &&
+                tail_fence->GetCompletedValue() == 1ULL &&
+                SUCCEEDED(rt.device->GetDeviceRemovedReason()),
+            "Mapped tail barrier must finish on the DIRECT queue");
 
     P6XclTextureStats tail_stats{};
     p6_xcl_get_texture_stats(&tail_stats);
-    require(tail_stats.streaming_tail_created == 1ULL && tail_stats.evicted_heads == 1ULL &&
-                tail_stats.srv_adjustments == 1ULL && tail_stats.mip_reclaimed_bytes > 0ULL,
-            "Tail-mode stats must record streaming tail creation, head eviction, and reclaimed bytes");
+    require(tail_stats.streaming_tail_created == 1ULL && tail_stats.evicted_heads == 0ULL &&
+                tail_stats.srv_adjustments == 1ULL && tail_stats.mip_reclaimed_bytes == 0ULL,
+            "Tail-mode stats must record creation without an eviction or reclaimed bytes");
     require(p6_xcl_on_texture_released(tail_bc7_raw) == 1, "Tail texture release failed");
     tail_res->Release();
     p6_xcl_shutdown();

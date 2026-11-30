@@ -871,7 +871,7 @@ int p6_xcl_has_completed_lifecycle() {
 
 int p6_xcl_try_create_placed_texture(
     void* d3d12_device, std::uint64_t guest_va, std::uint32_t width, std::uint32_t height,
-    std::uint32_t mip_levels, std::uint32_t dxgi_format, std::uint32_t /*initial_state*/,
+    std::uint32_t mip_levels, std::uint32_t dxgi_format, std::uint32_t initial_state,
     std::uint64_t /*caller_rva*/, void** out_d3d12_resource, std::uint32_t* out_mip_offset) {
     if (!d3d12_device || !out_d3d12_resource || !out_mip_offset || width == 0U || height == 0U ||
         mip_levels == 0U) {
@@ -934,9 +934,8 @@ int p6_xcl_try_create_placed_texture(
             // Do NOT call Device::trim_vram_to_budget() / ID3D12Device::Evict() on heaps holding
             // live textures sampled by external XCL command lists, as external command lists do
             // not call MakeResident before DrawIndexed (which would trigger a DRED GPU page fault).
-            const std::size_t reclaimed_chunks = state.device->reclaim_empty_heap_chunks();
+            (void)state.device->reclaim_empty_heap_chunks();
             ++state.tex_stats.pressure_trims;
-            state.tex_stats.evicted_heads += reclaimed_chunks;
             ms = state.device->memory_stats();
             state.refresh_memory_peaks_locked(ms);
             pressure = is_under_pressure(ms);
@@ -946,18 +945,11 @@ int p6_xcl_try_create_placed_texture(
             (head_mips > 0U) && (large_streaming_bc || state.always_stream_tail || pressure);
 
         Device::Texture2D tex = use_tail
-            ? state.device->create_streaming_texture2d(width, height, *fmt, head_mips, mip_levels)
-            : state.device->create_texture2d(width, height, *fmt, TextureUsage::Sampled, mip_levels);
+            ? state.device->create_streaming_texture2d_tail(
+                  width, height, *fmt, head_mips, mip_levels, initial_state)
+            : state.device->create_texture2d(
+                  width, height, *fmt, TextureUsage::Sampled, mip_levels, initial_state);
 
-        if (use_tail) {
-            // Immediately retire the unuploaded high-resolution head (0 GPU wait) so the texture
-            // lives on its always-resident <=128x128 tail with ~60x lower VRAM footprint.
-            (void)state.device->evict_texture_mips(tex);
-            ++state.tex_stats.evicted_heads;
-            ++state.tex_stats.streaming_tail_created;
-        } else {
-            ++state.tex_stats.full_res_created;
-        }
         // Pin the live externally-bound texture so residency trimming never Evict()s its heap
         // out from under an external engine command list.
         state.device->set_texture_pinned(tex, true);
@@ -967,13 +959,23 @@ int p6_xcl_try_create_placed_texture(
             return 0;
         }
         const std::uint32_t mip_offset = tex.active_mip_offset();
-        raw_res->AddRef();
+        state.refresh_memory_peaks_locked(state.device->memory_stats());
 
         RoutedTexture entry{
             std::move(tex), guest_va, width, height, mip_levels, mip_offset, dxgi_format, is_bc7,
             use_tail,
         };
-        state.routed_textures.emplace(reinterpret_cast<std::uintptr_t>(raw_res), std::move(entry));
+        const bool inserted =
+            state.routed_textures.emplace(reinterpret_cast<std::uintptr_t>(raw_res), std::move(entry)).second;
+        if (!inserted) {
+            return 0;
+        }
+        raw_res->AddRef();
+        if (use_tail) {
+            ++state.tex_stats.streaming_tail_created;
+        } else {
+            ++state.tex_stats.full_res_created;
+        }
         ++state.tex_stats.routed_total;
         state.tex_stats.routed_live = state.routed_textures.size();
         if (is_bc7) {
@@ -981,8 +983,6 @@ int p6_xcl_try_create_placed_texture(
         } else {
             ++state.tex_stats.routed_bc1;
         }
-        state.refresh_memory_peaks_locked(state.device->memory_stats());
-
         *out_d3d12_resource = raw_res;
         *out_mip_offset = mip_offset;
         return 1;

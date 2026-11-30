@@ -3195,25 +3195,41 @@ Device::Texture2D Device::create_rgba8_texture(
 
 Device::Texture2D Device::create_texture2d(
     std::uint32_t width, std::uint32_t height, TextureFormat format, TextureUsage usage,
-    std::uint32_t mip_levels) const {
-    return create_texture2d_impl(width, height, format, usage, mip_levels, mip_levels);
+    std::uint32_t mip_levels, std::uint32_t d3d12_initial_state) const {
+    return create_texture2d_impl(
+        width, height, format, usage, mip_levels, mip_levels, d3d12_initial_state);
 }
 
 Device::Texture2D Device::create_streaming_texture2d(
     std::uint32_t width, std::uint32_t height, TextureFormat format, std::uint32_t resident_mips,
-    std::uint32_t mip_levels) const {
+    std::uint32_t mip_levels, std::uint32_t d3d12_initial_state) const {
     const auto max_mips = static_cast<std::uint32_t>(std::bit_width(std::max(width, height)));
     const std::uint32_t total = mip_levels == 0U ? max_mips : mip_levels;
     if (resident_mips == 0U || resident_mips >= total) {
         throw std::invalid_argument(
             "A streaming texture needs at least one resident mip and a non-empty mip tail");
     }
-    return create_texture2d_impl(width, height, format, TextureUsage::Sampled, total, resident_mips);
+    return create_texture2d_impl(
+        width, height, format, TextureUsage::Sampled, total, resident_mips, d3d12_initial_state);
+}
+
+Device::Texture2D Device::create_streaming_texture2d_tail(
+    std::uint32_t width, std::uint32_t height, TextureFormat format,
+    std::uint32_t head_mips, std::uint32_t mip_levels, std::uint32_t d3d12_initial_state) const {
+    if (head_mips == 0U || head_mips >= mip_levels) {
+        throw std::invalid_argument("A tail-only texture requires a non-empty head and tail");
+    }
+    return create_texture2d_impl(width, height, format, TextureUsage::Sampled, mip_levels,
+                                 head_mips, d3d12_initial_state, false);
 }
 
 Device::Texture2D Device::create_texture2d_impl(
     std::uint32_t width, std::uint32_t height, TextureFormat format, TextureUsage usage,
-    std::uint32_t mip_levels, std::uint32_t head_mips) const {
+    std::uint32_t mip_levels, std::uint32_t head_mips, std::uint32_t d3d12_initial_state,
+    bool allocate_head) const {
+    if (d3d12_initial_state != 0U && usage != TextureUsage::Sampled) {
+        throw std::invalid_argument("An explicit initial state is only supported for sampled textures");
+    }
     constexpr auto max_dimension = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
     if (width == 0 || height == 0 || width > max_dimension || height > max_dimension) {
         throw std::invalid_argument("Texture dimensions exceed the D3D12 limits");
@@ -3284,16 +3300,19 @@ Device::Texture2D Device::create_texture2d_impl(
         clear_ptr = &depth_clear;
     }
     const HeapKind kind = (usage == TextureUsage::Sampled) ? HeapKind::NonRtDsTextures : HeapKind::RtDsTextures;
+    const auto init_state = static_cast<D3D12_RESOURCE_STATES>(d3d12_initial_state);
     resource->desc = desc;
     resource->total_mips = mip_levels;
     resource->head_mips = head_mips;
     D3D12_RESOURCE_DESC head_desc = desc;
     head_desc.MipLevels = static_cast<UINT16>(head_mips);
-    resource->texture = state_->allocate_managed(
-        head_desc, kind, D3D12_RESOURCE_STATE_COMMON, clear_ptr, head_mips,
-        resource->block, resource->vram_id, resource->head_bytes);
-    if (resource->block.is_valid() && usage != TextureUsage::Sampled) {
-        state_->initialize_placed_texture(resource->texture, usage == TextureUsage::DepthStencil);
+    if (allocate_head) {
+        resource->texture = state_->allocate_managed(
+            head_desc, kind, init_state, clear_ptr, head_mips,
+            resource->block, resource->vram_id, resource->head_bytes);
+        if (resource->block.is_valid() && usage != TextureUsage::Sampled) {
+            state_->initialize_placed_texture(resource->texture, usage == TextureUsage::DepthStencil);
+        }
     }
     if (head_mips < mip_levels) {
         D3D12_RESOURCE_DESC tail_desc = desc;
@@ -3302,14 +3321,21 @@ Device::Texture2D Device::create_texture2d_impl(
         tail_desc.MipLevels = static_cast<UINT16>(mip_levels - head_mips);
         std::uint64_t tail_bytes = 0;
         resource->tail = state_->allocate_managed(
-            tail_desc, kind, D3D12_RESOURCE_STATE_COMMON, nullptr, mip_levels - head_mips,
+            tail_desc, kind, init_state, nullptr, mip_levels - head_mips,
             resource->tail_block, resource->tail_vram_id, tail_bytes);
         resource->tail_bytes = tail_bytes;
         // The tail is the reason the texture stays sampleable while the high mips are gone, so it is
         // never a trim candidate.
         state_->residency.set_pinned(resource->tail_vram_id, true);
         ++state_->streaming_texture_count;
+        if (!allocate_head) {
+            resource->head_resident = false;
+            ++state_->streaming_evicted_count;
+        }
         state_->register_streaming_texture(resource.get());
+    }
+    for (auto& mip_sub : resource->mips) {
+        mip_sub.current_state = init_state;
     }
     resource->usage = usage;
     resource->format = format;

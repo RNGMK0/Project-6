@@ -4,6 +4,7 @@
 #include "../src/d3d12_copy_test_hooks.hpp"
 
 #include <windows.h>
+#include <d3d12.h>
 
 #include <algorithm>
 #include <array>
@@ -309,7 +310,7 @@ void test_empty_chunk_reclamation_after_gpu_work(Adapter adapter) {
     Device dev(adapter, opts);
 
     auto rt = dev.create_texture2d(128U, 128U, TextureFormat::Rgba8Unorm, TextureUsage::RenderTarget, 1U);
-    auto small = dev.create_texture2d(128U, 128U, TextureFormat::Rgba8Unorm, TextureUsage::Sampled, 1U);
+    auto small_texture = dev.create_texture2d(128U, 128U, TextureFormat::Rgba8Unorm, TextureUsage::Sampled, 1U);
     const auto with_small = dev.memory_stats();
     require(!with_small.heap_size_classes.empty(), "Device statistics must report chunk size classes");
     std::uint64_t smallest_used_class = 0ULL;
@@ -325,7 +326,7 @@ void test_empty_chunk_reclamation_after_gpu_work(Adapter adapter) {
             "A 64 KiB resource must land in a small chunk class, not a full default chunk");
 
     std::vector<std::byte> small_pixels(128U * 128U * 4U, std::byte{0x3C});
-    dev.upload(small, small_pixels);
+    dev.upload(small_texture, small_pixels);
 
     // Outstanding GPU work submitted *before* the chunk empties: a 32 MiB upload that is left in
     // flight on the COPY queue.
@@ -337,7 +338,7 @@ void test_empty_chunk_reclamation_after_gpu_work(Adapter adapter) {
     {
         // The transient's own fences are complete, so its block returns immediately and the chunk
         // empties while the big copy is still outstanding on the copy queue.
-        auto transient = std::move(small);
+        auto transient = std::move(small_texture);
     }
     require(dev.reclaim_empty_heap_chunks() == 0U,
             "An empty chunk must not be returned to the driver while submitted GPU work is outstanding");
@@ -928,6 +929,36 @@ void test_streaming_preflight(Adapter adapter) {
             "Every accepted mip must be counted once");
     require(dev.readback(texture, 0U) == valid0 && dev.readback(texture, 1U) == valid1,
             "Batched head contents mismatch");
+}
+
+void test_tail_first_texture_promotion(Adapter adapter) {
+    Device dev(adapter);
+    const auto before = dev.memory_stats();
+    auto texture = dev.create_streaming_texture2d_tail(
+        256U, 256U, TextureFormat::Rgba8Unorm, 3U, 9U, D3D12_RESOURCE_STATE_COPY_DEST);
+    const auto created = dev.memory_stats();
+    require(!texture.high_mips_resident() && texture.active_mip_offset() == 3U,
+            "Tail-first allocation must expose the original mip offset");
+    require(created.mip_evicted_texture_count == before.mip_evicted_texture_count + 1ULL &&
+                created.mip_promotion_count == before.mip_promotion_count &&
+                created.mip_reclaimed_bytes == before.mip_reclaimed_bytes,
+            "Tail-first creation must register an absent head without recording reclamation");
+
+    const std::vector<std::byte> tail(32U * 32U * 4U, std::byte{0x5a});
+    dev.upload(texture, tail, 3U);
+    require(dev.readback(texture, 3U) == tail && !texture.high_mips_resident(),
+            "Tail mip must survive an upload and readback without head promotion");
+
+    const std::vector<std::byte> head(256U * 256U * 4U, std::byte{0x37});
+    const TextureMipUpload upload{0U, head};
+    dev.wait_copy_fence(dev.stream_texture_mips(texture, {&upload, 1U}));
+    const auto promoted = dev.memory_stats();
+    require(texture.high_mips_resident() && texture.active_mip_offset() == 0U &&
+                promoted.mip_promotion_count == before.mip_promotion_count + 1ULL &&
+                promoted.mip_evicted_texture_count == before.mip_evicted_texture_count,
+            "Streaming the first mip must promote the absent head exactly once");
+    require(dev.readback(texture, 0U) == head && dev.readback(texture, 3U) == tail,
+            "Promoted head and original tail must both produce byte-exact readbacks");
 }
 
 void test_descriptor_pool_paging(Adapter adapter) {
@@ -1622,6 +1653,7 @@ int main(int argc, char** argv) {
         test_mip_eviction_reclaims_memory(adapter);
         test_deferred_eviction_lifetime(adapter);
         test_async_texture_streaming(adapter);
+        test_tail_first_texture_promotion(adapter);
         test_streaming_preflight(adapter);
         test_descriptor_pool_paging(adapter);
         test_budget_driven_mip_eviction(adapter);
