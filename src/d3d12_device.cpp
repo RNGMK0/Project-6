@@ -2713,7 +2713,7 @@ SubmissionReceipt ExternalRecording::submit() {
     receipt.submission_id = state.next_submission_id++;
     receipt.device_luid = state.adapter_info.luid;
     receipt.queue_identity = "direct-0";
-    receipt.queue_type = "DIRECT";
+    receipt.queue_type = "direct";
     receipt.command_list_id = state_->list_id;
     receipt.fence_value = complete;
     receipt.recorded = true;

@@ -165,6 +165,24 @@ void RendererTraceRecorder::buffer_reclaimed(std::string_view buffer_id, std::ui
                                   ",\"kind\":\"fence\",\"fence\":" + fence_json(fence));
 }
 
+void RendererTraceRecorder::command_list_submitted(
+    std::string_view session_id, std::string_view submission_id, std::string_view frame_id,
+    std::string_view queue_id, std::string_view queue_kind, std::string_view command_list_id,
+    const RendererTraceFence& fence, std::uint64_t device_luid) {
+    const std::string_view session = session_id.empty() ? std::string_view(options_.session_id) : session_id;
+    std::string fields = ",\"session_id\":" + quoted(session) +
+                         ",\"submission_id\":" + quoted(submission_id) +
+                         ",\"frame_id\":" + quoted(frame_id) +
+                         ",\"queue_id\":" + quoted(queue_id) +
+                         ",\"queue_kind\":" + quoted(queue_kind) +
+                         ",\"command_list_id\":" + quoted(command_list_id) +
+                         ",\"fence\":" + fence_json(fence);
+    if (device_luid != 0ULL) {
+        fields += ",\"device_luid\":" + std::to_string(device_luid);
+    }
+    event("command_list_submitted", fields);
+}
+
 void RendererTraceRecorder::flush() { out_.flush(); }
 
 } // namespace project6::rage_runtime

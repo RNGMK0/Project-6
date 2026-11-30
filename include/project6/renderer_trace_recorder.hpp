@@ -81,6 +81,15 @@ public:
     void buffer_reclaimed(std::string_view buffer_id, std::uint32_t generation,
                           const RendererTraceFence& fence);
 
+    // A real `ExecuteCommandLists` submission. `fence` must be the value the queue actually
+    // signalled. `draw` and `present` are separate events and are not implied by this one. An empty
+    // `session_id` uses the recorder's configured session. `device_luid` records the native device
+    // identity when non-zero.
+    void command_list_submitted(std::string_view session_id, std::string_view submission_id,
+                                std::string_view frame_id, std::string_view queue_id,
+                                std::string_view queue_kind, std::string_view command_list_id,
+                                const RendererTraceFence& fence, std::uint64_t device_luid = 0ULL);
+
     [[nodiscard]] std::uint64_t next_seq() const noexcept { return next_seq_; }
     void flush();
 

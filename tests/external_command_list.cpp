@@ -138,7 +138,7 @@ void test_recorded_bind_and_receipt() {
     require(receipt.submitted && receipt.recorded, "Submission receipt flags are incomplete");
     require(receipt.submission_id != 0, "Submission receipt has no id");
     require(receipt.fence_value != 0, "Submission receipt has no fence value");
-    require(receipt.queue_type == "DIRECT", "Submission receipt queue type is wrong");
+    require(receipt.queue_type == "direct", "Submission receipt queue type is wrong");
     require(receipt.queue_identity == "direct-0", "Submission receipt queue identity is wrong");
     require(receipt.command_list_id == recorded.command_list_id, "Submission list id mismatch");
     require(receipt.device_luid == device.adapter_info().luid, "Submission LUID mismatch");

@@ -120,7 +120,8 @@ if(WIN32)
     target_link_libraries(project6_rage_runtime PRIVATE bcrypt)
 
     add_library(project6_rage_buffer_routing STATIC src/rage_buffer_routing.cpp
-                                               src/renderer_trace_recorder.cpp)
+                                               src/renderer_trace_recorder.cpp
+                                               src/native_submission_trace.cpp)
     target_include_directories(project6_rage_buffer_routing PUBLIC include)
     target_compile_features(project6_rage_buffer_routing PUBLIC cxx_std_20)
     target_link_libraries(project6_rage_buffer_routing PUBLIC project6_rage_runtime project6_scarlett_abi)
@@ -280,12 +281,26 @@ if(WIN32)
         target_link_libraries(rhi_external_commands_test PRIVATE project6_rhi d3d12 dxgi)
         add_test(NAME rhi.native.external_commands COMMAND rhi_external_commands_test)
 
+        add_executable(p6_native_submission_trace_test tests/native_submission_trace.cpp)
+        target_link_libraries(p6_native_submission_trace_test PRIVATE project6_rage_buffer_routing d3d12 dxgi)
+        add_test(NAME rhi.native.submission_trace COMMAND p6_native_submission_trace_test
+                 ${CMAKE_CURRENT_BINARY_DIR}/native-submission-trace.jsonl)
+        if(Python3_Interpreter_FOUND)
+            set_tests_properties(rhi.native.submission_trace PROPERTIES FIXTURES_SETUP native_submission_trace)
+            add_test(NAME rhi.native.submission_trace.validate COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/check_native_submission.py
+                     ${CMAKE_CURRENT_BINARY_DIR}/native-submission-trace.jsonl)
+            set_tests_properties(rhi.native.submission_trace.validate
+                                 PROPERTIES FIXTURES_REQUIRED native_submission_trace)
+        endif()
+
         set_tests_properties(rhi.warp.root_signature rhi.warp.descriptor_dispatch
                              rhi.warp.transfer_roundtrip rhi.warp.texture_replay rhi.warp.presentation rhi.warp.blit_stress
                              rhi.warp.correctness rhi.warp.memory_manager rhi.heap_allocator
                              rhi.descriptor_allocator rhi.pipeline_cache
                              rhi.warp.scarlett_abi_adapter rhi.native.adopt_device
-                             rhi.native.external_commands
+                             rhi.native.external_commands rhi.native.submission_trace
+                             rhi.native.submission_trace.validate
                              PROPERTIES TIMEOUT 60)
     endif()
 endif()
