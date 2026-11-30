@@ -741,6 +741,139 @@ void test_async_texture_streaming(Adapter adapter) {
                    [&] { (void)dev.stream_texture_mips(texture, {&out_of_range, 1U}); });
 }
 
+void test_streaming_preflight(Adapter adapter) {
+    DeviceOptions opts;
+    opts.staging_ring_bytes = 256ULL * 1024ULL;
+    opts.heap_chunk_bytes = 2ULL * 1024ULL * 1024ULL;
+    Device dev(adapter, opts);
+
+    constexpr std::uint32_t size = 64U;
+    constexpr std::uint32_t total_mips = 4U;
+    constexpr std::uint32_t head_mips = 2U;
+    const auto make_mip = [](std::uint32_t value, std::uint32_t mip) {
+        const std::uint32_t extent = std::max(1U, size >> mip);
+        std::vector<std::byte> pixels(static_cast<std::size_t>(extent) * extent * 4U);
+        for (std::size_t p = 0; p < pixels.size(); p += 4U) {
+            pixels[p + 0] = pixels[p + 1] = pixels[p + 2] = static_cast<std::byte>(value);
+            pixels[p + 3] = std::byte{255};
+        }
+        return pixels;
+    };
+
+    auto texture = dev.create_streaming_texture2d(size, size, TextureFormat::Rgba8Unorm, head_mips,
+                                                 total_mips);
+    for (std::uint32_t mip = 0; mip < total_mips; ++mip) {
+        dev.upload(texture, make_mip(10U + mip, mip), mip);
+    }
+    (void)dev.evict_texture_mips(texture);
+    const auto before = dev.memory_stats();
+    require(!texture.high_mips_resident() && before.mip_promotion_count == 0ULL,
+            "The preflight test needs an evicted texture with no promotions yet");
+
+    const auto valid0 = make_mip(70U, 0U);
+    const auto valid1 = make_mip(71U, 1U);
+    const std::vector<std::byte> tiny(4U, std::byte{0});
+    const TextureMipUpload wrong_size{0U, tiny};
+    const TextureMipUpload out_of_range{total_mips, valid0};
+    const std::array<TextureMipUpload, 2> duplicate{
+        {TextureMipUpload{0U, valid0}, TextureMipUpload{0U, valid0}}};
+    const std::array<TextureMipUpload, 2> valid_then_invalid{
+        {TextureMipUpload{0U, valid0}, TextureMipUpload{total_mips, valid0}}};
+
+    require_throws("A mis-sized streamed mip must be rejected",
+                   [&] { (void)dev.stream_texture_mips(texture, {&wrong_size, 1U}); });
+    require_throws("A streamed mip outside the chain must be rejected",
+                   [&] { (void)dev.stream_texture_mips(texture, {&out_of_range, 1U}); });
+    require_throws("A duplicate streamed mip must be rejected",
+                   [&] { (void)dev.stream_texture_mips(texture, duplicate); });
+    require_throws("A valid mip followed by invalid input must reject the whole batch",
+                   [&] { (void)dev.stream_texture_mips(texture, valid_then_invalid); });
+
+    const auto rejected = dev.memory_stats();
+    require(!texture.high_mips_resident(), "Rejected streaming must not promote the evicted resource");
+    require(rejected.mip_promotion_count == before.mip_promotion_count &&
+                rejected.copy_queue_submissions == before.copy_queue_submissions &&
+                rejected.streamed_mip_count == before.streamed_mip_count &&
+                rejected.streamed_bytes == before.streamed_bytes &&
+                rejected.heap_allocated_bytes == before.heap_allocated_bytes,
+            "Rejected streaming must produce no promotion, submission, counter or heap change");
+
+    // Tail-only input never needs the high-resolution resource, so it must not promote it.
+    const auto tail_pixels = make_mip(33U, total_mips - 1U);
+    const TextureMipUpload tail_upload{total_mips - 1U, tail_pixels};
+    const auto tail_fence = dev.stream_texture_mips(texture, {&tail_upload, 1U});
+    require(tail_fence > 0ULL && !texture.high_mips_resident(),
+            "A tail-only streaming batch must not promote the evicted resource");
+    dev.wait_copy_fence(tail_fence);
+    require(dev.readback(texture, total_mips - 1U) == tail_pixels, "Tail-only contents mismatch");
+    const auto tail_stats = dev.memory_stats();
+    require(tail_stats.copy_queue_submissions == before.copy_queue_submissions + 1ULL,
+            "A tail-only batch must use exactly one COPY submission");
+    require(tail_stats.mip_promotion_count == 0ULL, "Tail-only streaming must not promote");
+
+    const std::array<TextureMipUpload, 2> head_batch{
+        {TextureMipUpload{0U, valid0}, TextureMipUpload{1U, valid1}}};
+    const auto head_fence = dev.stream_texture_mips(texture, head_batch);
+    require(texture.high_mips_resident(), "A head batch must promote the evicted resource");
+    dev.wait_copy_fence(head_fence);
+    const auto head_stats = dev.memory_stats();
+    require(head_stats.mip_promotion_count == 1ULL, "The head batch must promote exactly once");
+    require(head_stats.copy_queue_submissions == tail_stats.copy_queue_submissions + 1ULL,
+            "A two-mip head batch must use one COPY submission");
+    require(head_stats.streamed_mip_count == before.streamed_mip_count + 3ULL,
+            "Every accepted mip must be counted once");
+    require(dev.readback(texture, 0U) == valid0 && dev.readback(texture, 1U) == valid1,
+            "Batched head contents mismatch");
+}
+
+void test_descriptor_pool_paging(Adapter adapter) {
+    DeviceOptions opts;
+    opts.staging_ring_bytes = 1024ULL * 1024ULL;
+    opts.heap_chunk_bytes = 4ULL * 1024ULL * 1024ULL;
+    Device dev(adapter, opts);
+
+    constexpr std::uint32_t count = 300U;
+    auto target = dev.create_rgba8_texture(8U, 8U, TextureUsage::RenderTarget);
+    std::vector<std::byte> pixel(8U * 8U * 4U, std::byte{0x20});
+    for (std::size_t p = 0; p < pixel.size(); p += 4U) {
+        pixel[p + 3] = std::byte{255};
+    }
+
+    std::vector<Device::Texture2D> textures;
+    textures.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        textures.push_back(
+            dev.create_texture2d(8U, 8U, TextureFormat::Rgba8Unorm, TextureUsage::Sampled, 1U));
+        dev.upload(textures.back(), pixel);
+        dev.blit(textures.back(), target);
+    }
+    auto stats = dev.memory_stats();
+    require(stats.descriptor_pool_live == count,
+            "Every live sampled texture must hold exactly one descriptor");
+    require(stats.descriptor_pool_pages >= 2U,
+            "More live descriptors than a page must create additional pages");
+    require(stats.descriptor_pool_capacity >= count,
+            "Reported capacity must cover the live descriptors");
+    require(stats.descriptor_pool_peak >= count, "Peak must reach the live descriptor count");
+
+    textures.erase(textures.begin(), textures.begin() + count / 2U);
+    dev.wait_idle();
+    const auto pages_after_release = dev.memory_stats().descriptor_pool_pages;
+    for (std::uint32_t i = 0; i < count / 2U; ++i) {
+        textures.push_back(
+            dev.create_texture2d(8U, 8U, TextureFormat::Rgba8Unorm, TextureUsage::Sampled, 1U));
+        dev.upload(textures.back(), pixel);
+        dev.blit(textures.back(), target);
+    }
+    stats = dev.memory_stats();
+    require(stats.descriptor_pool_live == count,
+            "The refilled pool must hold exactly the live descriptors");
+    require(stats.descriptor_pool_pages == pages_after_release,
+            "Recycling released descriptor pages must not create more pages");
+    require(stats.descriptor_pool_reuses > 0ULL, "Released descriptor slots must be reused");
+    require(dev.readback(target, 0U) == pixel, "Paged descriptor draws must still render correctly");
+}
+
 void test_budget_driven_mip_eviction(Adapter adapter) {
     DeviceOptions opts;
     opts.staging_ring_bytes = 256ULL * 1024ULL;
@@ -1151,6 +1284,8 @@ int main(int argc, char** argv) {
         test_empty_chunk_reclamation_after_gpu_work(adapter);
         test_mip_eviction_reclaims_memory(adapter);
         test_async_texture_streaming(adapter);
+        test_streaming_preflight(adapter);
+        test_descriptor_pool_paging(adapter);
         test_budget_driven_mip_eviction(adapter);
         test_performance_monitoring(adapter);
         test_descriptor_pool_rebinding(adapter);

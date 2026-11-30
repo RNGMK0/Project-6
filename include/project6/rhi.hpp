@@ -104,6 +104,8 @@ struct MemoryStats {
     std::size_t descriptor_pool_capacity = 0;
     std::size_t descriptor_pool_live = 0;
     std::size_t descriptor_pool_peak = 0;
+    std::size_t descriptor_pool_pages = 0;
+    std::uint64_t descriptor_pool_reuses = 0;
     std::uint64_t descriptor_updates = 0;
     std::uint64_t descriptor_reuses = 0;
     std::uint64_t descriptor_releases = 0;

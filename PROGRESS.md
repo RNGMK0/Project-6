@@ -234,6 +234,18 @@ hardware.
     `Device::pipeline_cache_stats()` reports status/key/hits/misses/rebuilds. Covered by
     `rhi.pipeline_cache` and a five-device persist/recreate/hit/corrupt/truncate sequence in
     `rhi.warp.correctness`.
+  - **Streaming preflight and batched copies**: `stream_texture_mips` validates the whole batch
+    (range, tight packing, duplicate mips) before any promotion, barrier or submission, so rejected
+    input produces no promotion, no COPY work, no counter movement and no heap change. Tail-only
+    batches never promote the evicted head resource. Accepted copies are recorded into one staging
+    slice, one COPY command list and one fence (one submission for an N-mip batch, vs one per mip),
+    and every target stays alive in the copy slot until that fence completes. Mip content validity is
+    tracked explicitly and cleared on eviction/promotion, so a blit advances past a mip without
+    contents instead of sampling uninitialized or freed memory.
+  - **Descriptor lifetime**: exact-extent lease validation rejects interior/shorter/longer leases, and
+    the descriptor pool is paged (256 entries per page, on demand up to 16 pages) so more than 256
+    simultaneous live sampled textures work, with recycled pages and `descriptor_pool_reuses`
+    accounting. 300-live-texture coverage lives in `test_descriptor_pool_paging`.
   - **Residency policy and monitoring**: `trim_vram_to_budget` evicts unpinned streaming textures'
     high-resolution mips by LRU until live usage is at or below 85% of the budget, then falls back to
     the whole-heap trim; capacity is deliberately not the metric. `Device::performance_snapshot()`
@@ -246,7 +258,8 @@ hardware.
     mirror of GPU-local memory and no fabricated CPU-side GPU addresses.
   - **Verification**: from-scratch clean `/W4 /WX /EHsc /GR` Release build; `ctest -C Release`
     **18/18** on WARP with the new `rhi.heap_allocator`, `rhi.descriptor_allocator` and
-    `rhi.pipeline_cache` cases and the extended memory-manager/correctness tests;
+    `rhi.pipeline_cache` cases and the extended memory-manager/correctness tests (streaming
+    preflight, descriptor paging, XMem and residency cases included);
     `rhi_memory_manager_test --hardware
     --validate` and `p6_scarlett_abi_test --hardware --validate` passed on the RTX 3050 Laptop with
     GPU-based validation. No new timing measurements were taken on this branch, so no speedup is

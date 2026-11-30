@@ -278,6 +278,52 @@ pipeline is prepared, i.e. on the first blit or export, not eagerly at device co
 processes writing the same path race on the replace: the envelope validation guarantees one valid
 file, but libraries are not merged.
 
+### M11 — Native resource correctness — PARTIAL (verified slice)
+
+Landed and regression-tested in this pass:
+
+- `stream_texture_mips` preflights the whole batch before any side effect. A mis-sized, out-of-range,
+  duplicate or valid-then-invalid batch raises without promoting an evicted resource, submitting a
+  COPY command list, changing `streamed_mip_count`/`streamed_bytes` or touching the heap. A
+  tail-only batch on an evicted texture copies into the always-resident tail and does not promote;
+  a head batch promotes exactly once and submits once for all its mips.
+- Mip content validity is explicit (`mip_valid`, cleared on eviction and promotion, set by upload and
+  stream). A blit of a streaming texture never samples a mip whose contents were never provided: it
+  advances to the next mip with content and counts the clamp.
+- `DescriptorAllocator::is_live` now checks the exact allocation extent (start index and count per
+  slot), so interior, shorter and longer leases with a valid generation are rejected and cannot free
+  part of a live range. Test `test_exact_extent_leases`.
+- The descriptor pool is paged: 256-entry CPU-visible pages created on demand up to 16 pages, with
+  per-page first-fit allocation and recycling. `test_descriptor_pool_paging` holds 300 live sampled
+  textures (two pages), releases half, drains and refills to 300 with no extra pages and proven slot
+  reuse (`descriptor_pool_reuses`), still rendering byte-exact output.
+
+Code: `src/d3d12_device.cpp`, `src/d3d12_descriptor_pool.{hpp,cpp}`,
+`include/project6/descriptor_allocator.hpp`, `src/descriptor_allocator.cpp`, `include/project6/rhi.hpp`,
+`tests/descriptor_allocator.cpp`, `tests/memory_manager.cpp`.
+Verified: clean `/W4 /WX /EHsc /GR` build, `ctest -C Release` 18/18 on WARP,
+`rhi_correctness_test --warp --validate`; under the shared GPU lease
+`rhi_memory_manager_test --hardware --validate --soak 10` (2,309 validated cycles),
+`rhi_correctness_test --hardware --validate` and `rhi_blit_stress --hardware 3 4` passed.
+
+Still open in M11: cross-queue subresource state matrix, stale handles after device recreation, odd
+and block-compressed edge mips, legal typeless views, placed RT/DS initialization, XMem
+scatter rollback under injected allocation failure, and the Scarlett bridge concurrency boundary.
+
+### M10 — Command submission optimization — PARTIAL (verified slice)
+
+`stream_texture_mips` now records every validated mip copy into one staging slice, one COPY command
+list and one fence (`submit_async_copy_batch`), and reuses the existing COPY slot/backpressure path.
+Transition barriers for the batch are submitted once before it. Test `test_streaming_preflight`
+asserts that a two-mip head batch and a one-mip tail-only batch each add exactly one
+`copy_queue_submissions`, against one submission per mip in the previous implementation (a three-mip
+batch therefore drops from three submissions to one on the same workload). Upload order, per-mip
+fences and the returned fence are unchanged.
+
+Still open in M10: measure CPU submission time and allocator waits with M14 counters, remove the
+global drains in `evict_streaming_head` and budget trimming in favour of targeted last-use fences,
+bounded backpressure/peak temporary allocation for large batches, and device-loss follow-through.
+
 ### M14 — Performance monitoring — DONE (verified)
 
 `Device::performance_snapshot()` reports deltas since the previous call: frame index and frames since
@@ -348,9 +394,9 @@ Codex's worktree.
 | `a04b71e` | M16 bounded soak | 4,780 WARP cycles / 5 s, 6,824 hardware cycles / 30 s with validation |
 | `5eaa9a2` | M8 native descriptor management | ctest 17/17, hardware memory manager `--validate`, 2,474 validated soak cycles / 10 s, correctness + blit stress |
 
-**Next actionable milestone: M10 (command submission optimization).** M10–M11 already have shipped
-foundations recorded in `PROGRESS.md` but were not reworked in this mission; M12, M13 and M17 are not
-started; M15 is blocked on reference data.
+**Next actionable milestone: M10/M11 remainder (targeted retirement instead of global drains; the
+resource-correctness matrix), then M17 measurements.** M12, M13 and the M15 tooling are independent
+and can be interleaved; M15's actual comparison stays blocked on reference data.
 
 ## Conventions
 

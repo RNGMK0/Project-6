@@ -13,6 +13,8 @@ DescriptorAllocator::DescriptorAllocator(std::uint32_t capacity) : capacity_(cap
     free_.push_back(Range{0U, capacity});
     live_.assign(capacity, 0U);
     generation_.assign(capacity, 0U);
+    allocation_start_.assign(capacity, 0U);
+    allocation_count_.assign(capacity, 0U);
 }
 
 std::optional<DescriptorLease> DescriptorAllocator::try_allocate(std::uint32_t count,
@@ -29,6 +31,8 @@ std::optional<DescriptorLease> DescriptorAllocator::try_allocate(std::uint32_t c
         const auto generation = generation_[index];
         for (std::uint32_t i = 0; i < count; ++i) {
             live_[index + i] = 1U;
+            allocation_start_[index + i] = index;
+            allocation_count_[index + i] = count;
         }
         if (generation > 0U) {
             ++reuses_;
@@ -87,7 +91,8 @@ bool DescriptorAllocator::is_live(DescriptorLease lease) const noexcept {
         return false;
     }
     for (std::uint32_t i = 0; i < lease.count; ++i) {
-        if (live_[lease.index + i] == 0U) {
+        if (live_[lease.index + i] == 0U || allocation_start_[lease.index + i] != lease.index ||
+            allocation_count_[lease.index + i] != lease.count) {
             return false;
         }
     }

@@ -71,6 +71,10 @@ private:
     std::vector<Deferred> deferred_;
     std::vector<std::uint8_t> live_;
     std::vector<std::uint32_t> generation_;
+    // Exact extent of the allocation covering each slot, so a lease with the right generation but a
+    // shifted start or a shorter/longer count is rejected instead of freeing part of a live range.
+    std::vector<std::uint32_t> allocation_start_;
+    std::vector<std::uint32_t> allocation_count_;
     std::uint32_t live_count_ = 0;
     std::uint32_t peak_live_ = 0;
     std::uint64_t allocations_ = 0;

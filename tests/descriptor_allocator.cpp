@@ -51,6 +51,40 @@ void test_first_fit_and_deterministic_reuse() {
     require(threw, "releasing a stale lease must be rejected");
 }
 
+void test_exact_extent_leases() {
+    DescriptorAllocator alloc(16);
+    const auto range = alloc.try_allocate(4U, 0ULL);
+    require(range.has_value() && range->index == 0U && range->count == 4U, "range allocation");
+
+    // Interior start, shorter count and longer count all describe allocations that never existed,
+    // even though the generation value belongs to this live range.
+    require(!alloc.is_live(DescriptorLease{1U, 1U, range->generation}),
+            "an interior lease must not validate");
+    require(!alloc.is_live(DescriptorLease{0U, 2U, range->generation}),
+            "a shorter lease must not validate");
+    require(!alloc.is_live(DescriptorLease{0U, 5U, range->generation}),
+            "a longer lease must not validate");
+    bool threw = false;
+    try {
+        alloc.release(DescriptorLease{1U, 1U, range->generation}, 0ULL);
+    } catch (const std::logic_error&) {
+        threw = true;
+    }
+    require(threw, "releasing an interior lease must be rejected");
+    require(alloc.live_count() == 4U && alloc.free_count() == 12U,
+            "rejected leases must not change the allocator state");
+    require(alloc.is_live(*range), "the real lease must still validate");
+
+    // A second allocation from a different range is equally exact.
+    const auto second = alloc.try_allocate(2U, 0ULL);
+    require(second.has_value(), "second range allocation");
+    require(!alloc.is_live(DescriptorLease{second->index + 1U, 1U, second->generation}),
+            "an interior lease in another range must not validate");
+    alloc.release(*range, 0ULL);
+    alloc.release(*second, 0ULL);
+    require(alloc.retire(0ULL) == 2U && alloc.live_count() == 0U, "both ranges must retire");
+}
+
 void test_coalescing_and_exhaustion() {
     DescriptorAllocator alloc(8);
     const auto a = alloc.try_allocate(2U, 0ULL);
@@ -107,6 +141,7 @@ void test_bounds_and_fence_order() {
 int main() {
     try {
         test_first_fit_and_deterministic_reuse();
+        test_exact_extent_leases();
         test_coalescing_and_exhaustion();
         test_bounds_and_fence_order();
     } catch (const std::exception& err) {
