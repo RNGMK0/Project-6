@@ -41,6 +41,10 @@ void verify_rejected_hosts(const wchar_t* self) {
     require(p6_rage_begin_buffer_retirement_v1(nullptr, nullptr, nullptr, &invocation) ==
                 BufferProbeStatus::InvalidArgument && invocation == 0,
             "Accepted a buffer retirement without a registered session");
+    invocation = 1;
+    require(p6_rage_begin_present_v1(nullptr, nullptr, nullptr, 1, nullptr, nullptr, &invocation) ==
+                PresentProbeStatus::InvalidArgument && invocation == 0,
+            "Accepted a present observation without a registered session");
 }
 
 template <typename T>
@@ -272,6 +276,116 @@ void verify_buffer_retirement(const PassiveSession* session, const PassiveSessio
     std::cout << "Verified four paired grcBuffer retirement sites with authored metadata\n";
 }
 
+void verify_present_observation(const PassiveSession* session, const PassiveSession* other_session,
+                                const std::byte* base) {
+    const auto* return_address = base + 0x24824c7;
+    constexpr std::uint64_t frame = 0x123456789abcdef0ull;
+    constexpr std::int32_t failure = -1;
+    const std::uint64_t queue = 0; // Identity only. The observer does not dereference it.
+    std::uint64_t resource = 1; // A non-null marker. The resource object is never read.
+    const auto resources = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&resource));
+    const auto unavailable = std::numeric_limits<std::uintptr_t>::max() - 4;
+    std::vector<std::byte> plane(0x48);
+    std::vector<std::byte> params(0x20);
+    set(plane, 0x00, frame);
+    set(plane, 0x08, std::uint32_t{1});
+    set(plane, 0x10, resources);
+    set(plane, 0x28, std::uint32_t{3});
+    set(params, 0x18, std::uint32_t{1});
+    const auto begin = [&](std::uint64_t& token, std::uint32_t planes = 1) {
+        return p6_rage_begin_present_v1(session, return_address, &queue, planes, plane.data(), params.data(), &token);
+    };
+    const auto finish = [&](std::uint64_t token, std::int32_t result, PresentObservation& output) {
+        return p6_rage_finish_present_v1(session, return_address, token, result, &output);
+    };
+
+    std::uint64_t invocation = 1;
+    require(p6_rage_begin_present_v1(session, return_address - 1, &queue, 1, plane.data(), params.data(),
+                                     &invocation) == PresentProbeStatus::UnrecognizedReturnAddress && invocation == 0,
+            "Accepted an unrelated present return address");
+    require(begin(invocation, 0) == PresentProbeStatus::InvocationShapeMismatch && invocation == 0 &&
+                begin(invocation, 2) == PresentProbeStatus::InvocationShapeMismatch && invocation == 0,
+            "Accepted a null-display or multi-plane call in the single-plane observer");
+    set(plane, 0x08, std::uint32_t{2});
+    require(begin(invocation) == PresentProbeStatus::InvocationShapeMismatch && invocation == 0,
+            "Accepted a multi-resource present plane");
+    set(plane, 0x08, std::uint32_t{1});
+    set(plane, 0x10, static_cast<std::uint64_t>(unavailable));
+    require(begin(invocation) == PresentProbeStatus::SnapshotUnavailable && invocation == 0,
+            "Accepted an inaccessible present resources array");
+    set(plane, 0x10, resources);
+    resource = 0;
+    require(begin(invocation) == PresentProbeStatus::InvocationShapeMismatch && invocation == 0,
+            "Accepted a null resource");
+    resource = 1;
+    set(params, 0x18, std::uint32_t{2});
+    require(begin(invocation) == PresentProbeStatus::InvocationShapeMismatch && invocation == 0,
+            "Accepted a present option outside the build-locked caller's range");
+    set(params, 0x18, std::uint32_t{1});
+
+    const auto before_plane = plane;
+    const auto before_params = params;
+    require(begin(invocation) == PresentProbeStatus::Accepted && invocation != 0 &&
+                plane == before_plane && params == before_params && resource == 1,
+            "Rejected or changed a valid entry snapshot");
+    std::uint64_t duplicate = 1;
+    require(begin(duplicate) == PresentProbeStatus::InvocationPending && duplicate == 0,
+            "Replaced a pending present observation");
+
+    PresentObservation observation{};
+    observation.frame_token = 1;
+    require(p6_rage_finish_present_v1(other_session, return_address, invocation, failure, &observation) ==
+                PresentProbeStatus::InvocationMismatch && observation.frame_token == 0,
+            "A different session consumed a pending present");
+    PresentProbeStatus alternate = PresentProbeStatus::Accepted;
+    std::thread other_thread([&] {
+        PresentObservation output{};
+        alternate = finish(invocation, failure, output);
+    });
+    other_thread.join();
+    require(alternate == PresentProbeStatus::InvocationMismatch,
+            "A different thread consumed a pending present");
+    require(p6_rage_finish_present_v1(session, return_address - 1, invocation, failure, &observation) ==
+                PresentProbeStatus::UnrecognizedReturnAddress && observation.frame_token == 0,
+            "A different return site consumed a pending present");
+
+    set(plane, 0x00, std::uint64_t{0});
+    set(plane, 0x10, std::uint64_t{0});
+    set(params, 0x18, std::uint32_t{0});
+    require(finish(invocation, failure, observation) == PresentProbeStatus::Accepted &&
+                observation.call_rva == 0x24824c1 && observation.frame_token == frame &&
+                observation.plane_count == 1 && observation.resource_count == 1 &&
+                observation.color_space == 3 && observation.present_flags == 1 &&
+                observation.original_hresult == failure,
+            "Failed HRESULT or entry metadata changed at return");
+    require(finish(invocation, 0, observation) == PresentProbeStatus::InvocationMismatch && observation.call_rva == 0,
+            "Consumed the present return twice or left stale output");
+
+    plane = before_plane;
+    params = before_params;
+    require(begin(invocation) == PresentProbeStatus::Accepted &&
+                p6_rage_cancel_present_v1(session, invocation) == PresentProbeStatus::Accepted &&
+                finish(invocation, 0, observation) == PresentProbeStatus::InvocationMismatch,
+            "Cancelling a present left a consumable invocation");
+    require(begin(invocation) == PresentProbeStatus::Accepted, "Could not begin a code authentication test");
+    // Protect only the test's non-executing view. The file is opened read-only.
+    auto* call_address = const_cast<std::byte*>(base) + 0x24824c1;
+    DWORD original_protection = 0;
+    require(VirtualProtect(call_address, 1, PAGE_NOACCESS, &original_protection) != 0,
+            "Could not make the test instruction unreadable");
+    const auto unavailable_status = finish(invocation, 0, observation);
+    DWORD unused = 0;
+    const auto restored = VirtualProtect(call_address, 1, original_protection, &unused);
+    require(restored != 0 && unavailable_status == PresentProbeStatus::SiteUnavailable && observation.call_rva == 0 &&
+                finish(invocation, 0, observation) == PresentProbeStatus::InvocationMismatch,
+            "An unreadable call site produced or retained a present observation");
+    require(begin(invocation) == PresentProbeStatus::Accepted &&
+                finish(invocation, 0, observation) == PresentProbeStatus::Accepted &&
+                observation.original_hresult == 0,
+            "Could not observe a successful present after restoring the view");
+    std::cout << "Verified paired PresentX observations with authored single-plane metadata\n";
+}
+
 void verify_mapped_session(const wchar_t* path) {
     const auto raw = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     require(raw != INVALID_HANDLE_VALUE, "Could not open the local title for read-only observation testing");
@@ -334,6 +448,7 @@ void verify_mapped_session(const wchar_t* path) {
     verify_buffer_observation(session, other_session, base);
     verify_buffer_retirement(session, other_session, base);
     verify_buffer_routing(*session, base);
+    verify_present_observation(session, other_session, base);
 }
 
 } // namespace

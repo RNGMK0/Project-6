@@ -74,6 +74,11 @@ hardware.
   without execution and authored buffer metadata and contents. All 20 strict
   CTests passed. Live acceptance still needs an authorized host event and a
   genuine game-generated frame.
+- The passive single-plane `PresentX` callback pairs original frame metadata
+  with the signed HRESULT at a verified submit-worker call. The exact
+  non-executing image fixture exercised valid, rejected, cancelled, and failed
+  invocations. Queue submission, fence completion and scanout are separate
+  events and remain unverified in the live title.
 
 ## Verified baseline
 

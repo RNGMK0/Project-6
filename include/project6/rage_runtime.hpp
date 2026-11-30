@@ -125,6 +125,28 @@ struct BufferRetirement {
     std::uint8_t owns_backing;
 };
 
+enum class PresentProbeStatus : std::uint32_t {
+    Accepted,
+    InvalidArgument,
+    UnrecognizedReturnAddress,
+    SiteUnavailable,
+    SnapshotUnavailable,
+    InvocationShapeMismatch,
+    InvocationPending,
+    InvocationMismatch,
+    InvocationUnavailable,
+};
+
+struct PresentObservation {
+    std::uint64_t frame_token;
+    std::uint32_t call_rva;
+    std::uint32_t plane_count;
+    std::uint32_t resource_count;
+    std::uint32_t color_space;
+    std::uint32_t present_flags;
+    std::int32_t original_hresult;
+};
+
 // The v1 exports write a report owned by the caller. Call outside loader callbacks.
 // File mode reads the exact-build image. Process mode additionally checks the
 // mapped main executable. Neither mode installs hooks or creates D3D objects.
@@ -176,6 +198,23 @@ extern "C" P6_RAGE_RUNTIME_API BufferProbeStatus p6_rage_finish_buffer_retiremen
     const PassiveSession* session, const void* original_return_address, const void* buffer,
     std::uint64_t invocation, BufferRetirement* retirement) noexcept;
 extern "C" P6_RAGE_RUNTIME_API BufferProbeStatus p6_rage_cancel_buffer_retirement_v1(
+    const PassiveSession* session, std::uint64_t invocation) noexcept;
+
+// Capture the original RCX, EDX, R8 and R9 at the verified PresentX call.
+// The input snapshots and their pointer arrays need to stay readable only until
+// begin returns. The observer reads one plane with one resource. It does not
+// dereference the queue or resource objects or retain their addresses.
+// Finish on the same thread before the caller resumes and supply the original
+// EAX as a signed HRESULT. Finish or cancel pending calls before closing the
+// session. An accepted observation may contain a failed original HRESULT.
+extern "C" P6_RAGE_RUNTIME_API PresentProbeStatus p6_rage_begin_present_v1(
+    const PassiveSession* session, const void* original_return_address, const void* queue,
+    std::uint32_t plane_count, const void* plane_parameters, const void* present_parameters,
+    std::uint64_t* invocation) noexcept;
+extern "C" P6_RAGE_RUNTIME_API PresentProbeStatus p6_rage_finish_present_v1(
+    const PassiveSession* session, const void* original_return_address, std::uint64_t invocation,
+    std::int32_t original_hresult, PresentObservation* observation) noexcept;
+extern "C" P6_RAGE_RUNTIME_API PresentProbeStatus p6_rage_cancel_present_v1(
     const PassiveSession* session, std::uint64_t invocation) noexcept;
 
 } // namespace project6::rage_runtime

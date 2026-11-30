@@ -49,6 +49,24 @@ constexpr std::uint16_t buffer_stride_mask = 0x0fff;
 constexpr std::uint16_t buffer_cbv_bit = 0x04;
 constexpr std::uint16_t buffer_owns_backing_bit = 0x04;
 
+constexpr std::uint32_t present_setup = 0x24824a6;
+constexpr std::uint32_t present_call = 0x24824c1;
+constexpr std::uint32_t present_return = 0x24824c7;
+// call [rax+0x100]; mov ecx,eax
+constexpr std::array present_instructions{
+    std::byte{0xff}, std::byte{0x90}, std::byte{0x00}, std::byte{0x01},
+    std::byte{0x00}, std::byte{0x00}, std::byte{0x89}, std::byte{0xc1},
+};
+constexpr auto present_setup_size = present_call - present_setup + present_instructions.size();
+
+struct PendingPresent {
+    std::uint64_t session_identity;
+    std::uint64_t invocation;
+    PresentObservation capture;
+};
+
+thread_local PendingPresent pending_present{};
+
 struct PendingBuffer {
     std::uint64_t session_identity;
     std::uint64_t invocation;
@@ -332,6 +350,22 @@ ProbeStatus probe(const wchar_t* path, const void* module, bool map_image, Probe
     const auto retirement_thunk_status = check_transfer(buffer_retirement_thunk, buffer_retirement_target,
                                                         std::byte{0xe9});
     if (retirement_thunk_status != ProbeStatus::Verified) return retirement_thunk_status;
+    const auto present = image.backed(present_setup, static_cast<std::uint32_t>(present_setup_size),
+                                      IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE);
+    if (present.size() != present_setup_size ||
+        std::memcmp(present.data() + (present_call - present_setup), present_instructions.data(),
+                    present_instructions.size()) != 0) {
+        report.failed_rva = present_call;
+        return ProbeStatus::BoundaryMismatch;
+    }
+    if (module) {
+        std::array<std::byte, present_setup_size> loaded{};
+        if (!read_mapped(module, present_setup, loaded) ||
+            std::memcmp(loaded.data(), present.data(), present.size()) != 0) {
+            report.failed_rva = present_call;
+            return ProbeStatus::LoadedImageMismatch;
+        }
+    }
     for (const auto rva : globals) {
         IMAGE_SECTION_HEADER section{};
         if (!image.section(rva, sizeof(std::uint64_t), IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE, section)) {
@@ -341,6 +375,51 @@ ProbeStatus probe(const wchar_t* path, const void* module, bool map_image, Probe
         ++report.renderer_globals;
     }
     return ProbeStatus::Verified;
+}
+
+bool matches_present_return(const PassiveSession& session, const void* return_address) noexcept {
+    const auto base = reinterpret_cast<std::uintptr_t>(session.image_base);
+    const auto address = reinterpret_cast<std::uintptr_t>(return_address);
+    return address >= base && address - base == present_return;
+}
+
+bool matches_present_instructions(const PassiveSession& session) noexcept {
+    std::array<std::byte, present_instructions.size()> loaded{};
+    return read_mapped(session.image_base, present_call, loaded) && loaded == present_instructions;
+}
+
+bool matches_pending_present(const PassiveSession& session, std::uint64_t invocation) noexcept {
+    return invocation != 0 && pending_present.invocation == invocation &&
+           pending_present.session_identity == session.identity;
+}
+
+PresentProbeStatus read_present_entry(const void* plane_parameters, const void* present_parameters,
+                                      PresentObservation& observation) noexcept {
+    constexpr std::size_t color_space_offset = 0x28;
+    std::array<std::byte, color_space_offset + sizeof(std::uint32_t)> plane{};
+    std::array<std::byte, sizeof(std::uint32_t)> flags{};
+    if (!read_mapped(plane_parameters, 0, plane) || !read_mapped(present_parameters, 0x18, flags)) {
+        return PresentProbeStatus::SnapshotUnavailable;
+    }
+
+    std::uint64_t resources = 0;
+    read(plane, 0, observation.frame_token);
+    read(plane, 0x08, observation.resource_count);
+    read(plane, 0x10, resources);
+    read(plane, color_space_offset, observation.color_space);
+    read(flags, 0, observation.present_flags);
+    if (observation.resource_count != 1 || observation.present_flags > 1 ||
+        resources == 0 || resources > std::numeric_limits<std::uintptr_t>::max()) {
+        return PresentProbeStatus::InvocationShapeMismatch;
+    }
+
+    std::array<std::byte, sizeof(std::uint64_t)> resource{};
+    if (!read_mapped(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(resources)), 0, resource)) {
+        return PresentProbeStatus::SnapshotUnavailable;
+    }
+    std::uint64_t present_resource = 0;
+    read(resource, 0, present_resource);
+    return present_resource != 0 ? PresentProbeStatus::Accepted : PresentProbeStatus::InvocationShapeMismatch;
 }
 
 bool read_draw_context(const void* context, DrawObservation& out) noexcept {
@@ -533,6 +612,7 @@ ProbeStatus p6_rage_open_passive_session_v1(const wchar_t* path, const void* map
 }
 
 void p6_rage_close_passive_session_v1(PassiveSession* session) noexcept {
+    if (session && pending_present.session_identity == session->identity) pending_present = {};
     if (session && pending_buffer.session_identity == session->identity) pending_buffer = {};
     if (session && pending_retirement.session_identity == session->identity) pending_retirement = {};
     delete session;
@@ -657,6 +737,56 @@ BufferProbeStatus p6_rage_cancel_buffer_retirement_v1(const PassiveSession* sess
     if (!matches_invocation(pending_retirement, *session, invocation)) return BufferProbeStatus::InvocationMismatch;
     pending_retirement = {};
     return BufferProbeStatus::Accepted;
+}
+
+PresentProbeStatus p6_rage_begin_present_v1(const PassiveSession* session, const void* original_return_address,
+                                            const void* queue, std::uint32_t plane_count,
+                                            const void* plane_parameters, const void* present_parameters,
+                                            std::uint64_t* invocation) noexcept {
+    if (!invocation) return PresentProbeStatus::InvalidArgument;
+    *invocation = 0;
+    if (!session || !original_return_address || !queue) return PresentProbeStatus::InvalidArgument;
+    if (!matches_present_return(*session, original_return_address)) return PresentProbeStatus::UnrecognizedReturnAddress;
+    if (pending_present.invocation != 0) return PresentProbeStatus::InvocationPending;
+    if (plane_count != 1) return PresentProbeStatus::InvocationShapeMismatch;
+    if (!plane_parameters || !present_parameters) return PresentProbeStatus::InvalidArgument;
+    if (!matches_present_instructions(*session)) return PresentProbeStatus::SiteUnavailable;
+
+    PendingPresent event{};
+    const auto status = read_present_entry(plane_parameters, present_parameters, event.capture);
+    if (status != PresentProbeStatus::Accepted) return status;
+    event.invocation = issue_identity();
+    if (event.invocation == 0) return PresentProbeStatus::InvocationUnavailable;
+    event.session_identity = session->identity;
+    event.capture.call_rva = present_call;
+    event.capture.plane_count = plane_count;
+    pending_present = event;
+    *invocation = event.invocation;
+    return PresentProbeStatus::Accepted;
+}
+
+PresentProbeStatus p6_rage_finish_present_v1(const PassiveSession* session, const void* original_return_address,
+                                             std::uint64_t invocation, std::int32_t original_hresult,
+                                             PresentObservation* observation) noexcept {
+    if (!observation) return PresentProbeStatus::InvalidArgument;
+    *observation = {};
+    if (!session || !original_return_address) return PresentProbeStatus::InvalidArgument;
+    if (!matches_present_return(*session, original_return_address)) return PresentProbeStatus::UnrecognizedReturnAddress;
+    if (!matches_pending_present(*session, invocation)) return PresentProbeStatus::InvocationMismatch;
+
+    auto capture = pending_present.capture;
+    pending_present = {};
+    if (!matches_present_instructions(*session)) return PresentProbeStatus::SiteUnavailable;
+    capture.original_hresult = original_hresult;
+    *observation = capture;
+    return PresentProbeStatus::Accepted;
+}
+
+PresentProbeStatus p6_rage_cancel_present_v1(const PassiveSession* session, std::uint64_t invocation) noexcept {
+    if (!session) return PresentProbeStatus::InvalidArgument;
+    if (!matches_pending_present(*session, invocation)) return PresentProbeStatus::InvocationMismatch;
+    pending_present = {};
+    return PresentProbeStatus::Accepted;
 }
 
 } // namespace project6::rage_runtime

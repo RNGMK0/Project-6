@@ -121,3 +121,27 @@ Texture creation can return success while adopting a preexisting resource or
 publishing backing without a resource. Capture the branch, observed resource,
 and backing bounds before routing the event into the bridge. Use a single-layer,
 single-sampled 2D texture before adding more complex resource types.
+
+## Present worker observation
+
+The worker at `0x2481e90` passes its queue in RCX, plane count in EDX, stack
+plane array in R8 and outer parameters in R9 to `PresentX` at `0x24824c1`.
+The signed HRESULT is consumed at `0x24824c7`. Its plane builder uses the
+active frame token at `0x75e0e88` and borrows the resource array from its
+opcode record. The first observer accepts one plane with one resource.
+
+`p6_rage_begin_present_v1` copies the frame token, color space and flags before
+the call. `p6_rage_finish_present_v1` pairs the original signed HRESULT with
+that snapshot on the same thread. The exact image's call setup and return
+consumer are verified, and the borrowed object is left untouched. A positive
+or zero HRESULT alone does not show that the frame reached scanout.
+
+The worker's `ExecuteCommandLists2X` call at `0x24821dd` also carries the
+frame token. Its optional fence signal at `0x2482608` is a separate event.
+Join those events by observed queue lifetimes and ordering before attributing
+GPU completion or display updates to a frame.
+
+Historical VIctory `run-28dd71e7` records frame 4 entering its present wrapper
+and saving a capture. The runtime observer is verified with authored metadata
+and the exact non-executing image mapping. Live Project 6 events require an
+authorized running host.
