@@ -43,12 +43,16 @@ Review the latest shared backend branches before each integration round.
   across retirement. The paired passive buffer callback classifies success,
   backing-only and failure with the original `AL` and typed metadata. It passed
   with authored objects and the exact title mapped without execution.
+- The opt-in buffer route passes the verified create and release callbacks to
+  `ScarlettRhiBridge`. The exact image probe now matches 21 entry prefixes and
+  four release sites. WARP verified byte-exact buffer upload and readback,
+  same-address reuse, and fence-gated retirement with authored callbacks.
 
 ## Prioritized backlog
 
 1. Capture a typed engine-originated event from a licensing-preserving offline
-   host. Pair a successful buffer lifetime with a native bridge resource when
-   its backing extent, object identity and destruction boundary are verified.
+   host. Use the opt-in buffer route to verify one live creation, byte transfer,
+   and release through the native D3D12 resource lifetime.
 2. Capture the recorded UInt32 pipeline's original vertex bytes and draw range.
    Use the paired WARP and RTX readbacks as the regression baseline.
 3. Verify the renderer's initialization, command submission and presentation
@@ -59,5 +63,5 @@ Review the latest shared backend branches before each integration round.
 
 Historical VIctory logs establish reference behavior. Inspected local
 launchers register a synthetic active-license provider. A fresh title
-session needs an entitlement-preserving offline host. Production resource
-routing, general shader lowering and the first genuine title frame remain open.
+session needs an entitlement-preserving offline host. Live resource routing,
+general shader lowering and the first genuine title frame remain open.

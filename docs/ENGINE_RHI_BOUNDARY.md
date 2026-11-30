@@ -81,7 +81,8 @@ Observed RAGE `.rdata` vtables (`0x61e0340..0x61e0780` and `0x61ecc80..0x61ed050
 ### 2.4 Resource Creation & Destruction
 - **Buffers**: `0x4ec5430 -> 0x4ec54f0 -> 0x006dc20` (`buffer_create`):
   - Computes byte size `(word[rcx+0xC] & 0xFFF) * dword[rcx+8]` (aligned to 16 bytes for CB/structured flags `[rcx+0xE] & 7`).
-  - Allocates backing memory via `0x2474690` when `[rcx+0x10]` bit `0x4` isn't pre-supplied (`rdx+0x10`), copies initial data (`memcpy`), and calls `ID3D12Device11::CreatePlacedResourceX1` (`+0x428` on `0x75DF048`) storing `ID3D12Resource*` at `[buf+0x20]`.
+  - Uses supplied backing at `init+0x10` or allocates backing via `0x2474690`. Ownership is recorded at `[buf+0x10]` bit `0x04`. When placement is requested, `ID3D12Device11::CreatePlacedResourceX1` (`+0x428` on `0x75DF048`) stores the resource at `[buf+0x20]`.
+  - Usage zero can reach the ordinary placement path when the 1-based tracker slot at `buf+0x12` is in range. The actual post-call resource pointer establishes which branch completed.
   - If constant buffer (`bpl & 4`), creates CBV via `ID3D12Device::CreateConstantBufferView` (`+0x88`) or inline Xbox CBV descriptor (`[buf+0x38]`).
 - **Textures**: `0x325090` (`grcTexture` ctor), `0x34beb0`, `0x131a270` -> `0x193de10` (`tex_create`, `1481` B):
   - **Path A (Pre-tiled / Streaming)**: When `[tex+0x44] & 0x10` is set, calls `0x0c4b010` + `0x0abfad0` to assemble a `D3D12_RESOURCE_DESC1`, allocates GPU memory via `XMemVirtualAlloc` (`0x2474690` / fallback) if needed, and places via `CreatePlacedResourceX1` (`+0x428`) with `InitialLayout = 6` (`D3D12_BARRIER_LAYOUT_SHADER_RESOURCE`).

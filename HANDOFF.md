@@ -9,8 +9,8 @@ extending the runtime adapter or D3D12 backend.
 `D:\Project 6\rhi-integration` tracks `rage-native-integration` from
 `origin/rhi-replacement` at `259699f`. `D:\Project 6\rhi` is Freebuff's
 worktree. The integration runtime's passive probe now verifies the title's
-file identity, 20 x64 entry ranges, and eight renderer storage locations.
-All 20 entry prefixes matched in a non-executing Windows image mapping.
+file identity, 21 x64 entry ranges, and eight renderer storage locations.
+All 21 entry prefixes matched in a non-executing Windows image mapping.
 The probe and corrections to the `RenderCtx` contract are documented in
 [RAGE runtime diagnostics](docs/RAGE_RUNTIME_DIAGNOSTICS.md).
 
@@ -23,7 +23,8 @@ The integration PR targets `main` after PR #4 merged.
 [Integration PR #5](https://github.com/RNGMK0/Project-6/pull/5)
 
 The next live milestone is a typed event from a cooperative offline host that
-preserves title licensing. See the verified inputs and prioritized backlog in
+preserves title licensing. The native bridge now accepts eligible original
+buffer lifetimes through the verified opt-in callbacks. See the prioritized backlog in
 [HANDOFF_INTEGRATION.md](HANDOFF_INTEGRATION.md).
 
 ## Reproduce the verified baseline

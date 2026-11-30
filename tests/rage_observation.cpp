@@ -10,6 +10,8 @@
 #include <thread>
 #include <vector>
 
+void verify_buffer_routing(const project6::rage_runtime::PassiveSession& session, const std::byte* image);
+
 namespace {
 using namespace project6::rage_runtime;
 
@@ -35,6 +37,10 @@ void verify_rejected_hosts(const wchar_t* self) {
     require(p6_rage_begin_buffer_v1(nullptr, nullptr, nullptr, nullptr, &invocation) ==
                 BufferProbeStatus::InvalidArgument && invocation == 0,
             "Accepted a buffer observation without a registered session");
+    invocation = 1;
+    require(p6_rage_begin_buffer_retirement_v1(nullptr, nullptr, nullptr, &invocation) ==
+                BufferProbeStatus::InvalidArgument && invocation == 0,
+            "Accepted a buffer retirement without a registered session");
 }
 
 template <typename T>
@@ -61,6 +67,11 @@ void verify_buffer_observation(const PassiveSession* session, const PassiveSessi
     };
     const auto finish = [&](std::uint64_t invocation, std::uint8_t al, BufferObservation& out) {
         return p6_rage_finish_buffer_v1(session, return_address, object.data(), invocation, al, &out);
+    };
+    const auto finish_with_binding = [&](std::uint64_t invocation, std::uint8_t al, BufferObservation& out,
+                                         BufferBinding& binding) {
+        return p6_rage_finish_buffer_with_binding_v1(session, return_address, object.data(), invocation, al,
+                                                     &out, &binding);
     };
 
     std::uint64_t invocation = 42;
@@ -109,7 +120,11 @@ void verify_buffer_observation(const PassiveSession* session, const PassiveSessi
     alternate.join();
     require(wrong_thread == BufferProbeStatus::InvocationMismatch,
             "A different thread consumed the outstanding invocation");
-    require(finish(invocation, 1, observation) == BufferProbeStatus::Accepted &&
+    require(p6_rage_finish_buffer_with_binding_v1(session, return_address, object.data(), invocation, 1,
+                                                 &observation, nullptr) == BufferProbeStatus::InvalidArgument,
+            "Accepted a missing binding output");
+    BufferBinding binding{};
+    require(finish_with_binding(invocation, 1, observation, binding) == BufferProbeStatus::Accepted &&
                 observation.call_rva == 0x4ec5491 && observation.target_rva == 0x6dc20 &&
                 observation.result == BufferResult::ResourceBearing && observation.element_count == count &&
                 observation.element_stride == stride && observation.backing_bytes == bytes &&
@@ -117,10 +132,12 @@ void verify_buffer_observation(const PassiveSession* session, const PassiveSessi
                 observation.return_pool_flags == 0x0201 && observation.owns_backing == 0 &&
                 observation.requests_cbv == 0 && observation.usage_flags == 0 &&
                 observation.present_fields == (HasSuppliedBacking | HasBufferBacking | HasBufferResource |
-                                               HasBufferGpuAddress) && object == returned,
+                                               HasBufferGpuAddress) && object == returned &&
+                binding.backing == 1 && binding.resource == 2 && binding.gpu_address == 3,
             "Lost or changed the successful buffer fields");
-    require(finish(invocation, 1, observation) == BufferProbeStatus::InvocationMismatch &&
-                observation.present_fields == 0,
+    require(finish_with_binding(invocation, 1, observation, binding) == BufferProbeStatus::InvocationMismatch &&
+                observation.present_fields == 0 && binding.backing == 0 && binding.resource == 0 &&
+                binding.gpu_address == 0,
             "Consumed a completed invocation twice or left stale metadata");
 
     set(object, 0x18, std::uint64_t{0});
@@ -129,22 +146,31 @@ void verify_buffer_observation(const PassiveSession* session, const PassiveSessi
     set(object, 0x10, std::uint16_t{0x0205});
     set(object, 0x18, std::uint64_t{1});
     set(object, 0x20, std::uint64_t{0});
-    require(finish(invocation, 1, observation) == BufferProbeStatus::Accepted &&
+    binding = {1, 2, 3};
+    require(finish_with_binding(invocation, 1, observation, binding) == BufferProbeStatus::Accepted &&
                 observation.result == BufferResult::BackingOnly && observation.owns_backing == 1 &&
                 observation.requests_cbv == 1 && observation.usage_flags == 4 &&
                 observation.entry_pool_flags == 0x0201 && observation.return_pool_flags == 0x0205 &&
                 observation.present_fields == (HasBufferBacking | HasBufferCbvHandle) &&
-                observation.backing_bytes == bytes && observation.resource_width == ((bytes + 15) & ~std::uint64_t{15}),
+                observation.backing_bytes == bytes && observation.resource_width == ((bytes + 15) & ~std::uint64_t{15}) &&
+                binding.backing == 0 && binding.resource == 0 && binding.gpu_address == 0,
             "Confused an owned backing-only result or its CBV handle with a resource or GPU address");
 
     set(initializer, 0x10, std::uint64_t{1});
+    require(begin(invocation) == BufferProbeStatus::Accepted, "Could not begin a resource-bearing CBV invocation");
+    set(object, 0x20, std::uint64_t{2});
+    require(finish_with_binding(invocation, 1, observation, binding) == BufferProbeStatus::Accepted &&
+                observation.result == BufferResult::ResourceBearing && (observation.present_fields & HasBufferCbvHandle) &&
+                binding.backing == 1 && binding.resource == 2 && binding.gpu_address == 0,
+            "An opaque CBV handle escaped as a GPU address");
+
     require(begin(invocation) == BufferProbeStatus::Accepted, "Could not begin an observed failure");
     set(object, 0x08, std::uint32_t{1});
-    set(object, 0x20, std::uint64_t{2});
-    require(finish(invocation, 0, observation) == BufferProbeStatus::Accepted &&
+    require(finish_with_binding(invocation, 0, observation, binding) == BufferProbeStatus::Accepted &&
                 observation.result == BufferResult::Failed && observation.element_count == count &&
                 observation.return_pool_flags == 0 && observation.owns_backing == 0 &&
-                observation.present_fields == HasSuppliedBacking,
+                observation.present_fields == HasSuppliedBacking && binding.backing == 0 && binding.resource == 0 &&
+                binding.gpu_address == 0,
             "Interpreted stale object data as output of a failed call");
     set(object, 0x08, count);
     require(begin(invocation) == BufferProbeStatus::Accepted &&
@@ -169,6 +195,83 @@ void verify_buffer_observation(const PassiveSession* session, const PassiveSessi
     std::cout << "Verified paired grcBuffer observations with authored metadata\n";
 }
 
+void verify_buffer_retirement(const PassiveSession* session, const PassiveSession* other_session,
+                               const std::byte* base) {
+    std::vector<std::byte> object(0x28);
+    const auto* return_address = base + 0x4fafd84;
+    const auto begin = [&](std::uint64_t& invocation) {
+        return p6_rage_begin_buffer_retirement_v1(session, return_address, object.data(), &invocation);
+    };
+    const auto finish = [&](std::uint64_t invocation, BufferRetirement& out) {
+        return p6_rage_finish_buffer_retirement_v1(session, return_address, object.data(), invocation, &out);
+    };
+    std::uint64_t invocation = 42;
+    require(p6_rage_begin_buffer_retirement_v1(session, base + 0x4fafda5, object.data(), &invocation) ==
+                BufferProbeStatus::UnrecognizedReturnAddress && invocation == 0,
+            "Accepted a retirement thunk as an original return address");
+    const auto* unavailable = reinterpret_cast<const void*>(std::numeric_limits<std::uintptr_t>::max() - 8);
+    require(p6_rage_begin_buffer_retirement_v1(session, return_address, unavailable, &invocation) ==
+                BufferProbeStatus::SnapshotUnavailable && invocation == 0,
+            "Read an unavailable retirement object");
+    require(begin(invocation) == BufferProbeStatus::InvocationShapeMismatch && invocation == 0,
+            "Accepted a retirement without a resource identity");
+
+    set(object, 0x18, std::uint64_t{1});
+    set(object, 0x20, std::uint64_t{2});
+    require(begin(invocation) == BufferProbeStatus::Accepted && invocation != 0,
+            "Rejected resource retirement at the exact original return");
+    std::uint64_t duplicate = 1;
+    require(begin(duplicate) == BufferProbeStatus::InvocationPending && duplicate == 0,
+            "A reentrant retirement began on the same thread");
+    BufferRetirement retirement{};
+    require(p6_rage_finish_buffer_retirement_v1(session, base + 0x2496d47, object.data(), invocation, &retirement) ==
+                BufferProbeStatus::InvocationMismatch && retirement.resource == 0,
+            "A different verified return matched the pending retirement");
+    require(p6_rage_finish_buffer_retirement_v1(session, return_address, unavailable, invocation, &retirement) ==
+                BufferProbeStatus::InvocationMismatch && retirement.resource == 0,
+            "A different object matched the pending retirement");
+    require(p6_rage_finish_buffer_retirement_v1(other_session, return_address, object.data(), invocation, &retirement) ==
+                BufferProbeStatus::InvocationMismatch && retirement.resource == 0,
+            "A different session matched the pending retirement");
+    BufferProbeStatus wrong_thread = BufferProbeStatus::Accepted;
+    std::thread alternate([&] {
+        BufferRetirement unrelated{};
+        wrong_thread = finish(invocation, unrelated);
+    });
+    alternate.join();
+    require(wrong_thread == BufferProbeStatus::InvocationMismatch,
+            "A different thread consumed the pending retirement");
+    require(finish(invocation, retirement) == BufferProbeStatus::InvocationShapeMismatch && retirement.resource == 0 &&
+                finish(invocation, retirement) == BufferProbeStatus::InvocationMismatch,
+            "A retirement that left its resource live produced a report or retained the token");
+    require(begin(invocation) == BufferProbeStatus::Accepted &&
+                p6_rage_cancel_buffer_retirement_v1(session, invocation) == BufferProbeStatus::Accepted &&
+                finish(invocation, retirement) == BufferProbeStatus::InvocationMismatch,
+            "Cancellation left a consumable retirement");
+
+    for (const std::uint32_t call : {0x1b4da37u, 0x24736e8u, 0x2496d42u, 0x4fafd7fu}) {
+        set(object, 0x0e, std::uint16_t{4});
+        set(object, 0x10, std::uint16_t{0x0205});
+        set(object, 0x18, std::uint64_t{1});
+        set(object, 0x20, std::uint64_t{2});
+        const auto entry = object;
+        const auto* verified_return = base + call + 5;
+        require(p6_rage_begin_buffer_retirement_v1(session, verified_return, object.data(), &invocation) ==
+                    BufferProbeStatus::Accepted && object == entry,
+                "A verified retirement CALL was rejected or changed its object");
+        set(object, 0x18, std::uint64_t{0});
+        set(object, 0x20, std::uint64_t{0});
+        const auto returned = object;
+        require(p6_rage_finish_buffer_retirement_v1(session, verified_return, object.data(), invocation, &retirement) ==
+                    BufferProbeStatus::Accepted && retirement.call_rva == call && retirement.target_rva == 0x4fafdb0 &&
+                    retirement.backing == 1 && retirement.resource == 2 && retirement.usage_flags == 4 &&
+                    retirement.pool_flags == 0x0205 && retirement.requests_cbv == 1 && retirement.owns_backing == 1 &&
+                    object == returned,
+                "Lost the pre-call retirement identities or changed the returned object");
+    }
+    std::cout << "Verified four paired grcBuffer retirement sites with authored metadata\n";
+}
+
 void verify_mapped_session(const wchar_t* path) {
     const auto raw = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     require(raw != INVALID_HANDLE_VALUE, "Could not open the local title for read-only observation testing");
@@ -185,7 +288,7 @@ void verify_mapped_session(const wchar_t* path) {
     const auto open_status = p6_rage_open_passive_session_v1(path, module.get(), &session, &report);
     const std::unique_ptr<PassiveSession, decltype(&p6_rage_close_passive_session_v1)> lease(
         session, p6_rage_close_passive_session_v1);
-    require(open_status == ProbeStatus::Verified && session && report.checked_loaded_entries == 20,
+    require(open_status == ProbeStatus::Verified && session && report.checked_loaded_entries == 21,
             "The pinned mapped image did not open an observation session");
 
     std::vector<std::byte> context(0x127d8);
@@ -229,6 +332,8 @@ void verify_mapped_session(const wchar_t* path) {
         other_session, p6_rage_close_passive_session_v1);
     require(other_status == ProbeStatus::Verified && other_session, "Cannot open a second passive observation session");
     verify_buffer_observation(session, other_session, base);
+    verify_buffer_retirement(session, other_session, base);
+    verify_buffer_routing(*session, base);
 }
 
 } // namespace

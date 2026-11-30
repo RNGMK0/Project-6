@@ -68,8 +68,12 @@ hardware.
   with its distinct guest CPU and GPU addresses and an explicit initial
   backing snapshot. WARP verified the bytes, refused address collisions,
   and kept a reused lifetime isolated from an older fence retirement.
-- Live acceptance still needs an authorized offline host event, a validated
-  call path into `ScarlettRhiBridge`, shader execution and a native frame.
+- The exact probe now checks 21 entry prefixes and four `grcBuffer` release
+  call sites. The opt-in callback created, uploaded, read back, and retired a
+  native resource via `ScarlettRhiBridge` on WARP with the exact title mapped
+  without execution and authored buffer metadata and contents. All 20 strict
+  CTests passed. Live acceptance still needs an authorized host event and a
+  genuine game-generated frame.
 
 ## Verified baseline
 

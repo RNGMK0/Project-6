@@ -70,13 +70,52 @@ before the original caller resumes. Cancel the invocation if the engine call
 unwinds. The observer checks `AL` first, then reports the backing and resource
 presence for a success. Usage bit `0x04` at `+0x0e` identifies the CBV branch,
 and ownership bit `0x04` at `+0x10` controls release of the backing at `+0x18`.
-The destructor releases the resource and clears `+0x20`. Address identities,
-backing contents, and native resource routing require a follow-up host contract.
+The destructor releases the resource and clears `+0x20`. The passive API
+reports pointer presence. The opt-in route below receives the opaque identities.
 
 For a title build owned by the tester, the existing observation test also
 exercises this paired callback with authored inputs and the exact non-executing
 image. It covers resource-bearing, backing-only and failed returns, strict
 caller provenance, and cross-thread rejection.
+
+### Opt-in native buffer pairing
+
+The original release helper at `0x4fafdb0` runs before base object teardown.
+The mapped build gate verifies its unwind range and its leaf tail thunk at
+`0x4fafda0`. Four verified caller returns follow calls into this thunk:
+
+| Call site | Return | Caller behavior |
+| --- | --- | --- |
+| `0x4fafd7f` | `0x4fafd84` | Buffer destructor before base teardown |
+| `0x1b4da37` | `0x1b4da3c` | Embedded context cleanup |
+| `0x24736e8` | `0x24736ed` | Non-texture branch of bulk teardown |
+| `0x2496d42` | `0x2496d47` | Release before reinitializing the same object |
+
+The retirement observer records the resource and backing identities before
+release. It verifies that `+0x20` is cleared before the caller resumes. The
+callers ignore the return register. The selected call can run before a base
+teardown or reinitialization that invalidates the original object contents.
+Direct stack-record releases at `0x24849ce` and `0x248b78e` still need a
+verified object association.
+
+An authorized host can opt in to `BufferRouting` after opening a verified
+passive session and a Scarlett bridge. Call `p6_rage_begin_buffer_v1` at the
+original creation call. After it returns, pass its ticket and AL to
+`BufferRouting::finish_creation` with the copied backing bytes and the original
+backing address. The original identities come from the same verified return
+snapshot. The host owns the copy and protects the backing lifetime during it.
+The route accepts successful resource-bearing results with usage flags zero
+and a complete snapshot. This path excludes CBV descriptors, UAV flags, and
+cases where the resource width is padded beyond the backing allocation.
+
+The bridge uploads the snapshot to a native buffer and records independent
+guest CPU and GPU keys. Wrap a supported original release with
+`BufferRouting::begin_retirement` and `finish_retirement`, passing the native
+last-use fence. The ticket ties release to the native resource generation
+observed at entry. Use the existing bridge fence poll to reclaim the allocation
+after the fence is complete. The integration leaves original engine memory and
+objects untouched. Keep the passive session and bridge live for the callback
+interval. Handle backend C++ errors at the host callback boundary.
 
 Texture creation can return success while adopting a preexisting resource or
 publishing backing without a resource. Capture the branch, observed resource,

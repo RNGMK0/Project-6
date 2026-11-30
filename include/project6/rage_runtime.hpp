@@ -107,6 +107,24 @@ struct BufferObservation {
     std::uint8_t owns_backing;
 };
 
+// Callback-local identities from the same snapshot as a resource-bearing result.
+struct BufferBinding {
+    std::uint64_t backing;
+    std::uint64_t resource;
+    std::uint64_t gpu_address;
+};
+
+struct BufferRetirement {
+    std::uint64_t backing;
+    std::uint64_t resource;
+    std::uint32_t call_rva;
+    std::uint32_t target_rva;
+    std::uint16_t usage_flags;
+    std::uint16_t pool_flags;
+    std::uint8_t requests_cbv;
+    std::uint8_t owns_backing;
+};
+
 // The v1 exports write a report owned by the caller. Call outside loader callbacks.
 // File mode reads the exact-build image. Process mode additionally checks the
 // mapped main executable. Neither mode installs hooks or creates D3D objects.
@@ -141,7 +159,23 @@ extern "C" P6_RAGE_RUNTIME_API BufferProbeStatus p6_rage_begin_buffer_v1(
 extern "C" P6_RAGE_RUNTIME_API BufferProbeStatus p6_rage_finish_buffer_v1(
     const PassiveSession* session, const void* original_return_address, const void* buffer,
     std::uint64_t invocation, std::uint8_t original_al, BufferObservation* observation) noexcept;
+extern "C" P6_RAGE_RUNTIME_API BufferProbeStatus p6_rage_finish_buffer_with_binding_v1(
+    const PassiveSession* session, const void* original_return_address, const void* buffer,
+    std::uint64_t invocation, std::uint8_t original_al, BufferObservation* observation, BufferBinding* binding) noexcept;
 extern "C" P6_RAGE_RUNTIME_API BufferProbeStatus p6_rage_cancel_buffer_v1(
+    const PassiveSession* session, std::uint64_t invocation) noexcept;
+
+// Pass the original RCX before the verified release call and use the same
+// object immediately on return, before the caller resumes. Finish or cancel
+// on the same thread before closing the session. Recorded addresses are opaque
+// identities. Retirement confirms that the object cleared its resource field.
+extern "C" P6_RAGE_RUNTIME_API BufferProbeStatus p6_rage_begin_buffer_retirement_v1(
+    const PassiveSession* session, const void* original_return_address, const void* buffer,
+    std::uint64_t* invocation) noexcept;
+extern "C" P6_RAGE_RUNTIME_API BufferProbeStatus p6_rage_finish_buffer_retirement_v1(
+    const PassiveSession* session, const void* original_return_address, const void* buffer,
+    std::uint64_t invocation, BufferRetirement* retirement) noexcept;
+extern "C" P6_RAGE_RUNTIME_API BufferProbeStatus p6_rage_cancel_buffer_retirement_v1(
     const PassiveSession* session, std::uint64_t invocation) noexcept;
 
 } // namespace project6::rage_runtime

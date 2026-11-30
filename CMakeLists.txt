@@ -98,6 +98,11 @@ if(WIN32)
         PROJECT6_RAGE_RUNTIME_EXPORTS WIN32_LEAN_AND_MEAN NOMINMAX)
     target_link_libraries(project6_rage_runtime PRIVATE bcrypt)
 
+    add_library(project6_rage_buffer_routing STATIC src/rage_buffer_routing.cpp)
+    target_include_directories(project6_rage_buffer_routing PUBLIC include)
+    target_compile_features(project6_rage_buffer_routing PUBLIC cxx_std_20)
+    target_link_libraries(project6_rage_buffer_routing PUBLIC project6_rage_runtime project6_scarlett_abi)
+
     add_executable(p6_rage_probe tools/rage_probe.cpp)
     target_link_libraries(p6_rage_probe PRIVATE project6_rage_runtime)
 
@@ -112,9 +117,9 @@ if(WIN32)
 
         add_test(NAME rhi.rage_runtime_rejects_unrelated_image COMMAND p6_rage_probe --self-test)
 
-        add_executable(p6_rage_observation_test tests/rage_observation.cpp)
+        add_executable(p6_rage_observation_test tests/rage_observation.cpp tests/rage_buffer_routing.cpp)
         target_compile_definitions(p6_rage_observation_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-        target_link_libraries(p6_rage_observation_test PRIVATE project6_rage_runtime)
+        target_link_libraries(p6_rage_observation_test PRIVATE project6_rage_buffer_routing)
         add_test(NAME rhi.rage_runtime_rejects_unregistered_host COMMAND p6_rage_observation_test)
 
         add_executable(p6_d3d12_priv_root_signature_test tests/d3d12_priv_root_signature.cpp)

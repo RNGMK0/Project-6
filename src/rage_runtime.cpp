@@ -40,8 +40,11 @@ constexpr std::array draw_calls{
 };
 constexpr std::uint32_t buffer_call = 0x4ec5491;
 constexpr std::uint32_t buffer_thunk = 0x4ec54f0;
-constexpr std::uint32_t buffer_return = buffer_call + near_call_bytes;
+constexpr std::array<std::uint32_t, 4> buffer_retirement_calls{0x1b4da37, 0x24736e8, 0x2496d42, 0x4fafd7f};
+constexpr std::uint32_t buffer_retirement_thunk = 0x4fafda0;
+constexpr std::uint32_t buffer_retirement_target = 0x4fafdb0;
 constexpr std::size_t buffer_metadata_start = 0x08;
+constexpr std::size_t buffer_resource_offset = 0x20;
 constexpr std::uint16_t buffer_stride_mask = 0x0fff;
 constexpr std::uint16_t buffer_cbv_bit = 0x04;
 constexpr std::uint16_t buffer_owns_backing_bit = 0x04;
@@ -54,7 +57,15 @@ struct PendingBuffer {
     BufferObservation capture;
 };
 
+struct PendingRetirement {
+    std::uint64_t session_identity;
+    std::uint64_t invocation;
+    const void* object;
+    BufferRetirement capture;
+};
+
 thread_local PendingBuffer pending_buffer{};
+thread_local PendingRetirement pending_retirement{};
 std::atomic<std::uint64_t> next_identity{1};
 
 std::uint64_t issue_identity() noexcept {
@@ -77,6 +88,7 @@ constexpr std::array boundary{
     FunctionRange{ScarlettHookRvaTable::kRendererShutdown, 0x248be46},
     FunctionRange{ScarlettHookRvaTable::kGpuPagePoolInit, 0x1e6c4c7},
     FunctionRange{ScarlettHookRvaTable::kBufferCreate, 0x6de5e},
+    FunctionRange{buffer_retirement_target, 0x4fafe0a},
     FunctionRange{ScarlettHookRvaTable::kTextureCreate, 0x193e3d9},
     FunctionRange{ScarlettHookRvaTable::kTexDescToD3D12, 0x4eccd52},
     FunctionRange{ScarlettHookRvaTable::kCpuTileSubresources, 0x16f724f},
@@ -313,6 +325,13 @@ ProbeStatus probe(const wchar_t* path, const void* module, bool map_image, Probe
     if (buffer_call_status != ProbeStatus::Verified) return buffer_call_status;
     const auto buffer_thunk_status = check_transfer(buffer_thunk, ScarlettHookRvaTable::kBufferCreate, std::byte{0xe9});
     if (buffer_thunk_status != ProbeStatus::Verified) return buffer_thunk_status;
+    for (const auto call : buffer_retirement_calls) {
+        const auto status = check_transfer(call, buffer_retirement_thunk, std::byte{0xe8});
+        if (status != ProbeStatus::Verified) return status;
+    }
+    const auto retirement_thunk_status = check_transfer(buffer_retirement_thunk, buffer_retirement_target,
+                                                        std::byte{0xe9});
+    if (retirement_thunk_status != ProbeStatus::Verified) return retirement_thunk_status;
     for (const auto rva : globals) {
         IMAGE_SECTION_HEADER section{};
         if (!image.section(rva, sizeof(std::uint64_t), IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE, section)) {
@@ -347,14 +366,22 @@ bool read_draw_context(const void* context, DrawObservation& out) noexcept {
            read(bytes, 0x12400 - first, out.cached_shading_rate);
 }
 
-bool matches_buffer_return(const PassiveSession& session, const void* address) noexcept {
+bool matches_call_return(const PassiveSession& session, const void* address, std::uint32_t call) noexcept {
     const auto base = reinterpret_cast<std::uintptr_t>(session.image_base);
     const auto result = reinterpret_cast<std::uintptr_t>(address);
-    return result >= base && result - base == buffer_return;
+    return result >= base && result - base == call + near_call_bytes;
 }
 
-bool matches_pending_buffer(const PassiveSession& session, std::uint64_t invocation) noexcept {
-    return invocation != 0 && pending_buffer.invocation == invocation && pending_buffer.session_identity == session.identity;
+std::uint32_t retirement_call(const PassiveSession& session, const void* return_address) noexcept {
+    for (const auto call : buffer_retirement_calls) {
+        if (matches_call_return(session, return_address, call)) return call;
+    }
+    return 0;
+}
+
+template <typename Pending>
+bool matches_invocation(const Pending& pending, const PassiveSession& session, std::uint64_t invocation) noexcept {
+    return invocation != 0 && pending.invocation == invocation && pending.session_identity == session.identity;
 }
 
 BufferProbeStatus read_buffer_entry(const void* object, const void* initializer, PendingBuffer& event) noexcept {
@@ -393,7 +420,8 @@ BufferProbeStatus read_buffer_entry(const void* object, const void* initializer,
     return BufferProbeStatus::Accepted;
 }
 
-BufferProbeStatus read_buffer_success(const PendingBuffer& event, BufferObservation& out) noexcept {
+BufferProbeStatus read_buffer_success(const PendingBuffer& event, BufferObservation& out,
+                                      BufferBinding& binding) noexcept {
     std::array<std::byte, 0x40 - buffer_metadata_start> fields{};
     if (!read_mapped(event.object, buffer_metadata_start, fields)) return BufferProbeStatus::SnapshotUnavailable;
 
@@ -414,10 +442,54 @@ BufferProbeStatus read_buffer_success(const PendingBuffer& event, BufferObservat
 
     out.result = resource == 0 ? BufferResult::BackingOnly : BufferResult::ResourceBearing;
     out.present_fields |= HasBufferBacking;
-    if (resource != 0) out.present_fields |= HasBufferResource;
+    if (resource != 0) {
+        out.present_fields |= HasBufferResource;
+        binding = BufferBinding{backing, resource, out.requests_cbv == 0 ? gpu_address_or_cbv : 0};
+    }
     // The no-placement path clears +0x20 before joining the success tail that writes +0x38.
     if (gpu_address_or_cbv != 0) out.present_fields |= out.requests_cbv != 0 ? HasBufferCbvHandle : HasBufferGpuAddress;
     out.owns_backing = static_cast<std::uint8_t>((out.return_pool_flags & buffer_owns_backing_bit) != 0);
+    return BufferProbeStatus::Accepted;
+}
+
+BufferProbeStatus finish_buffer(const PassiveSession* session, const void* original_return_address,
+                                const void* buffer, std::uint64_t invocation, std::uint8_t original_al,
+                                BufferObservation* observation, BufferBinding* binding) noexcept {
+    if (observation) *observation = {};
+    if (binding) *binding = {};
+    if (!observation || !session || !original_return_address || !buffer) return BufferProbeStatus::InvalidArgument;
+    if (!matches_call_return(*session, original_return_address, buffer_call)) {
+        return BufferProbeStatus::UnrecognizedReturnAddress;
+    }
+    if (!matches_invocation(pending_buffer, *session, invocation) || pending_buffer.object != buffer) {
+        return BufferProbeStatus::InvocationMismatch;
+    }
+
+    const auto event = pending_buffer;
+    pending_buffer = {};
+    if (original_al > 1) return BufferProbeStatus::InvocationShapeMismatch;
+    auto capture = event.capture;
+    BufferBinding captured_binding{};
+    if (original_al != 0) {
+        const auto status = read_buffer_success(event, capture, captured_binding);
+        if (status != BufferProbeStatus::Accepted) return status;
+    }
+    *observation = capture;
+    if (binding) *binding = captured_binding;
+    return BufferProbeStatus::Accepted;
+}
+
+BufferProbeStatus read_retirement_entry(const void* object, BufferRetirement& out) noexcept {
+    constexpr std::size_t first = 0x0e;
+    std::array<std::byte, buffer_resource_offset + sizeof(out.resource) - first> fields{};
+    if (!read_mapped(object, first, fields)) return BufferProbeStatus::SnapshotUnavailable;
+    read(fields, 0x0e - first, out.usage_flags);
+    read(fields, 0x10 - first, out.pool_flags);
+    read(fields, 0x18 - first, out.backing);
+    read(fields, buffer_resource_offset - first, out.resource);
+    if (out.resource == 0) return BufferProbeStatus::InvocationShapeMismatch;
+    out.requests_cbv = static_cast<std::uint8_t>((out.usage_flags & buffer_cbv_bit) != 0);
+    out.owns_backing = static_cast<std::uint8_t>((out.pool_flags & buffer_owns_backing_bit) != 0);
     return BufferProbeStatus::Accepted;
 }
 
@@ -462,6 +534,7 @@ ProbeStatus p6_rage_open_passive_session_v1(const wchar_t* path, const void* map
 
 void p6_rage_close_passive_session_v1(PassiveSession* session) noexcept {
     if (session && pending_buffer.session_identity == session->identity) pending_buffer = {};
+    if (session && pending_retirement.session_identity == session->identity) pending_retirement = {};
     delete session;
 }
 
@@ -493,7 +566,9 @@ BufferProbeStatus p6_rage_begin_buffer_v1(const PassiveSession* session, const v
     if (!invocation) return BufferProbeStatus::InvalidArgument;
     *invocation = 0;
     if (!session || !original_return_address || !buffer || !initializer) return BufferProbeStatus::InvalidArgument;
-    if (!matches_buffer_return(*session, original_return_address)) return BufferProbeStatus::UnrecognizedReturnAddress;
+    if (!matches_call_return(*session, original_return_address, buffer_call)) {
+        return BufferProbeStatus::UnrecognizedReturnAddress;
+    }
     if (pending_buffer.invocation != 0) return BufferProbeStatus::InvocationPending;
 
     PendingBuffer event{};
@@ -511,30 +586,76 @@ BufferProbeStatus p6_rage_begin_buffer_v1(const PassiveSession* session, const v
 BufferProbeStatus p6_rage_finish_buffer_v1(const PassiveSession* session, const void* original_return_address,
                                            const void* buffer, std::uint64_t invocation, std::uint8_t original_al,
                                            BufferObservation* observation) noexcept {
-    if (!observation) return BufferProbeStatus::InvalidArgument;
-    *observation = {};
-    if (!session || !original_return_address || !buffer) return BufferProbeStatus::InvalidArgument;
-    if (!matches_buffer_return(*session, original_return_address)) return BufferProbeStatus::UnrecognizedReturnAddress;
-    if (!matches_pending_buffer(*session, invocation) || pending_buffer.object != buffer) {
-        return BufferProbeStatus::InvocationMismatch;
-    }
+    return finish_buffer(session, original_return_address, buffer, invocation, original_al, observation, nullptr);
+}
 
-    const auto event = pending_buffer;
-    pending_buffer = {};
-    if (original_al > 1) return BufferProbeStatus::InvocationShapeMismatch;
-    auto capture = event.capture;
-    if (original_al != 0) {
-        const auto status = read_buffer_success(event, capture);
-        if (status != BufferProbeStatus::Accepted) return status;
+BufferProbeStatus p6_rage_finish_buffer_with_binding_v1(const PassiveSession* session,
+                                                       const void* original_return_address, const void* buffer,
+                                                       std::uint64_t invocation, std::uint8_t original_al,
+                                                       BufferObservation* observation, BufferBinding* binding) noexcept {
+    if (!binding) {
+        if (observation) *observation = {};
+        return BufferProbeStatus::InvalidArgument;
     }
-    *observation = capture;
-    return BufferProbeStatus::Accepted;
+    return finish_buffer(session, original_return_address, buffer, invocation, original_al, observation, binding);
 }
 
 BufferProbeStatus p6_rage_cancel_buffer_v1(const PassiveSession* session, std::uint64_t invocation) noexcept {
     if (!session) return BufferProbeStatus::InvalidArgument;
-    if (!matches_pending_buffer(*session, invocation)) return BufferProbeStatus::InvocationMismatch;
+    if (!matches_invocation(pending_buffer, *session, invocation)) return BufferProbeStatus::InvocationMismatch;
     pending_buffer = {};
+    return BufferProbeStatus::Accepted;
+}
+
+BufferProbeStatus p6_rage_begin_buffer_retirement_v1(const PassiveSession* session, const void* original_return_address,
+                                                     const void* buffer, std::uint64_t* invocation) noexcept {
+    if (!invocation) return BufferProbeStatus::InvalidArgument;
+    *invocation = 0;
+    if (!session || !original_return_address || !buffer) return BufferProbeStatus::InvalidArgument;
+    const auto call = retirement_call(*session, original_return_address);
+    if (call == 0) return BufferProbeStatus::UnrecognizedReturnAddress;
+    if (pending_retirement.invocation != 0) return BufferProbeStatus::InvocationPending;
+
+    PendingRetirement event{};
+    const auto status = read_retirement_entry(buffer, event.capture);
+    if (status != BufferProbeStatus::Accepted) return status;
+    event.invocation = issue_identity();
+    if (event.invocation == 0) return BufferProbeStatus::InvocationUnavailable;
+    event.session_identity = session->identity;
+    event.object = buffer;
+    event.capture.call_rva = call;
+    event.capture.target_rva = buffer_retirement_target;
+    pending_retirement = event;
+    *invocation = event.invocation;
+    return BufferProbeStatus::Accepted;
+}
+
+BufferProbeStatus p6_rage_finish_buffer_retirement_v1(const PassiveSession* session,
+                                                      const void* original_return_address, const void* buffer,
+                                                      std::uint64_t invocation, BufferRetirement* retirement) noexcept {
+    if (!retirement) return BufferProbeStatus::InvalidArgument;
+    *retirement = {};
+    if (!session || !original_return_address || !buffer) return BufferProbeStatus::InvalidArgument;
+    const auto call = retirement_call(*session, original_return_address);
+    if (call == 0) return BufferProbeStatus::UnrecognizedReturnAddress;
+    if (!matches_invocation(pending_retirement, *session, invocation) || pending_retirement.object != buffer ||
+        pending_retirement.capture.call_rva != call) return BufferProbeStatus::InvocationMismatch;
+
+    const auto capture = pending_retirement.capture;
+    pending_retirement = {};
+    std::uint64_t remaining_resource = 0;
+    if (!read_mapped(buffer, buffer_resource_offset, std::as_writable_bytes(std::span(&remaining_resource, 1)))) {
+        return BufferProbeStatus::SnapshotUnavailable;
+    }
+    if (remaining_resource != 0) return BufferProbeStatus::InvocationShapeMismatch;
+    *retirement = capture;
+    return BufferProbeStatus::Accepted;
+}
+
+BufferProbeStatus p6_rage_cancel_buffer_retirement_v1(const PassiveSession* session, std::uint64_t invocation) noexcept {
+    if (!session) return BufferProbeStatus::InvalidArgument;
+    if (!matches_invocation(pending_retirement, *session, invocation)) return BufferProbeStatus::InvocationMismatch;
+    pending_retirement = {};
     return BufferProbeStatus::Accepted;
 }
 
