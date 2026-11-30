@@ -1,0 +1,498 @@
+﻿diff --git a/crates/xcl/src/hle/d3d12x/bind.rs b/crates/xcl/src/hle/d3d12x/bind.rs
+index 0c064f8f..c1b266e9 100644
+--- a/crates/xcl/src/hle/d3d12x/bind.rs
++++ b/crates/xcl/src/hle/d3d12x/bind.rs
+@@ -4117,6 +4117,7 @@ pub(super) unsafe extern "system" fn draw_instanced(this: *mut c_void, vertices:
+         let t = super::gpu_profile::begin(this, with(this, |s| s.pso), super::gpu_profile::Kind::Draw, [vertices, instances, 0]);
+         if !draw_rects(this, &list, pso, vertices, instances, first_vertex, first_instance) {
+             super::list_x::sync_title_buffers(this, None, first_vertex, vertices, if first_instance != 0 { instances.max(2) } else { instances });
++            super::p6_bridge::on_draw(this, vertices, instances, false, pso);
+             list.DrawInstanced(vertices, instances, first_vertex, first_instance);
+         }
+         super::gpu_profile::end(this, t);
+@@ -4170,7 +4171,9 @@ pub(super) unsafe fn emit_prepared_indexed_draw(
+     first_instance: u32,
+ ) {
+     let this = list.as_raw();
+-    let t = super::gpu_profile::begin(this, with(this, |s| s.pso), super::gpu_profile::Kind::Draw, [indices, instances, 0]);
++    let pso_raw = with(this, |s| s.pso);
++    let t = super::gpu_profile::begin(this, pso_raw, super::gpu_profile::Kind::Draw, [indices, instances, 0]);
++    super::p6_bridge::on_draw(this, indices, instances, true, pso_raw);
+     list.DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance);
+     super::gpu_profile::end(this, t);
+ }
+diff --git a/crates/xcl/src/hle/d3d12x/device_x.rs b/crates/xcl/src/hle/d3d12x/device_x.rs
+index 398b0716..d7285ccf 100644
+--- a/crates/xcl/src/hle/d3d12x/device_x.rs
++++ b/crates/xcl/src/hle/d3d12x/device_x.rs
+@@ -78,17 +78,24 @@ pub fn pc_queue_desc(d: [u32; 4]) -> [u32; 4] {
+ 
+ /// device #8 CreateCommandQueue / #48 CreateCommandQueueX(desc, riid, queue)
+ pub(super) unsafe extern "system" fn create_command_queue_x(this: *mut c_void, desc: *const [u32; 4], riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
++    if super::title_textures::is_own_work() {
++        return real::dev_create_command_queue(this, desc as usize, riid, ppv);
++    }
+     let d = if desc.is_null() { [0; 4] } else { pc_queue_desc(desc.read_unaligned()) };
+     let hr = real::dev_create_command_queue(this, d.as_ptr() as usize, riid, ppv);
+     if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
+         super::present::track_queue(*ppv as usize);
+         super::list_x::on_queue_create(*ppv as usize, this as usize, D3D12_COMMAND_LIST_TYPE(d[0] as i32));
++        super::p6_bridge::on_queue_created(this, *ppv, d[0]);
+     }
+     hr
+ }
+ 
+ /// device #9 CreateCommandAllocator(type, riid, allocator)
+ pub(super) unsafe extern "system" fn create_command_allocator_x(this: *mut c_void, ty: u32, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
++    if super::title_textures::is_own_work() {
++        return real::dev_create_command_allocator(this, ty as usize, riid, ppv);
++    }
+     real::dev_create_command_allocator(this, pc_list_type(ty) as usize, riid, ppv)
+ }
+ 
+@@ -139,6 +146,9 @@ unsafe fn create_list(this: *mut c_void, node: u32, ty: u32, alloc: usize, pso:
+ /// device #12 CreateCommandList(node mask, type, allocator, initial pipeline, riid, list):
+ /// console list types and the DMA list's IID
+ pub(super) unsafe extern "system" fn create_command_list_pc(this: *mut c_void, node: u32, ty: u32, alloc: usize, pso: usize, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
++    if super::title_textures::is_own_work() {
++        return real::dev_create_command_list(this, node as usize, ty as usize, alloc, pso, riid, ppv);
++    }
+     create_list(this, node, ty, alloc, pso, riid, ppv)
+ }
+ 
+@@ -1044,6 +1054,9 @@ pub(super) unsafe extern "system" fn get_resource_allocation_info_x(a: *mut c_vo
+     let (this, ret) = if real::this_first(a, b) { (a, b as *mut [u64; 2]) } else { (b, a as *mut [u64; 2]) };
+     type F = unsafe extern "system" fn(*mut c_void, *mut [u64; 2], u32, u32, *const [u8; 0x38]) -> *mut [u64; 2];
+     let pc: F = std::mem::transmute(real::orig_fn(this, 25));
++    if super::title_textures::is_own_work() {
++        return pc(this, ret, mask, n, descs);
++    }
+     let parts = (0..n as usize).map(|k| {
+         let x = if descs.is_null() { [0u8; 0x38] } else { descs.add(k).read_unaligned() };
+         match crate::hle::xg::Texture::new(&x).ok().filter(|_| u32::from_le_bytes(x[0..4].try_into().unwrap()) != D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32) {
+@@ -1238,6 +1251,12 @@ fn volume_texel_bytes(x: &[u8; 0x38]) -> Option<u64> {
+ /// memory (placed in its UMA heap); a texture gets a PC texture kept in step with the memory
+ /// (`title_textures`: detiled as the console lays it out, uploaded again after CPU writes).
+ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void, va: u64, desc: *const u8, state: u32, clear: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
++    let hr = create_placed_resource_inner(this, va, desc, state, clear, riid, ppv);
++    super::p6_bridge::on_buffer_created(this, desc, va, ppv, hr);
++    hr
++}
++
++unsafe fn create_placed_resource_inner(this: *mut c_void, va: u64, desc: *const u8, state: u32, clear: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+     static N: AtomicU64 = AtomicU64::new(0);
+     if desc.is_null() || ppv.is_null() || !crate::gpu::shader::readable(desc as usize, 0x38) {
+         return E_INVALIDARG;
+diff --git a/crates/xcl/src/hle/d3d12x/list_x.rs b/crates/xcl/src/hle/d3d12x/list_x.rs
+index 4f3dae22..feb6fdb2 100644
+--- a/crates/xcl/src/hle/d3d12x/list_x.rs
++++ b/crates/xcl/src/hle/d3d12x/list_x.rs
+@@ -6162,7 +6162,10 @@ pub(super) unsafe extern "system" fn ia_set_vertex_buffers_x(this: *mut c_void,
+             let mut v = views.add(k).read_unaligned();
+             let title = v.BufferLocation;
+             v.SizeInBytes = view_bytes(title, v.SizeInBytes);
+-            v.BufferLocation = gpu_va(this, v.BufferLocation, v.SizeInBytes as usize, "vertex buffer", true);
++            v.BufferLocation = match super::p6_bridge::try_bind_ia_buffer(this, title, v.SizeInBytes, false) {
++                Some(p6_va) => p6_va,
++                None => gpu_va(this, v.BufferLocation, v.SizeInBytes as usize, "vertex buffer", true),
++            };
+             if super::present::trace_frame() {
+                 static N: AtomicU64 = AtomicU64::new(0);
+                 let i = N.fetch_add(1, Ordering::Relaxed);
+@@ -6210,8 +6213,12 @@ pub(super) unsafe extern "system" fn ia_set_index_buffer_x(this: *mut c_void, vi
+     let mut v = view.read_unaligned();
+     s.bindings.index_title = Some((v.BufferLocation, v.SizeInBytes, v.Format.0));
+     drop(g);
+-    v.SizeInBytes = view_bytes(v.BufferLocation, v.SizeInBytes);
+-    v.BufferLocation = gpu_va(this, v.BufferLocation, v.SizeInBytes as usize, "index buffer", true);
++    let title_ib = v.BufferLocation;
++    v.SizeInBytes = view_bytes(title_ib, v.SizeInBytes);
++    v.BufferLocation = match super::p6_bridge::try_bind_ia_buffer(this, title_ib, v.SizeInBytes, true) {
++        Some(p6_va) => p6_va,
++        None => gpu_va(this, v.BufferLocation, v.SizeInBytes as usize, "index buffer", true),
++    };
+     if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(this as usize))) {
+         s.index_buffer = Some(v);
+     }
+diff --git a/crates/xcl/src/hle/d3d12x/mod.rs b/crates/xcl/src/hle/d3d12x/mod.rs
+index 943bfec1..3be7b580 100644
+--- a/crates/xcl/src/hle/d3d12x/mod.rs
++++ b/crates/xcl/src/hle/d3d12x/mod.rs
+@@ -38,6 +38,7 @@ pub mod layout;
+ pub mod list_x;
+ mod look_stats;
+ mod lut3d;
++pub(crate) mod p6_bridge;
+ pub mod memory_report;
+ pub mod null;
+ mod placements;
+diff --git a/crates/xcl/src/hle/d3d12x/p6_bridge.rs b/crates/xcl/src/hle/d3d12x/p6_bridge.rs
+new file mode 100644
+index 00000000..d0b72254
+--- /dev/null
++++ b/crates/xcl/src/hle/d3d12x/p6_bridge.rs
+@@ -0,0 +1,288 @@
++//! Optional source-level bridge connecting XCL's real PC D3D12 device, queues, and engine
++//! command lists to Project 6's native Windows D3D12 RHI (`project6_xcl_bridge.dll`).
++//! Activated only when `P6_XCL_NATIVE_BRIDGE` points to the compiled DLL.
++
++use std::ffi::{c_char, c_int, c_void, CString};
++use std::path::Path;
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++use std::sync::{Mutex, OnceLock};
++
++use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
++use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
++
++type FnAdoptDevice = unsafe extern "C" fn(
++    *mut c_void, *mut c_void, *mut c_void, *const c_char, *const c_char, *const c_char,
++    *const c_char, c_int,
++) -> c_int;
++type FnOnBufferCreated = unsafe extern "C" fn(*mut c_void, *mut c_void, u64, u64, u64);
++type FnOnIaBufferBind = unsafe extern "C" fn(*mut c_void, u64, u32, u32, *mut u64) -> c_int;
++type FnOnDraw = unsafe extern "C" fn(*mut c_void, u32, u32, u32, u64);
++type FnOnExecute = unsafe extern "C" fn(*mut c_void, *const *mut c_void, u32);
++type FnOnPresent = unsafe extern "C" fn(*mut c_void, i32);
++type FnShutdown = unsafe extern "C" fn();
++type FnAdoptedLuid = unsafe extern "C" fn() -> u64;
++type FnCompletedLifecycle = unsafe extern "C" fn() -> c_int;
++
++struct BridgeApi {
++    adopt_device: FnAdoptDevice,
++    on_buffer_created: FnOnBufferCreated,
++    on_ia_buffer_bind: FnOnIaBufferBind,
++    on_draw: FnOnDraw,
++    on_before_execute: FnOnExecute,
++    on_after_execute: FnOnExecute,
++    on_present: FnOnPresent,
++    shutdown: FnShutdown,
++    adopted_luid: FnAdoptedLuid,
++    has_completed_lifecycle: FnCompletedLifecycle,
++    trace_path: CString,
++    title_sha: CString,
++    run_id: CString,
++    origin_kind: CString,
++    image_base: usize,
++    image_size: usize,
++    device_ptr: AtomicUsize,
++    direct_queue_ptr: AtomicUsize,
++    copy_queue_ptr: AtomicUsize,
++    adopted: AtomicBool,
++    logged_complete: AtomicBool,
++    adopt_lock: Mutex<()>,
++}
++
++static BRIDGE: OnceLock<BridgeApi> = OnceLock::new();
++
++unsafe fn load_sym<T>(module: *mut c_void, name: &[u8]) -> Option<T> {
++    let proc = GetProcAddress(module, name.as_ptr())?;
++    Some(std::mem::transmute_copy(&proc))
++}
++
++pub(crate) fn init(logs_dir: &Path, image_base: usize, image_size: usize) {
++    let Some(dll_path_os) = std::env::var_os("P6_XCL_NATIVE_BRIDGE") else {
++        return;
++    };
++    let dll_path_str = dll_path_os.to_string_lossy();
++    let Ok(dll_c) = CString::new(dll_path_str.as_ref()) else {
++        crate::xlog_warn!("Project 6 bridge: invalid DLL path");
++        return;
++    };
++    let trace_path_str = std::env::var("P6_XCL_NATIVE_TRACE").unwrap_or_else(|_| {
++        logs_dir.join("p6-live-native-trace.jsonl").to_string_lossy().into_owned()
++    });
++    let Ok(trace_path) = CString::new(trace_path_str.as_str()) else {
++        return;
++    };
++    let title_sha = CString::new(
++        std::env::var("P6_XCL_TITLE_SHA256")
++            .unwrap_or_else(|_| "E95020B2FA4A721DB3DF59FDECF75621730AC559D8835252F6C3B658D5A08993".into()),
++    )
++    .unwrap();
++    let run_id = CString::new(
++        std::env::var("P6_XCL_RUN_ID").unwrap_or_else(|_| "xcl-live-native-0001".into()),
++    )
++    .unwrap();
++    let origin_kind = CString::new("live_title").unwrap();
++
++    unsafe {
++        let module = LoadLibraryA(dll_c.as_ptr() as *const u8);
++        if module.is_null() {
++            crate::xlog_warn!("Project 6 bridge: LoadLibraryA failed for {dll_path_str}");
++            return;
++        }
++        let (Some(adopt_device), Some(on_buffer_created), Some(on_ia_buffer_bind), Some(on_draw),
++             Some(on_before_execute), Some(on_after_execute), Some(on_present), Some(shutdown),
++             Some(adopted_luid), Some(has_completed_lifecycle)) = (
++            load_sym::<FnAdoptDevice>(module, b"p6_xcl_adopt_device\0"),
++            load_sym::<FnOnBufferCreated>(module, b"p6_xcl_on_buffer_created\0"),
++            load_sym::<FnOnIaBufferBind>(module, b"p6_xcl_on_ia_buffer_bind\0"),
++            load_sym::<FnOnDraw>(module, b"p6_xcl_on_draw\0"),
++            load_sym::<FnOnExecute>(module, b"p6_xcl_on_before_execute\0"),
++            load_sym::<FnOnExecute>(module, b"p6_xcl_on_after_execute\0"),
++            load_sym::<FnOnPresent>(module, b"p6_xcl_on_present\0"),
++            load_sym::<FnShutdown>(module, b"p6_xcl_shutdown\0"),
++            load_sym::<FnAdoptedLuid>(module, b"p6_xcl_adopted_luid\0"),
++            load_sym::<FnCompletedLifecycle>(module, b"p6_xcl_has_completed_lifecycle\0"),
++        ) else {
++            crate::xlog_warn!("Project 6 bridge: missing expected exports in {dll_path_str}");
++            return;
++        };
++
++        let _ = BRIDGE.set(BridgeApi {
++            adopt_device,
++            on_buffer_created,
++            on_ia_buffer_bind,
++            on_draw,
++            on_before_execute,
++            on_after_execute,
++            on_present,
++            shutdown,
++            adopted_luid,
++            has_completed_lifecycle,
++            trace_path,
++            title_sha,
++            run_id,
++            origin_kind,
++            image_base,
++            image_size,
++            device_ptr: AtomicUsize::new(0),
++            direct_queue_ptr: AtomicUsize::new(0),
++            copy_queue_ptr: AtomicUsize::new(0),
++            adopted: AtomicBool::new(false),
++            logged_complete: AtomicBool::new(false),
++            adopt_lock: Mutex::new(()),
++        });
++        crate::xlog_info!("Project 6 bridge loaded: {dll_path_str} -> trace {trace_path_str}");
++    }
++}
++
++pub(super) fn on_queue_created(device: *mut c_void, queue: *mut c_void, queue_type: u32) {
++    let Some(api) = BRIDGE.get() else { return; };
++    if device.is_null() || queue.is_null() || api.adopted.load(Ordering::Acquire) {
++        return;
++    }
++    let _g = api.adopt_lock.lock().unwrap();
++    if api.adopted.load(Ordering::Acquire) {
++        return;
++    }
++    let dev = device as usize;
++    let existing = api.device_ptr.load(Ordering::Relaxed);
++    if existing == 0 {
++        api.device_ptr.store(dev, Ordering::Relaxed);
++    } else if existing != dev {
++        return;
++    }
++    if queue_type == 0 && api.direct_queue_ptr.load(Ordering::Relaxed) == 0 {
++        api.direct_queue_ptr.store(queue as usize, Ordering::Relaxed);
++    } else if queue_type == 3 && api.copy_queue_ptr.load(Ordering::Relaxed) == 0 {
++        api.copy_queue_ptr.store(queue as usize, Ordering::Relaxed);
++    }
++    let dq = api.direct_queue_ptr.load(Ordering::Relaxed);
++    let cq = api.copy_queue_ptr.load(Ordering::Relaxed);
++    if dq != 0 && cq != 0 {
++        let ok = super::title_textures::own_work(|| unsafe {
++            (api.adopt_device)(
++                dev as *mut c_void,
++                dq as *mut c_void,
++                cq as *mut c_void,
++                api.trace_path.as_ptr(),
++                api.title_sha.as_ptr(),
++                api.run_id.as_ptr(),
++                api.origin_kind.as_ptr(),
++                1,
++            )
++        });
++        if ok != 0 {
++            let luid = unsafe { (api.adopted_luid)() };
++            api.adopted.store(true, Ordering::Release);
++            crate::xlog_info!(
++                "Project 6 bridge adopted live XCL D3D12 device {dev:#x} (direct={dq:#x}, copy={cq:#x}, luid={luid})"
++            );
++        } else {
++            crate::xlog_warn!("Project 6 bridge failed to adopt live XCL D3D12 device {dev:#x}");
++        }
++    }
++}
++
++pub(super) unsafe fn on_buffer_created(
++    device: *mut c_void, desc: *const u8, va: u64, result: *mut *mut c_void, hresult: i32,
++) {
++    let Some(api) = BRIDGE.get() else { return; };
++    if !api.adopted.load(Ordering::Acquire) || hresult < 0 || result.is_null() || (*result).is_null()
++        || desc.is_null() || !crate::gpu::shader::readable(desc as usize, 0x18)
++    {
++        return;
++    }
++    if desc.cast::<u32>().read_unaligned() != 1 {
++        return;
++    }
++    let bytes = desc.add(0x10).cast::<u64>().read_unaligned();
++    let mut frames = [std::ptr::null_mut(); 20];
++    let count = RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut());
++    let caller_rva = frames[..count as usize]
++        .iter()
++        .find_map(|&f| (f as usize).checked_sub(api.image_base).filter(|&rva| rva < api.image_size))
++        .unwrap_or(0) as u64;
++    (api.on_buffer_created)(device, *result, va, bytes, caller_rva);
++}
++
++pub(super) unsafe fn try_bind_ia_buffer(
++    list: *mut c_void, guest_va: u64, size_bytes: u32, is_index_buffer: bool,
++) -> Option<u64> {
++    let api = BRIDGE.get()?;
++    if !api.adopted.load(Ordering::Acquire) || list.is_null() || guest_va == 0 || size_bytes == 0 {
++        return None;
++    }
++    let mut native_gpu_va: u64 = 0;
++    let ok = super::title_textures::own_work(|| {
++        (api.on_ia_buffer_bind)(
++            list,
++            guest_va,
++            size_bytes,
++            if is_index_buffer { 1 } else { 0 },
++            &mut native_gpu_va,
++        )
++    });
++    if ok != 0 && native_gpu_va != 0 {
++        crate::xlog_info!(
++            "Project 6 bridge bound live title {} buffer: guest_va={guest_va:#x} -> native_gpu_va={native_gpu_va:#x} ({size_bytes} B, list={:#x})",
++            if is_index_buffer { "index" } else { "vertex" },
++            list as usize
++        );
++        Some(native_gpu_va)
++    } else {
++        None
++    }
++}
++
++pub(super) unsafe fn on_draw(
++    list: *mut c_void, count: u32, instances: u32, indexed: bool, pso_ptr: usize,
++) {
++    let Some(api) = BRIDGE.get() else { return; };
++    if !api.adopted.load(Ordering::Acquire) {
++        return;
++    }
++    (api.on_draw)(list, count, instances, if indexed { 1 } else { 0 }, pso_ptr as u64);
++}
++
++pub(super) unsafe fn on_before_execute(queue: *mut c_void, lists: &[*mut c_void]) {
++    let Some(api) = BRIDGE.get() else { return; };
++    if !api.adopted.load(Ordering::Acquire) || lists.is_empty() {
++        return;
++    }
++    super::title_textures::own_work(|| {
++        (api.on_before_execute)(queue, lists.as_ptr(), lists.len() as u32);
++    });
++}
++
++pub(super) unsafe fn on_after_execute(queue: *mut c_void, lists: &[*mut c_void]) {
++    let Some(api) = BRIDGE.get() else { return; };
++    if !api.adopted.load(Ordering::Acquire) || lists.is_empty() {
++        return;
++    }
++    super::title_textures::own_work(|| {
++        (api.on_after_execute)(queue, lists.as_ptr(), lists.len() as u32);
++    });
++}
++
++pub(super) unsafe fn on_present(queue: *mut c_void, hresult: i32) {
++    let Some(api) = BRIDGE.get() else { return; };
++    if !api.adopted.load(Ordering::Acquire) {
++        return;
++    }
++    super::title_textures::own_work(|| {
++        (api.on_present)(queue, hresult);
++    });
++    if !api.logged_complete.load(Ordering::Relaxed) && (api.has_completed_lifecycle)() != 0 {
++        api.logged_complete.store(true, Ordering::Relaxed);
++        crate::xlog_info!("Project 6 bridge completed first live native buffer + draw + present lifecycle!");
++    }
++}
++
++pub(crate) fn shutdown() {
++    let Some(api) = BRIDGE.get() else { return; };
++    if !api.adopted.load(Ordering::Acquire) {
++        return;
++    }
++    super::title_textures::own_work(|| unsafe {
++        (api.shutdown)();
++    });
++    api.adopted.store(false, Ordering::Release);
++}
+diff --git a/crates/xcl/src/hle/d3d12x/present.rs b/crates/xcl/src/hle/d3d12x/present.rs
+index 3c098186..279a6781 100644
+--- a/crates/xcl/src/hle/d3d12x/present.rs
++++ b/crates/xcl/src/hle/d3d12x/present.rs
+@@ -60,6 +60,7 @@ pub unsafe extern "system" fn present_x(queue: *mut c_void, plane_count: u32, pl
+     let token = (planes as *const u64).read_unaligned();
+     let _present = PRESENTX_LOCK.lock().unwrap();
+     present_x_frame(queue, plane_count, planes);
++    super::p6_bridge::on_present(queue, 0);
+     // The title can use flip statistics to decide when to reuse its buffer.
+     // Queue our copy before reporting the flip.
+     super::frame::mark_flipped(token);
+diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
+index e70e3d9e..24764dda 100644
+--- a/crates/xcl/src/hle/d3d12x/real.rs
++++ b/crates/xcl/src/hle/d3d12x/real.rs
+@@ -1781,6 +1781,9 @@ unsafe fn zero_samplers(dev: &ID3D12Device, heap: &ID3D12DescriptorHeap) {
+ }
+ 
+ unsafe extern "system" fn dev_create_descriptor_heap_x(this: *mut c_void, desc: *const [u32; 4], riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
++    if super::title_textures::is_own_work() {
++        return dev_create_descriptor_heap(this, desc as usize, riid, ppv);
++    }
+     let mut d = if desc.is_null() { [u32::MAX; 4] } else { *desc };
+     let title = d;
+     d[0] = pc_heap_type(d[0]);
+@@ -3854,6 +3857,9 @@ unsafe fn create_display_target(this: *mut c_void, props: usize, desc: usize, st
+ }
+ 
+ unsafe extern "system" fn dev_create_committed_resource_x(this: *mut c_void, props: usize, flags: usize, desc: usize, state: usize, clear: usize, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
++    if super::title_textures::is_own_work() {
++        return dev_create_committed_resource(this, props, flags, desc, state, clear, riid, ppv);
++    }
+     static SEEN: AtomicU64 = AtomicU64::new(0);
+     if desc != 0 && std::env::var_os("XCL_D3D12_TRACE").is_some() && SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
+         let w = |o: usize| *((desc + o) as *const u32);
+@@ -4431,6 +4437,11 @@ pub(super) const PC_RESOURCE_STATES: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 |
+ /// buffers-only heap) is made the PC's way (`device_x::pc_resource_desc`, the console's state
+ /// bits dropped). Logged with the console's values.
+ pub(super) unsafe extern "system" fn dev_create_placed_resource_x(this: *mut c_void, heap: usize, offset: usize, desc: usize, state: usize, clear: usize, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
++    if super::title_textures::is_own_work() {
++        type F = unsafe extern "system" fn(*mut c_void, usize, usize, usize, usize, usize, *const GUID, *mut *mut c_void) -> HRESULT;
++        let orig: F = std::mem::transmute(orig_fn(this, 29));
++        return orig(this, heap, offset, desc, state, clear, riid, ppv);
++    }
+     let hr = placed_in_heap_x(this, heap, offset, desc, state, clear, riid, ppv);
+     if hr >= 0 && super::lut3d::created_on() && !ppv.is_null() && desc != 0 && crate::gpu::shader::readable(desc, 0x38) {
+         let x: [u8; 0x38] = (desc as *const [u8; 0x38]).read_unaligned();
+@@ -12031,10 +12042,12 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
+                 },
+                 || {
+                     let started = std::time::Instant::now();
++                    super::p6_bridge::on_before_execute(this, lists);
+                     {
+                         let _in_driver = super::watch::in_driver(super::watch::Call::Execute);
+                         f(this, lists.len() as u32, lists.as_ptr());
+                     }
++                    super::p6_bridge::on_after_execute(this, lists);
+                     let took = started.elapsed();
+                     super::submit_cost::driver(took);
+                     if gpu_timing_on() {
+diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
+index 50ef5302..2ceadd36 100644
+--- a/crates/xcl/src/host.rs
++++ b/crates/xcl/src/host.rs
+@@ -313,8 +313,10 @@ pub fn host_main(boot_path: &Path) -> i32 {
+         }
+     };
+     unsafe { crate::hle::kernelx::adopt_title_hooks(&main) };
++    crate::hle::d3d12x::p6_bridge::init(&boot.logs_dir(), main.base, main.size);
+     crate::report::write_final(None);
+     let code = crate::loader::run_main(&main);
++    crate::hle::d3d12x::p6_bridge::shutdown();
+     crate::xlog_info!("game entry point returned code {code}");
+     crate::report::write_final(None);
+     crate::log::flush();

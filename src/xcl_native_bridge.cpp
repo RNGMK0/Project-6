@@ -1,0 +1,508 @@
+#include "project6/xcl_native_bridge.hpp"
+
+#include "project6/native_submission_trace.hpp"
+#include "project6/renderer_trace_recorder.hpp"
+#include "project6/rhi.hpp"
+
+#include <windows.h>
+#include <d3d12.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+using project6::rage_runtime::native_buffer_trace_id;
+using project6::rage_runtime::RendererTraceFence;
+using project6::rage_runtime::RendererTraceRecorder;
+using project6::rage_runtime::RendererTraceRecorderOptions;
+using project6::rhi::Adapter;
+using project6::rhi::Device;
+using project6::rhi::DeviceOptions;
+using project6::rhi::ExternalDeviceContract;
+
+std::string hex_rva(std::uint64_t rva) {
+    std::ostringstream oss;
+    oss << "0x" << std::hex << rva;
+    return oss.str();
+}
+
+bool seh_memcpy(void* dst, const void* src, std::size_t size) noexcept {
+    __try {
+        std::memcpy(dst, src, size);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool safe_copy_guest_bytes(std::uint64_t guest_va, std::size_t size, std::vector<std::byte>& out) {
+    if (guest_va == 0ULL || size == 0U || size > (4ULL << 20)) {
+        return false;
+    }
+    out.resize(size);
+    if (!seh_memcpy(out.data(),
+                    reinterpret_cast<const void*>(static_cast<std::uintptr_t>(guest_va)), size)) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+struct ObservedCandidate {
+    std::uint64_t guest_resource = 0ULL;
+    std::uint64_t guest_va = 0ULL;
+    std::uint64_t bytes = 0ULL;
+    std::uint64_t caller_rva = 0ULL;
+};
+
+struct ActiveRoutedBuffer {
+    std::optional<Device::Buffer> buffer;
+    std::string buffer_id;
+    std::uint64_t resource_id = 0ULL;
+    std::uint32_t generation = 1U;
+    std::uint64_t guest_resource = 0ULL;
+    std::uint64_t guest_va = 0ULL;
+    std::uint64_t native_gpu_va = 0ULL;
+    std::uint64_t bytes = 0ULL;
+    std::uint64_t caller_rva = 0ULL;
+    std::uint64_t copy_fence = 0ULL;
+    std::uint64_t waited_copy_fence = 0ULL;
+    std::uint64_t direct_fence = 0ULL;
+    std::uint64_t bound_list_ptr = 0ULL;
+    std::uint64_t command_list_id = 0ULL;
+    std::uint64_t submission_id = 0ULL;
+    std::string frame_id;
+    bool has_draw = false;
+    std::uint32_t draw_count = 0U;
+    std::uint32_t draw_instances = 0U;
+    bool draw_indexed = false;
+    std::uint64_t draw_pso = 0ULL;
+    bool submitted = false;
+    bool presented = false;
+    bool reclaimed = false;
+};
+
+struct BridgeState {
+    std::mutex mutex;
+    void* raw_device = nullptr;
+    void* raw_direct_queue = nullptr;
+    void* raw_copy_queue = nullptr;
+    std::unique_ptr<Device> device;
+    std::ofstream trace_file;
+    std::unique_ptr<RendererTraceRecorder> recorder;
+    std::string session_id;
+    std::uint64_t adopted_luid = 0ULL;
+    std::uint64_t next_command_list_id = 1ULL;
+    std::uint64_t next_submission_id = 1ULL;
+    std::uint64_t frame_counter = 1ULL;
+    std::vector<ObservedCandidate> candidates;
+    std::optional<ActiveRoutedBuffer> active;
+    std::atomic<bool> completed_lifecycle{false};
+
+    const ObservedCandidate* find_candidate_for_span(std::uint64_t va, std::uint64_t size) const {
+        for (auto it = candidates.rbegin(); it != candidates.rend(); ++it) {
+            if (va >= it->guest_va && (va - it->guest_va) + size <= it->bytes) {
+                return &(*it);
+            }
+        }
+        return nullptr;
+    }
+
+    void try_reclaim_locked(bool force_wait) {
+        if (!active || !active->submitted || active->reclaimed || !device || !recorder) {
+            return;
+        }
+        if (force_wait) {
+            if (active->copy_fence > 0ULL) {
+                device->wait_copy_fence(active->copy_fence);
+            }
+            if (active->direct_fence > 0ULL) {
+                device->wait_fence(active->direct_fence);
+            }
+        }
+        const auto sync = device->queue_sync_stats();
+        const bool copy_done = active->copy_fence == 0ULL || sync.copy_completed >= active->copy_fence;
+        const bool direct_done =
+            active->direct_fence == 0ULL || sync.direct_completed >= active->direct_fence;
+        if (!copy_done || !direct_done) {
+            return;
+        }
+
+        if (active->copy_fence > 0ULL) {
+            recorder->buffer_fence_completed(active->buffer_id, active->generation,
+                                             RendererTraceFence{"copy-0", active->copy_fence});
+        }
+        if (active->direct_fence > 0ULL) {
+            recorder->buffer_fence_completed(active->buffer_id, active->generation,
+                                             RendererTraceFence{"direct-0", active->direct_fence});
+        }
+        recorder->buffer_release_requested(active->buffer_id, active->generation,
+                                           hex_rva(active->caller_rva),
+                                           "live_post_fence_retirement");
+        // Release the native Project 6 buffer only AFTER both fences completed.
+        active->buffer.reset();
+        recorder->buffer_reclaimed(active->buffer_id, active->generation,
+                                   RendererTraceFence{"direct-0", active->direct_fence});
+        recorder->flush();
+        active->reclaimed = true;
+        if (active->has_draw && active->presented) {
+            completed_lifecycle.store(true, std::memory_order_release);
+        }
+    }
+};
+
+BridgeState& bridge() {
+    static BridgeState instance;
+    return instance;
+}
+
+} // namespace
+
+extern "C" {
+
+int p6_xcl_adopt_device(void* d3d12_device, void* direct_queue, void* copy_queue,
+                        const char* trace_path, const char* title_sha256, const char* run_id,
+                        const char* origin_kind, int require_hardware) {
+    if (!d3d12_device || !direct_queue || !trace_path || trace_path[0] == '\0') {
+        return 0;
+    }
+    auto& state = bridge();
+    const std::lock_guard lock(state.mutex);
+    if (state.device) {
+        return state.raw_device == d3d12_device ? 1 : 0;
+    }
+    try {
+        DeviceOptions options;
+        options.enable_pipeline_cache = false;
+        options.staging_ring_bytes = 4ULL * 1024ULL * 1024ULL;
+        options.heap_chunk_bytes = 4ULL * 1024ULL * 1024ULL;
+
+        ExternalDeviceContract contract{};
+        contract.device = static_cast<ID3D12Device*>(d3d12_device);
+        contract.direct_queue = static_cast<ID3D12CommandQueue*>(direct_queue);
+        contract.copy_queue = static_cast<ID3D12CommandQueue*>(copy_queue);
+        contract.require_hardware = (require_hardware != 0);
+
+        const Adapter expected = (require_hardware != 0) ? Adapter::Hardware : Adapter::Warp;
+        std::unique_ptr<Device> adopted(new Device(Device::adopt(expected, contract, options)));
+        const auto& info = adopted->adapter_info();
+
+        state.trace_file.open(trace_path, std::ios::binary | std::ios::trunc);
+        if (!state.trace_file.is_open()) {
+            return 0;
+        }
+        RendererTraceRecorderOptions rec_opts;
+        rec_opts.session_id = (run_id && run_id[0] != '\0') ? std::string(run_id)
+                                                            : std::string("xcl-live-native-0001");
+        rec_opts.origin_id = "xcl-cooperative-native-bridge";
+        rec_opts.capture_run_id = rec_opts.session_id;
+        rec_opts.origin_kind = (origin_kind && origin_kind[0] != '\0')
+                                   ? std::string(origin_kind)
+                                   : std::string("live_title");
+        rec_opts.build_id = (title_sha256 && title_sha256[0] != '\0')
+                                ? (std::string("sha256:") + title_sha256)
+                                : std::string("sha256:unknown");
+        rec_opts.source =
+            "project6-xcl-native-bridge:luid=" + std::to_string(info.luid) +
+            ":vendor=" + std::to_string(info.vendor_id) +
+            ":device=" + std::to_string(info.device_id);
+
+        state.session_id = rec_opts.session_id;
+        state.recorder = std::make_unique<RendererTraceRecorder>(state.trace_file, rec_opts);
+        state.recorder->flush();
+        state.raw_device = d3d12_device;
+        state.raw_direct_queue = direct_queue;
+        state.raw_copy_queue = copy_queue;
+        state.adopted_luid = info.luid;
+        state.device = std::move(adopted);
+        return 1;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "p6_xcl_adopt_device failed: %s\n", e.what());
+        return 0;
+    } catch (...) {
+        std::fprintf(stderr, "p6_xcl_adopt_device failed with unknown exception\n");
+        return 0;
+    }
+}
+
+void p6_xcl_on_buffer_created(void* d3d12_device, void* guest_resource, std::uint64_t guest_va,
+                              std::uint64_t bytes, std::uint64_t caller_rva) {
+    if (!d3d12_device || !guest_resource || guest_va == 0ULL || bytes < 16ULL) {
+        return;
+    }
+    auto& state = bridge();
+    const std::lock_guard lock(state.mutex);
+    if (!state.device || state.raw_device != d3d12_device) {
+        return;
+    }
+    if (state.candidates.size() >= 4096U) {
+        return;
+    }
+    state.candidates.push_back(ObservedCandidate{
+        reinterpret_cast<std::uintptr_t>(guest_resource), guest_va, bytes, caller_rva});
+}
+
+int p6_xcl_on_ia_buffer_bind(void* command_list, std::uint64_t guest_va, std::uint32_t size_bytes,
+                             std::uint32_t /*is_index_buffer*/, std::uint64_t* out_native_gpu_va) {
+    if (!command_list || guest_va == 0ULL || size_bytes == 0U || !out_native_gpu_va) {
+        return 0;
+    }
+    auto& state = bridge();
+    const std::lock_guard lock(state.mutex);
+    if (!state.device || !state.recorder) {
+        return 0;
+    }
+    // Route one genuine game-created buffer cleanly through its full lifecycle first.
+    if (state.active.has_value()) {
+        return 0;
+    }
+    if (size_bytes < 16U || size_bytes > (1U << 20)) {
+        return 0;
+    }
+    const auto* cand = state.find_candidate_for_span(guest_va, size_bytes);
+    if (!cand) {
+        return 0;
+    }
+    std::vector<std::byte> live_bytes;
+    if (!safe_copy_guest_bytes(guest_va, size_bytes, live_bytes)) {
+        return 0;
+    }
+    const bool has_nonzero = std::any_of(
+        live_bytes.begin(), live_bytes.end(), [](std::byte b) { return b != std::byte{0}; });
+    if (!has_nonzero) {
+        return 0;
+    }
+
+    try {
+        auto native_buf = state.device->create_buffer(size_bytes);
+        const std::uint64_t native_va = native_buf.gpu_virtual_address();
+        if (native_va == 0ULL) {
+            return 0;
+        }
+        state.device->enqueue_upload(native_buf, 0U, live_bytes);
+        const auto sync = state.device->queue_sync_stats();
+
+        ActiveRoutedBuffer routed{};
+        routed.resource_id = native_buf.resource_id();
+        routed.generation = native_buf.generation();
+        routed.buffer_id = native_buffer_trace_id(routed.resource_id);
+        routed.guest_resource = cand->guest_resource;
+        routed.guest_va = guest_va;
+        routed.native_gpu_va = native_va;
+        routed.bytes = size_bytes;
+        routed.caller_rva = cand->caller_rva;
+        routed.copy_fence = sync.copy_submitted;
+        routed.bound_list_ptr = reinterpret_cast<std::uintptr_t>(command_list);
+        routed.command_list_id = state.next_command_list_id++;
+        routed.buffer = std::move(native_buf);
+
+        state.recorder->buffer_created(routed.buffer_id, routed.generation, routed.resource_id,
+                                       routed.guest_va, routed.native_gpu_va,
+                                       hex_rva(routed.caller_rva));
+        state.recorder->buffer_upload(routed.buffer_id, routed.generation, "copy-0", "copy",
+                                      RendererTraceFence{"copy-0", routed.copy_fence},
+                                      "copy-sub-" + std::to_string(routed.copy_fence));
+        state.recorder->flush();
+
+        *out_native_gpu_va = native_va;
+        state.active = std::move(routed);
+        return 1;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "p6_xcl_on_ia_buffer_bind failed: %s\n", e.what());
+        return 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+void p6_xcl_on_draw(void* command_list, std::uint32_t vertex_or_index_count,
+                    std::uint32_t instance_count, std::uint32_t indexed, std::uint64_t pso_ptr) {
+    if (!command_list || vertex_or_index_count == 0U) {
+        return;
+    }
+    auto& state = bridge();
+    const std::lock_guard lock(state.mutex);
+    if (!state.active || state.active->submitted || state.active->has_draw) {
+        return;
+    }
+    if (state.active->bound_list_ptr != reinterpret_cast<std::uintptr_t>(command_list)) {
+        return;
+    }
+    state.active->has_draw = true;
+    state.active->draw_count = vertex_or_index_count;
+    state.active->draw_instances = instance_count;
+    state.active->draw_indexed = (indexed != 0U);
+    state.active->draw_pso = pso_ptr;
+}
+
+void p6_xcl_on_before_execute(void* queue, void* const* lists, std::uint32_t list_count) {
+    if (!queue || !lists || list_count == 0U) {
+        return;
+    }
+    auto& state = bridge();
+    const std::lock_guard lock(state.mutex);
+    if (!state.device || !state.active || state.active->submitted || !state.active->buffer) {
+        return;
+    }
+    if (queue != state.raw_direct_queue) {
+        return;
+    }
+    bool matches = false;
+    for (std::uint32_t i = 0; i < list_count; ++i) {
+        if (reinterpret_cast<std::uintptr_t>(lists[i]) == state.active->bound_list_ptr) {
+            matches = true;
+            break;
+        }
+    }
+    if (!matches) {
+        return;
+    }
+    try {
+        state.active->waited_copy_fence =
+            state.device->ensure_buffer_copy_synced_for_direct(*state.active->buffer);
+    } catch (...) {
+    }
+}
+
+void p6_xcl_on_after_execute(void* queue, void* const* lists, std::uint32_t list_count) {
+    if (!queue || !lists || list_count == 0U) {
+        return;
+    }
+    auto& state = bridge();
+    const std::lock_guard lock(state.mutex);
+    if (!state.device || !state.recorder || !state.active || state.active->submitted ||
+        !state.active->buffer) {
+        return;
+    }
+    if (queue != state.raw_direct_queue) {
+        return;
+    }
+    bool matches = false;
+    for (std::uint32_t i = 0; i < list_count; ++i) {
+        if (reinterpret_cast<std::uintptr_t>(lists[i]) == state.active->bound_list_ptr) {
+            matches = true;
+            break;
+        }
+    }
+    if (!matches) {
+        return;
+    }
+    try {
+        const std::uint64_t direct_fence =
+            state.device->signal_external_direct_submission(*state.active->buffer);
+        const std::uint64_t sub_id = state.next_submission_id++;
+        const std::string sub_str = std::to_string(sub_id);
+        const std::string cl_str = std::to_string(state.active->command_list_id);
+        const std::string frame_id = "frame-" + std::to_string(state.frame_counter);
+
+        state.active->direct_fence = direct_fence;
+        state.active->submission_id = sub_id;
+        state.active->frame_id = frame_id;
+        state.active->submitted = true;
+
+        const RendererTraceFence copy_fence{"copy-0", state.active->copy_fence};
+        const RendererTraceFence direct_tf{"direct-0", direct_fence};
+        if (state.active->waited_copy_fence > 0ULL) {
+            state.recorder->buffer_synchronize(state.active->buffer_id, state.active->generation,
+                                               "copy-0", "direct-0", copy_fence, direct_tf);
+        } else if (state.active->copy_fence > 0ULL) {
+            state.device->wait_copy_fence(state.active->copy_fence);
+            state.recorder->buffer_wait_observed(state.active->buffer_id, state.active->generation,
+                                                 "cpu_wait", copy_fence);
+        }
+
+        state.recorder->buffer_bind(state.active->buffer_id, state.active->generation, "direct-0",
+                                    "direct", cl_str, frame_id, sub_str);
+        if (state.active->has_draw) {
+            state.recorder->draw(state.session_id, sub_str, frame_id, "direct-0", cl_str,
+                                 "draw-1", state.active->draw_count, state.active->draw_instances,
+                                 state.active->draw_indexed, state.active->draw_pso,
+                                 state.active->buffer_id);
+        }
+        state.recorder->command_list_submitted(state.session_id, sub_str, frame_id, "direct-0",
+                                               "direct", cl_str, direct_tf, state.adopted_luid);
+        state.recorder->buffer_last_use(state.active->buffer_id, state.active->generation,
+                                        "direct-0", direct_tf, sub_str);
+        state.recorder->flush();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "p6_xcl_on_after_execute failed: %s\n", e.what());
+    } catch (...) {
+    }
+}
+
+void p6_xcl_on_present(void* queue, std::int32_t original_hresult) {
+    auto& state = bridge();
+    const std::lock_guard lock(state.mutex);
+    if (!state.device || !state.recorder) {
+        return;
+    }
+    ++state.frame_counter;
+    if (!state.active || !state.active->submitted) {
+        return;
+    }
+    if (queue != nullptr && queue != state.raw_direct_queue) {
+        return;
+    }
+    if (!state.active->presented) {
+        const char* status = "success";
+        if (original_hresult == static_cast<std::int32_t>(0x087A0001)) {
+            status = "occluded";
+        } else if (original_hresult < 0) {
+            status = "failed";
+        }
+        state.recorder->present(state.session_id, std::to_string(state.active->submission_id),
+                                state.active->frame_id, "direct-0", status, original_hresult,
+                                "present-1", "project6_bound_frame");
+        state.recorder->flush();
+        state.active->presented = true;
+    }
+    state.try_reclaim_locked(false);
+}
+
+void p6_xcl_shutdown() {
+    auto& state = bridge();
+    const std::lock_guard lock(state.mutex);
+    if (state.device && state.active) {
+        state.try_reclaim_locked(true);
+    }
+    if (state.recorder) {
+        state.recorder->flush();
+        state.recorder.reset();
+    }
+    if (state.trace_file.is_open()) {
+        state.trace_file.close();
+    }
+    state.active.reset();
+    state.candidates.clear();
+    state.device.reset();
+    state.raw_device = nullptr;
+    state.raw_direct_queue = nullptr;
+    state.raw_copy_queue = nullptr;
+    state.adopted_luid = 0ULL;
+}
+
+std::uint64_t p6_xcl_adopted_luid() {
+    auto& state = bridge();
+    const std::lock_guard lock(state.mutex);
+    return state.adopted_luid;
+}
+
+int p6_xcl_has_completed_lifecycle() {
+    return bridge().completed_lifecycle.load(std::memory_order_acquire) ? 1 : 0;
+}
+
+} // extern "C"

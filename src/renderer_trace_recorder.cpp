@@ -183,6 +183,54 @@ void RendererTraceRecorder::command_list_submitted(
     event("command_list_submitted", fields);
 }
 
+void RendererTraceRecorder::draw(std::string_view session_id, std::string_view submission_id,
+                                 std::string_view frame_id, std::string_view queue_id,
+                                 std::string_view command_list_id, std::string_view draw_id,
+                                 std::uint32_t vertex_or_index_count, std::uint32_t instance_count,
+                                 bool indexed, std::uint64_t pso_ptr, std::string_view buffer_id) {
+    const std::string_view session =
+        session_id.empty() ? std::string_view(options_.session_id) : session_id;
+    std::string fields = ",\"session_id\":" + quoted(session) +
+                         ",\"submission_id\":" + quoted(submission_id) +
+                         ",\"frame_id\":" + quoted(frame_id) +
+                         ",\"queue_id\":" + quoted(queue_id) +
+                         ",\"command_list_id\":" + quoted(command_list_id) +
+                         ",\"vertex_or_index_count\":" + std::to_string(vertex_or_index_count) +
+                         ",\"instance_count\":" + std::to_string(instance_count) +
+                         ",\"indexed\":" + (indexed ? "true" : "false");
+    if (!draw_id.empty()) {
+        fields += ",\"draw_id\":" + quoted(draw_id);
+    }
+    if (pso_ptr != 0ULL) {
+        fields += ",\"pso_ptr\":" + std::to_string(pso_ptr);
+    }
+    if (!buffer_id.empty()) {
+        fields += ",\"buffer_id\":" + quoted(buffer_id);
+    }
+    event("draw", fields);
+}
+
+void RendererTraceRecorder::present(std::string_view session_id, std::string_view submission_id,
+                                    std::string_view frame_id, std::string_view queue_id,
+                                    std::string_view present_status, std::int32_t original_hresult,
+                                    std::string_view present_id, std::string_view render_path) {
+    const std::string_view session =
+        session_id.empty() ? std::string_view(options_.session_id) : session_id;
+    std::string fields = ",\"session_id\":" + quoted(session) +
+                         ",\"submission_id\":" + quoted(submission_id) +
+                         ",\"frame_id\":" + quoted(frame_id) +
+                         ",\"queue_id\":" + quoted(queue_id) +
+                         ",\"present_status\":" + quoted(present_status) +
+                         ",\"original_hresult\":" + std::to_string(original_hresult);
+    if (!present_id.empty()) {
+        fields += ",\"present_id\":" + quoted(present_id);
+    }
+    if (!render_path.empty()) {
+        fields += ",\"render_path\":" + quoted(render_path);
+    }
+    event("present", fields);
+}
+
 void RendererTraceRecorder::flush() { out_.flush(); }
 
 } // namespace project6::rage_runtime

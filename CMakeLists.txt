@@ -134,6 +134,13 @@ if(WIN32)
     add_library(project6_cooperative_host SHARED src/cooperative_hooks.cpp cooperative_hooks.asm)
     target_include_directories(project6_cooperative_host PUBLIC include)
     target_compile_features(project6_cooperative_host PUBLIC cxx_std_20)
+
+    add_library(project6_xcl_bridge SHARED src/xcl_native_bridge.cpp)
+    target_include_directories(project6_xcl_bridge PUBLIC include)
+    target_compile_features(project6_xcl_bridge PUBLIC cxx_std_20)
+    target_compile_definitions(project6_xcl_bridge PRIVATE
+        PROJECT6_XCL_BRIDGE_EXPORTS WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(project6_xcl_bridge PUBLIC project6_rage_buffer_routing PRIVATE d3d12 dxgi)
     target_compile_definitions(project6_cooperative_host PRIVATE
         PROJECT6_COOPERATIVE_HOST_EXPORTS WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
     target_link_libraries(project6_cooperative_host PRIVATE project6_cooperative_host_core
@@ -294,13 +301,27 @@ if(WIN32)
                                  PROPERTIES FIXTURES_REQUIRED native_submission_trace)
         endif()
 
+        add_executable(p6_xcl_bridge_test tests/xcl_native_bridge.cpp)
+        target_link_libraries(p6_xcl_bridge_test PRIVATE project6_xcl_bridge d3d12 dxgi)
+        add_test(NAME rhi.native.xcl_bridge COMMAND p6_xcl_bridge_test
+                 ${CMAKE_CURRENT_BINARY_DIR}/xcl-bridge-trace.jsonl)
+        if(Python3_Interpreter_FOUND)
+            set_tests_properties(rhi.native.xcl_bridge PROPERTIES FIXTURES_SETUP xcl_bridge_trace)
+            add_test(NAME rhi.native.xcl_bridge.validate COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tools/renderer_trace_validate.py
+                     ${CMAKE_CURRENT_BINARY_DIR}/xcl-bridge-trace.jsonl)
+            set_tests_properties(rhi.native.xcl_bridge.validate
+                                 PROPERTIES FIXTURES_REQUIRED xcl_bridge_trace)
+        endif()
+
         set_tests_properties(rhi.warp.root_signature rhi.warp.descriptor_dispatch
                              rhi.warp.transfer_roundtrip rhi.warp.texture_replay rhi.warp.presentation rhi.warp.blit_stress
                              rhi.warp.correctness rhi.warp.memory_manager rhi.heap_allocator
                              rhi.descriptor_allocator rhi.pipeline_cache
                              rhi.warp.scarlett_abi_adapter rhi.native.adopt_device
                              rhi.native.external_commands rhi.native.submission_trace
-                             rhi.native.submission_trace.validate
+                             rhi.native.submission_trace.validate rhi.native.xcl_bridge
+                             rhi.native.xcl_bridge.validate
                              PROPERTIES TIMEOUT 60)
     endif()
 endif()

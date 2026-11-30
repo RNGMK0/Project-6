@@ -90,6 +90,21 @@ public:
                                 std::string_view queue_kind, std::string_view command_list_id,
                                 const RendererTraceFence& fence, std::uint64_t device_luid = 0ULL);
 
+    // An engine-originated draw recorded on `command_list_id` that consumed a Project 6 resource.
+    void draw(std::string_view session_id, std::string_view submission_id,
+              std::string_view frame_id, std::string_view queue_id,
+              std::string_view command_list_id, std::string_view draw_id,
+              std::uint32_t vertex_or_index_count, std::uint32_t instance_count, bool indexed,
+              std::uint64_t pso_ptr = 0ULL, std::string_view buffer_id = {});
+
+    // A real presentation call matching `frame_id` and `submission_id`. `render_path` explicitly
+    // separates Project 6-bound frames from untouched XCL-only frames.
+    void present(std::string_view session_id, std::string_view submission_id,
+                 std::string_view frame_id, std::string_view queue_id,
+                 std::string_view present_status, std::int32_t original_hresult,
+                 std::string_view present_id = {},
+                 std::string_view render_path = "project6_bound_frame");
+
     [[nodiscard]] std::uint64_t next_seq() const noexcept { return next_seq_; }
     void flush();
 

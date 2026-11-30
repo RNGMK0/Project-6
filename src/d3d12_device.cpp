@@ -2401,6 +2401,10 @@ std::uint32_t Device::Buffer::generation() const noexcept {
     // One allocation identity per resource id; heap addresses are reused only behind a new id.
     return resource_ ? 1U : 0U;
 }
+
+std::uint64_t Device::Buffer::gpu_virtual_address() const noexcept {
+    return (resource_ && resource_->buffer) ? resource_->buffer->GetGPUVirtualAddress() : 0ULL;
+}
 Device::Buffer::Buffer(Buffer&&) noexcept = default;
 Device::Buffer& Device::Buffer::operator=(Buffer&&) noexcept = default;
 Device::Buffer::~Buffer() = default;
@@ -2760,6 +2764,40 @@ ExternalRecording Device::create_external_recording(ID3D12GraphicsCommandList& l
     recording->list = &list;
     recording->list_id = state_->next_command_list_id++;
     return ExternalRecording(std::move(recording));
+}
+
+std::uint64_t Device::ensure_buffer_copy_synced_for_direct(const Buffer& buffer) const {
+    if (!buffer.resource_ || buffer.resource_->owner != state_) {
+        throw std::invalid_argument("Buffer does not belong to this RHI device");
+    }
+    const auto& resource = *buffer.resource_;
+    const std::lock_guard lock(state_->queue_mutex);
+    check(state_->queue_error, "D3D12 queue submission");
+    const UINT64 dep = resource.pending_copy_fence;
+    if (dep == 0ULL) {
+        return 0ULL;
+    }
+    const UINT64 completed_cp = state_->copy_queue_fence ? state_->copy_queue_fence->GetCompletedValue() : 0ULL;
+    if (dep > completed_cp) {
+        state_->wait_for_copy_dependencies_locked(std::span<const UINT64>(&dep, 1U));
+        resource.pending_copy_fence = 0ULL;
+        return dep;
+    }
+    resource.pending_copy_fence = 0ULL;
+    return 0ULL;
+}
+
+std::uint64_t Device::signal_external_direct_submission(const Buffer& buffer) const {
+    if (!buffer.resource_ || buffer.resource_->owner != state_) {
+        throw std::invalid_argument("Buffer does not belong to this RHI device");
+    }
+    const auto& resource = *buffer.resource_;
+    const std::lock_guard lock(state_->queue_mutex);
+    check(state_->queue_error, "D3D12 queue submission");
+    const UINT64 complete = state_->next_completion();
+    state_->signal(complete);
+    resource.last_direct_fence = std::max(resource.last_direct_fence, complete);
+    return complete;
 }
 
 SubmissionReceipt Device::last_submission_receipt() const {

@@ -301,6 +301,8 @@ public:
         // allocation; a reused heap address gets a new resource id.
         [[nodiscard]] std::uint64_t resource_id() const noexcept;
         [[nodiscard]] std::uint32_t generation() const noexcept;
+        // Native D3D12 GPU virtual address on the owning/adopted device (0 when empty).
+        [[nodiscard]] std::uint64_t gpu_virtual_address() const noexcept;
 
     private:
         friend class Device;
@@ -527,6 +529,15 @@ public:
     [[nodiscard]] std::uint64_t completed_fence() const;
     [[nodiscard]] CopyFenceObservation copy_fence_observation() const noexcept;
     void wait_fence(std::uint64_t value) const;
+
+    // Inserts a real GPU-side DIRECT-queue Wait on the buffer's pending COPY fence if still
+    // in flight, returning the COPY fence waited on (0 when already complete or no pending copy).
+    [[nodiscard]] std::uint64_t ensure_buffer_copy_synced_for_direct(const Buffer& buffer) const;
+
+    // Signals the adopted/owned DIRECT queue fence after an external engine ExecuteCommandLists
+    // that consumed `buffer`, updating `buffer`'s retirement fence so it stays alive until GPU
+    // completion. Returns the real signalled DIRECT fence value.
+    [[nodiscard]] std::uint64_t signal_external_direct_submission(const Buffer& buffer) const;
 
     static constexpr std::uint32_t kAllMips = 0xFFFFFFFFU;
     struct TextureBarrier {
