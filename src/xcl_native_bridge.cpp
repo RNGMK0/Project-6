@@ -876,18 +876,24 @@ int p6_xcl_try_create_placed_texture(
     if (mip_levels > max_mips) {
         return 0;
     }
-    // Avoid eagerly allocating VRAM for unmapped/unpopulated virtual texture placeholders
-    // (which XCL's XCL_TEXTURE_LEVEL_PAGES=1 keeps at 0 MB until DirectStorage populates them).
-    // Authored unit tests can pass `guest_va` pointing to non-zero bytes or set
-    // `P6_ROUTE_UNPOPULATED_TEXTURES=1`.
-    if (env_u64("P6_ROUTE_UNPOPULATED_TEXTURES", 0ULL) == 0ULL &&
-        !safe_has_readable_nonzero_data(guest_va)) {
-        return 0;
-    }
 
     auto& state = bridge();
     const std::lock_guard lock(state.mutex);
     if (!state.device || state.raw_device != d3d12_device || !state.native_texture_routing) {
+        return 0;
+    }
+
+    const std::uint32_t head_mips = compute_streaming_head_mips(
+        width, height, mip_levels, state.profile.streaming_tail_max_dim,
+        state.profile.min_streaming_mips, is_bc);
+    const bool large_streaming_bc = is_bc && head_mips > 0U && std::max(width, height) >= 512U;
+
+    // Keep small (<512) unmapped virtual texture placeholders on XCL's 0 MB lazy path until
+    // DirectStorage populates them. Large (>=512) BC textures are always routed to Project 6's
+    // <=128x128 streaming mip tail (~16 KB each instead of 2-8 MB) so subsequent DirectStorage
+    // mip-0/1/2 streaming cannot blow past the 4 GB RTX 3050 VRAM budget into E_OUTOFMEMORY.
+    if (!large_streaming_bc && env_u64("P6_ROUTE_UNPOPULATED_TEXTURES", 0ULL) == 0ULL &&
+        !safe_has_readable_nonzero_data(guest_va)) {
         return 0;
     }
 
@@ -922,10 +928,8 @@ int p6_xcl_try_create_placed_texture(
             pressure = is_under_pressure(ms);
         }
 
-        const std::uint32_t head_mips = compute_streaming_head_mips(
-            width, height, mip_levels, state.profile.streaming_tail_max_dim,
-            state.profile.min_streaming_mips, is_bc);
-        const bool use_tail = (head_mips > 0U) && (state.always_stream_tail || pressure);
+        const bool use_tail =
+            (head_mips > 0U) && (large_streaming_bc || state.always_stream_tail || pressure);
 
         Device::Texture2D tex = use_tail
             ? state.device->create_streaming_texture2d(width, height, *fmt, head_mips, mip_levels)
