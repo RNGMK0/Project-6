@@ -1,6 +1,8 @@
 #pragma once
 
 #include "project6/linear_texture.hpp"
+#include "project6/pipeline_cache.hpp"
+#include "project6/vram_manager.hpp"
 
 #include <array>
 #include <cstddef>
@@ -52,6 +54,11 @@ struct DeviceOptions {
     std::size_t heap_chunk_bytes = 16ULL * 1024ULL * 1024ULL;
     bool enable_heap_suballocation = true;
     std::uint64_t budget_override_bytes = 0ULL;
+    // Native PSO cache. An empty path resolves to `%LOCALAPPDATA%\Project6\pipeline-cache\blit.pso`
+    // at device creation; set the path to place it elsewhere. Disable to compile fresh every device
+    // and never touch disk.
+    std::string pipeline_cache_path;
+    bool enable_pipeline_cache = true;
 };
 
 struct MemoryStats {
@@ -67,13 +74,64 @@ struct MemoryStats {
     std::size_t heap_chunk_count = 0;
     std::uint64_t heap_allocated_bytes = 0;
     std::uint64_t heap_capacity_bytes = 0;
+    std::uint64_t heap_free_bytes = 0;
+    std::uint64_t heap_largest_free_block_bytes = 0;
+    std::size_t empty_heap_chunk_count = 0;
+    std::uint64_t heap_reclaimed_bytes = 0;
+    std::size_t heap_reclaimed_chunk_count = 0;
+    std::size_t heap_pending_reclaim_chunk_count = 0;
+    // Capacity/allocated/free per chunk size class, plus a `class_bytes == 0` entry for dedicated
+    // oversized chunks. Each entry satisfies allocated + free == capacity.
+    std::vector<HeapSizeClassStats> heap_size_classes;
     std::size_t placed_resource_count = 0;
     std::size_t resident_resource_count = 0;
     std::size_t evicted_resource_count = 0;
     std::size_t mip_clamped_texture_count = 0;
+    // Mip streaming: textures whose high-resolution mips live in an evictable resource.
+    std::size_t mip_streaming_texture_count = 0;
+    std::size_t mip_evicted_texture_count = 0;
+    std::uint64_t mip_reclaimed_bytes = 0;
+    std::uint64_t mip_promotion_count = 0;
+    std::uint64_t mip_clamped_blit_count = 0;
+    // Mips submitted through stream_texture_mips and the bytes those submissions carried.
+    std::uint64_t streamed_mip_count = 0;
+    std::uint64_t streamed_bytes = 0;
     std::uint64_t eviction_count = 0;
     std::uint64_t promotion_count = 0;
     std::uint64_t direct_committed_allocations = 0;
+    // Native descriptor pool: shader-visible descriptor memory the backend allocates from,
+    // versions per texture, and recycles after the submission fence completes.
+    std::size_t descriptor_pool_capacity = 0;
+    std::size_t descriptor_pool_live = 0;
+    std::size_t descriptor_pool_peak = 0;
+    std::size_t descriptor_pool_pages = 0;
+    std::uint64_t descriptor_pool_reuses = 0;
+    std::uint64_t descriptor_updates = 0;
+    std::uint64_t descriptor_reuses = 0;
+    std::uint64_t descriptor_releases = 0;
+    // Footprint measurement for the memory-budget baseline: process private commit and working set,
+    // plus DXGI's non-local (shared system memory) budget and usage for this adapter.
+    std::uint64_t process_private_bytes = 0;
+    std::uint64_t process_working_set_bytes = 0;
+    std::uint64_t nonlocal_budget_bytes = 0;
+    std::uint64_t nonlocal_usage_bytes = 0;
+};
+
+/// Counters relative to the previous snapshot (or to the baseline set by
+/// `reset_performance_baseline`). The first snapshot only establishes the baseline.
+struct PerformanceSnapshot {
+    std::uint64_t frame_index = 0;
+    std::uint64_t frames_since_previous = 0;
+    double elapsed_seconds_since_previous = 0.0;
+    double frames_per_second = 0.0;
+    std::uint64_t copy_submissions_since_previous = 0;
+    std::uint64_t uploaded_bytes_since_previous = 0;
+    std::uint64_t streamed_bytes_since_previous = 0;
+    std::uint64_t evictions_since_previous = 0;
+    std::uint64_t promotions_since_previous = 0;
+    std::uint64_t heap_allocated_bytes = 0;
+    std::uint64_t local_usage_bytes = 0;
+    std::uint64_t local_budget_bytes = 0;
 };
 
 struct BlitGpuTiming {
@@ -125,6 +183,12 @@ struct BlitOptions {
     std::uint32_t source_mip = 0;
 };
 
+/// One mip of a streaming batch. `pixels` is copied into staging ring memory before the call returns.
+struct TextureMipUpload {
+    std::uint32_t mip = 0;
+    std::span<const std::byte> pixels;
+};
+
 class Device {
     struct State;
 
@@ -151,6 +215,13 @@ public:
         Texture2D& operator=(Texture2D&&) noexcept;
         ~Texture2D();
 
+        [[nodiscard]] std::uint32_t mip_levels() const noexcept;
+        // Most-detailed mips held in the high-resolution resource: 0 once that resource is evicted.
+        [[nodiscard]] std::uint32_t resident_mip_count() const noexcept;
+        [[nodiscard]] bool high_mips_resident() const noexcept;
+        // Bytes the high-resolution resource occupies; 0 while it is evicted.
+        [[nodiscard]] std::uint64_t high_mip_bytes() const noexcept;
+
     private:
         friend class Device;
         struct Resource;
@@ -173,6 +244,48 @@ public:
         std::unique_ptr<Resource> resource_;
     };
 
+    /// A bounded GPU-visible buffer with one persistent CPU pointer, for engine memory that is
+    /// rewritten every frame and cannot be re-staged through the ring on every write.
+    ///
+    /// An upload mapping is in the UPLOAD heap: the CPU writes through `data()` and the GPU reads
+    /// the same bytes after the queue that consumes them is submitted. There is no copy and no GPU
+    /// virtual address pretending to be a CPU pointer. Writes are recorded per range so a caller
+    /// can upload only what changed; `flush` reports the coalesced dirty extent and the generation
+    /// at which it was observed. A readback mapping is in the READBACK heap and is only valid to
+    /// read after `Device::wait_fence`/`wait_idle` observed the copy that produced it.
+    class MappedBuffer {
+    public:
+        MappedBuffer(MappedBuffer&&) noexcept;
+        MappedBuffer& operator=(MappedBuffer&&) noexcept;
+        ~MappedBuffer();
+
+        [[nodiscard]] std::size_t size() const noexcept;
+        /// The persistent CPU pointer. Never null for a live mapped buffer.
+        [[nodiscard]] std::byte* data() const noexcept;
+        [[nodiscard]] std::span<std::byte> bytes() const noexcept;
+        [[nodiscard]] bool persistent_upload() const noexcept;
+        /// Records that `[offset, offset + bytes)` was written by the CPU. Throws if the range
+        /// exceeds the buffer; a zero-length range is a no-op.
+        void mark_dirty(std::size_t offset, std::size_t bytes) const;
+        void mark_all_dirty() const;
+        /// Bytes whose writes are not yet reported as flushed.
+        [[nodiscard]] std::size_t pending_dirty_bytes() const noexcept;
+        [[nodiscard]] std::size_t lowest_dirty_offset() const noexcept;
+        [[nodiscard]] std::size_t highest_dirty_offset() const noexcept;
+        /// Observes the pending dirty ranges, clears them, and returns the new flush generation.
+        /// D3D12 upload memory is already GPU-visible, so this is a bookkeeping barrier, not a
+        /// copy; the caller must still order the write before the submission that reads it.
+        [[nodiscard]] std::uint64_t flush() const;
+        [[nodiscard]] std::uint64_t flush_generation() const noexcept;
+
+    private:
+        friend class Device;
+        struct Resource;
+
+        explicit MappedBuffer(std::unique_ptr<Resource> resource);
+        std::unique_ptr<Resource> resource_;
+    };
+
     explicit Device(Adapter adapter = Adapter::Hardware);
     Device(Adapter adapter, std::span<const std::byte> initial_pipeline_cache);
     Device(Adapter adapter, const DeviceOptions& options,
@@ -183,6 +296,9 @@ public:
 
     [[nodiscard]] std::vector<std::byte> export_blit_pipeline_cache() const;
     [[nodiscard]] bool used_cached_blit_pipeline() const noexcept;
+    // Load status, versioned key and hit/miss/rebuild accounting for the native PSO cache. Reports
+    // the state observed when the blit pipeline was prepared (lazily, on the first blit or export).
+    [[nodiscard]] PipelineCacheStats pipeline_cache_stats() const;
 
     [[nodiscard]] std::wstring adapter_name() const;
     [[nodiscard]] const AdapterInfo& adapter_info() const noexcept;
@@ -201,6 +317,15 @@ public:
     // Fresh buffers have unspecified contents until initialized by upload().
     [[nodiscard]] Buffer create_buffer(std::size_t bytes) const;
 
+    // Persistent CPU visibility (engine dynamic buffers). One committed upload/readback resource,
+    // one persistent map, no CPU shadow of GPU-local memory.
+    [[nodiscard]] MappedBuffer create_mapped_upload_buffer(std::size_t bytes) const;
+    [[nodiscard]] MappedBuffer create_mapped_readback_buffer(std::size_t bytes) const;
+    // Reads a mapped upload buffer the way the GPU sees it: staged through a READBACK copy on the
+    // dedicated COPY queue and waited on. A mapped readback buffer is read in place after a drain.
+    [[nodiscard]] std::vector<std::byte> readback(
+        const MappedBuffer& source, std::size_t offset, std::size_t bytes) const;
+
     // Synchronous transfers block the caller only for their own copy fence;
     // enqueue_upload submits asynchronously on the dedicated D3D12 COPY queue using the staging ring.
     void upload(const Buffer& destination, std::size_t offset, std::span<const std::byte> bytes) const;
@@ -215,6 +340,33 @@ public:
                                              std::uint32_t mip_levels = 1) const;
     [[nodiscard]] Texture2D create_rgba8_texture(
         std::uint32_t width, std::uint32_t height, TextureUsage usage = TextureUsage::Sampled) const;
+    // A sampled texture split in two placed resources: mips [0, resident_mips) in the
+    // high-resolution resource and the remaining mips in a small always-resident tail. The tail keeps
+    // the texture sampleable after the high-resolution resource is evicted, so eviction returns real
+    // VRAM instead of only clamping the SRV. `resident_mips` must be at least 1 and leave a tail
+    // (pass 0 for `mip_levels` to use the whole chain for the base extent).
+    [[nodiscard]] Texture2D create_streaming_texture2d(std::uint32_t width, std::uint32_t height,
+                                                       TextureFormat format,
+                                                       std::uint32_t resident_mips,
+                                                       std::uint32_t mip_levels = 0) const;
+    // Returns the high-resolution mip resource to the allocator, so its bytes leave
+    // `heap_allocated_bytes`, while the tail stays resident and sampleable. Drains this device's
+    // queues first, so no submission that could read those mips is still in flight. Throws for a
+    // non-streaming texture or when the high mips are already evicted. Returns the reclaimed bytes.
+    [[nodiscard]] std::uint64_t evict_texture_mips(const Texture2D& texture) const;
+    // Reallocates the high-resolution resource with undefined contents; the caller re-uploads the
+    // evicted mips (a streaming path does that as the high mips come back into view). Returns the
+    // bytes allocated. Throws when the high mips are already resident.
+    [[nodiscard]] std::uint64_t promote_texture_mips(const Texture2D& texture) const;
+    // Streams tightly packed mips through the dedicated COPY queue as one batch. An evicted
+    // streaming texture is promoted first, so the high-resolution resource exists before the copies
+    // are recorded. Every payload is copied into the staging ring before the call returns. Returns
+    // the COPY-queue fence covering the batch (0 for an empty batch); draws and readbacks that touch
+    // the texture already wait for it, and `wait_copy_fence` observes it explicitly.
+    [[nodiscard]] std::uint64_t stream_texture_mips(
+        const Texture2D& texture, std::span<const TextureMipUpload> mips) const;
+    // Waits for a COPY-queue fence value without draining the direct queue.
+    void wait_copy_fence(std::uint64_t value) const;
     void upload(const Texture2D& destination, std::span<const std::byte> pixels, std::uint32_t mip = 0) const;
     void upload(const Texture2D& destination, const LinearRgba8View& pixels) const;
     void enqueue_upload(const Texture2D& destination, std::span<const std::byte> pixels, std::uint32_t mip = 0) const;
@@ -264,6 +416,10 @@ public:
     void advance_frame() const;
     void set_vram_budget_override(std::uint64_t bytes) const;
     std::size_t trim_vram_to_budget(std::uint64_t target_budget_bytes = 0ULL) const;
+    // Returns empty heap chunks whose GPU work provably completed to the driver. A chunk whose
+    // quiescence proof (the last submitted sequence of both queues when it emptied) has not been
+    // reached stays reserved. Returns the number of reclaimed chunks.
+    std::size_t reclaim_empty_heap_chunks() const;
     void touch_resource(const Texture2D& texture) const;
     void touch_resource(const Buffer& buffer) const;
     void set_texture_pinned(const Texture2D& texture, bool pinned) const;
@@ -273,6 +429,11 @@ public:
     [[nodiscard]] std::uint32_t texture_first_resident_mip(const Texture2D& texture) const;
     [[nodiscard]] bool is_texture_resident(const Texture2D& texture) const;
     [[nodiscard]] MemoryStats memory_stats() const;
+    // CPU-side monitoring: transfer churn and residency activity since the previous call, plus the
+    // frame rate implied by `advance_frame`. The first call establishes a baseline and reports zero
+    // deltas. This is instrumentation, not a GPU timer; use enable_blit_gpu_timing for GPU intervals.
+    [[nodiscard]] PerformanceSnapshot performance_snapshot() const;
+    void reset_performance_baseline() const;
 
     void wait_idle() const;
 
@@ -280,11 +441,23 @@ private:
     [[nodiscard]] const Buffer::Resource& check_range(
         const Buffer& buffer, std::size_t offset, std::size_t bytes) const;
     [[nodiscard]] const Texture2D::Resource& check_texture(const Texture2D& texture) const;
+    [[nodiscard]] Texture2D::Resource& check_texture_mutable(const Texture2D& texture) const;
+    // Releases one streaming texture's high-resolution resource; the caller has validated the state.
+    std::uint64_t evict_streaming_head(Texture2D::Resource& texture) const;
+    // Evicts unpinned streaming textures, coldest first, until tracked VRAM is under 85% of the
+    // effective budget. Returns the number of high-resolution resources released.
+    std::size_t evict_streaming_mips_for_budget(std::uint64_t target_budget_bytes) const;
+    [[nodiscard]] Texture2D create_texture2d_impl(std::uint32_t width, std::uint32_t height,
+                                                  TextureFormat format, TextureUsage usage,
+                                                  std::uint32_t mip_levels,
+                                                  std::uint32_t head_mips) const;
     void upload_buffer_range(const Buffer& destination, std::size_t offset,
                              std::span<const std::byte> bytes, bool synchronous) const;
     void upload_texture(const Texture2D::Resource& texture, const LinearRgba8View& pixels, bool synchronous) const;
-    void upload_texture_rows(const Texture2D::Resource& texture, const std::byte* pixels,
-                             std::size_t pitch, bool synchronous, std::uint32_t mip) const;
+    // Returns the COPY-queue fence that covers the upload (0 for a synchronous upload).
+    std::uint64_t upload_texture_rows(const Texture2D::Resource& texture, const std::byte* pixels,
+                                      std::size_t pitch, bool synchronous,
+                                      std::uint32_t mip) const;
 
     std::shared_ptr<State> state_;
 };
