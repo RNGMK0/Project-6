@@ -34,8 +34,44 @@ void require(bool condition, const char* message) {
 
 int main(int argc, char** argv) {
     const std::string trace_path = argc > 1 ? argv[1] : "renderer-trace-cooperative.jsonl";
+    auto adapter = project6::rhi::Adapter::Warp;
+    bool validate = false;
+    bool check_non_common = false;
+    bool check_foreign = false;
+    bool check_release_before_bind = false;
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view option(argv[i]);
+        if (option == "--hardware") adapter = project6::rhi::Adapter::Hardware;
+        else if (option == "--validate") validate = true;
+        else if (option == "--check-non-common") check_non_common = true;
+        else if (option == "--check-foreign") check_foreign = true;
+        else if (option == "--check-release-before-bind") check_release_before_bind = true;
+        else return 2;
+    }
     try {
-        project6::rhi::Device device(project6::rhi::Adapter::Warp);
+        if (validate) project6::rhi::Device::enable_gpu_validation();
+        project6::rhi::Device device(adapter);
+
+        if (check_foreign) {
+            project6::rhi::Device owner(adapter);
+            auto buffer = owner.create_buffer(4096);
+            try {
+                (void)device.bind_buffer_srv(buffer);
+            } catch (const std::invalid_argument&) {
+                return 0;
+            }
+            throw std::runtime_error("The bind did not reject a buffer owned by another device");
+        }
+
+        if (check_non_common) {
+            auto buffer = device.create_buffer(4096);
+            device.transition_buffer(buffer, project6::rhi::ResourceState::CopySource);
+            device.wait_idle();
+            const auto fence = device.bind_buffer_srv(buffer);
+            device.wait_fence(fence);
+            device.check_gpu_validation();
+            return 0;
+        }
 
         // Advance the COPY timeline so the routed upload's fence is distinct.
         auto scratch = device.create_buffer(0x40);
@@ -74,6 +110,14 @@ int main(int argc, char** argv) {
             backing, "0x4ec5496");
         require(created.has_value(), "The authored grcBuffer was not routed");
 
+        if (check_release_before_bind) {
+            host.released(*created, "0x2496d47", 0);
+            host.flush();
+            require(!bridge.find_by_guest_gpu(guest_gpu).has_value(),
+                    "An unselected destroyed buffer kept its guest GPU registration");
+            return 0;
+        }
+
         require(!host.bind(guest_gpu.value + 0x80, "game-direct"),
                 "Bound an address that does not belong to a routed buffer");
         require(host.bind(guest_gpu.value, "game-direct"), "The native root-SRV bind failed");
@@ -95,7 +139,8 @@ int main(int argc, char** argv) {
         out.close();
         require(out.good(), "Writing the cooperative trace failed");
 
-        std::cout << "Cooperative WARP fixture: one routed buffer, native root-SRV bind and fence-gated reclamation\n"
+        if (validate) device.check_gpu_validation();
+        std::cout << "Cooperative fixture: one routed buffer, native root-SRV bind and fence-gated reclamation\n"
                   << "trace=" << trace_path << " resource=" << created->value
                   << " bind_fence=" << host.last_bound_fence() << '\n'
                   << "no game draw or present observed; frame lifecycle stays incomplete\n";

@@ -88,6 +88,7 @@ struct HostState {
 
     static RendererTraceRecorderOptions recorder_options(std::string capture_id) {
         RendererTraceRecorderOptions value;
+        value.origin_kind = "live_session";
         value.session_id = "cooperative-live";
         value.origin_id = "xcl-cooperative-host";
         value.capture_run_id = std::move(capture_id);
