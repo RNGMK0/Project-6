@@ -181,6 +181,32 @@ void test_bridge_end_to_end(Device& dev) {
               bridge.retire_completed_fences(2U) == 1U,
           "Retiring the current address registration must unlink it");
 
+  const ObservedBufferBinding observed{0xCAFEU, 0xBABEU, buf_cpu, {0x12340000ULL}};
+  const auto paired = bridge.create_observed_buffer(observed, buf_data);
+  require(paired.has_value() && bridge.find_observed_buffer(observed.object) == paired &&
+              bridge.find_by_guest_cpu(observed.backing) == paired &&
+              bridge.find_by_guest_gpu(observed.gpu_address) == paired &&
+              !bridge.find_by_guest_gpu({0x9000010000ULL}),
+          "Observed buffer registration did not use the captured addresses");
+  require(bridge.readback_buffer(*paired, 0, buf_data.size()) == buf_data,
+          "Observed buffer payload did not reach the native resource");
+  require(!bridge.create_observed_buffer(observed, buf_data) &&
+              !bridge.create_observed_buffer({1U, 2U, observed.backing, {3U}}, buf_data) &&
+              !bridge.create_observed_buffer({1U, 2U, {3U}, observed.gpu_address}, buf_data),
+          "An observed resource overwrote an active lifetime or address");
+  require(!bridge.retire_observed_buffer(*paired, observed.object, 3U, observed.backing, 4U) &&
+              bridge.retire_observed_buffer(*paired, observed.object, observed.original_resource, observed.backing, 4U) &&
+              !bridge.find_observed_buffer(observed.object) && bridge.retire_completed_fences(3U) == 0U,
+          "Observed buffer retirement ignored provenance or its fence gate");
+  const auto reused = bridge.create_observed_buffer(observed, buf_data);
+  require(reused.has_value() && reused != paired &&
+              !bridge.retire_observed_buffer(*paired, observed.object, observed.original_resource, observed.backing, 4U) &&
+              bridge.retire_completed_fences(4U) == 1U && bridge.find_observed_buffer(observed.object) == reused,
+          "An older retirement affected the reused observed buffer lifetime");
+  require(bridge.retire_observed_buffer(*reused, observed.object, observed.original_resource, observed.backing, 5U) &&
+              bridge.retire_completed_fences(5U) == 1U,
+          "Could not retire the current observed buffer lifetime");
+
   // 2. Raw 14-byte grcTexture (`tex+0x38..+0x45`): 64x64 RGBA8 7-mip streaming (`residency=0x10`),
   //    resident from mip 2 (`16x16`), Xbox tiled Sw4KBS detile -> mip-clamped blit -> RT readback!
   std::vector<std::byte> raw_tex(14, std::byte{0});

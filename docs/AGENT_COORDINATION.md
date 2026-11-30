@@ -21,6 +21,10 @@ storage extent and a lifetime identity in addition to any guest address.
 The bridge's address lookups resolve the latest registration. Scheduling
 retirement of a previous resource ID preserves the current lookup and
 retains the retired native handle through the existing fence path.
+`ScarlettRhiBridge::create_observed_buffer` uses the backend's existing buffer
+and staging paths. Its original object, resource, and address keys are supplied
+by the integration layer. The new entry stores no CPU shadow and needs no new
+allocator or GPU virtual-address translation.
 
 ## Shared RTX lease
 

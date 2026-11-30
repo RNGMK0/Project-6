@@ -64,6 +64,10 @@ hardware.
   distinguish failed, backing-only, and resource-bearing returns in an exact
   non-executing title mapping. Resource retirement preserves newer address
   registrations when an older handle retires. All 20 strict CTest cases passed.
+- `ScarlettRhiBridge` can register an observed object and original resource
+  with its distinct guest CPU and GPU addresses and an explicit initial
+  backing snapshot. WARP verified the bytes, refused address collisions,
+  and kept a reused lifetime isolated from an older fence retirement.
 - Live acceptance still needs an authorized offline host event, a validated
   call path into `ScarlettRhiBridge`, shader execution and a native frame.
 

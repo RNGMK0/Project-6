@@ -349,6 +349,58 @@ HostResourceId ScarlettRhiBridge::create_buffer_from_raw(std::span<const std::by
   return id;
 }
 
+std::optional<HostResourceId> ScarlettRhiBridge::create_observed_buffer(
+    const ObservedBufferBinding& binding, std::span<const std::byte> initial_bytes) {
+  if (binding.object == 0 || binding.original_resource == 0 || binding.backing.value == 0 ||
+      binding.gpu_address.value == 0 || initial_bytes.empty()) return std::nullopt;
+
+  std::lock_guard lock(mutex_);
+  if (observed_buffer_index_.contains(binding.object) || cpu_index_.contains(binding.backing.value) ||
+      gpu_index_.contains(binding.gpu_address.value)) return std::nullopt;
+
+  auto buffer = host_device_.create_buffer(initial_bytes.size());
+  host_device_.upload(buffer, 0, initial_bytes);
+  const HostResourceId id{next_id_++};
+  TrackedResourceMetadata meta;
+  meta.id = id;
+  meta.guest_cpu = binding.backing;
+  meta.guest_gpu = binding.gpu_address;
+  meta.byte_size = initial_bytes.size();
+
+  try {
+    resources_.emplace(id.value, Entry{meta, std::move(buffer), binding.object, binding.original_resource});
+    observed_buffer_index_.emplace(binding.object, id);
+    cpu_index_.emplace(binding.backing.value, id);
+    gpu_index_.emplace(binding.gpu_address.value, id);
+    record_transfer_locked({TransferDirection::GuestToHost, id, 0U, initial_bytes.size(), next_fence_++});
+  } catch (...) {
+    gpu_index_.erase(binding.gpu_address.value);
+    cpu_index_.erase(binding.backing.value);
+    observed_buffer_index_.erase(binding.object);
+    resources_.erase(id.value);
+    throw;
+  }
+  return id;
+}
+
+std::optional<HostResourceId> ScarlettRhiBridge::find_observed_buffer(std::uint64_t object) const noexcept {
+  std::lock_guard lock(mutex_);
+  const auto it = observed_buffer_index_.find(object);
+  return it != observed_buffer_index_.end() ? std::optional<HostResourceId>(it->second) : std::nullopt;
+}
+
+bool ScarlettRhiBridge::retire_observed_buffer(HostResourceId expected, std::uint64_t object,
+    std::uint64_t original_resource, GuestCpuAddress backing, std::uint64_t completion_fence) {
+  std::lock_guard lock(mutex_);
+  const auto entry = resources_.find(expected.value);
+  if (object == 0 || entry == resources_.end() || entry->second.observed_object != object ||
+      entry->second.observed_original_resource != original_resource || entry->second.meta.guest_cpu != backing) {
+    return false;
+  }
+  schedule_retire_locked(expected, completion_fence);
+  return true;
+}
+
 HostResourceId ScarlettRhiBridge::create_texture2d_from_raw(
     std::span<const std::byte> raw_tex_desc_14b,
     GuestCpuAddress guest_cpu,
@@ -669,6 +721,10 @@ std::vector<std::byte> ScarlettRhiBridge::readback_buffer(HostResourceId id,
 
 void ScarlettRhiBridge::schedule_retire(HostResourceId id, std::uint64_t completion_fence) {
   std::lock_guard lock(mutex_);
+  schedule_retire_locked(id, completion_fence);
+}
+
+void ScarlettRhiBridge::schedule_retire_locked(HostResourceId id, std::uint64_t completion_fence) {
   const auto it = resources_.find(id.value);
   if (it == resources_.end()) {
     throw std::invalid_argument("Cannot schedule retirement of unknown resource");
@@ -676,8 +732,10 @@ void ScarlettRhiBridge::schedule_retire(HostResourceId id, std::uint64_t complet
   const std::uint64_t host_fence = host_device_.current_fence();
   const auto cpu_address = it->second.meta.guest_cpu;
   const auto gpu_address = it->second.meta.guest_gpu;
+  const auto observed_object = it->second.observed_object;
   pending_retirements_.emplace_back(completion_fence, host_fence, std::move(it->second));
 
+  if (observed_object != 0) observed_buffer_index_.erase(observed_object);
   // A newer resource may already own either address lookup.
   const auto cpu = cpu_index_.find(cpu_address.value);
   if (cpu != cpu_index_.end() && cpu->second == id) {
