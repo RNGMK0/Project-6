@@ -236,6 +236,19 @@ void test_rejects_null_objects() {
     require(rejected, "Adoption accepted a null DIRECT queue");
 }
 
+void test_texture_release_after_device_removal() {
+    ExternalDevice external(true);
+    auto device = Device::adopt(Adapter::Warp, external.contract(true, false), test_options());
+    ComPtr<ID3D12Device5> removable;
+    require(SUCCEEDED(external.device.As(&removable)), "WARP device lacks explicit removal support");
+    {
+        auto texture = device.create_rgba8_texture(16U, 16U);
+        project6::rhi::detail::DeviceTestAccess::mark_head_fence_unknown(device, texture);
+        removable->RemoveDevice();
+        require(FAILED(external.device->GetDeviceRemovedReason()), "WARP device removal was not recorded");
+    }
+}
+
 void test_hardware_adoption() {
     ExternalDevice external(false);
     auto device = Device::adopt(Adapter::Hardware, external.contract(), test_options());
@@ -263,6 +276,7 @@ int main(int argc, char** argv) {
         test_rejects_foreign_device_queue();
         test_refuses_silent_warp_for_hardware();
         test_rejects_null_objects();
+        test_texture_release_after_device_removal();
         if (hardware) {
             test_hardware_adoption();
             std::cout << "native device adoption: WARP and hardware checks passed\n";

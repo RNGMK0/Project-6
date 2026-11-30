@@ -2286,8 +2286,16 @@ struct Device::Texture2D::Resource {
     void require_resident_mip(UINT mip) const;
 
     ~Resource() {
-        if (owner && (head_fence_unknown || tail_fence_unknown)) {
-            owner->wait_idle();
+        if (owner && (head_fence_unknown || tail_fence_unknown) &&
+            SUCCEEDED(owner->device->GetDeviceRemovedReason())) {
+            try {
+                owner->wait_idle();
+            } catch (...) {
+                // A removed device cannot execute the work. A live device still needs proof.
+                if (SUCCEEDED(owner->device->GetDeviceRemovedReason())) {
+                    std::terminate();
+                }
+            }
         }
         if (owner) {
             owner->release_texture_srv(*this);
@@ -2299,18 +2307,16 @@ struct Device::Texture2D::Resource {
         if (owner && tail_vram_id != 0ULL && !tail_fence_unknown) {
             owner->retire_resource(tail_vram_id, tail_direct_fence, tail_copy_fence);
         }
-        texture.Reset();
-        tail.Reset();
         if (owner) {
             if (vram_id != 0ULL) {
                 owner->release_vram_allocation(
                     vram_id, block, head_fence_unknown ? 0ULL : head_direct_fence,
-                    head_fence_unknown ? 0ULL : head_copy_fence);
+                    head_fence_unknown ? 0ULL : head_copy_fence, std::move(texture));
             }
             if (tail_vram_id != 0ULL) {
                 owner->release_vram_allocation(
                     tail_vram_id, tail_block, tail_fence_unknown ? 0ULL : tail_direct_fence,
-                    tail_fence_unknown ? 0ULL : tail_copy_fence);
+                    tail_fence_unknown ? 0ULL : tail_copy_fence, std::move(tail));
             }
         }
         if (owner && split) {
@@ -2322,6 +2328,14 @@ struct Device::Texture2D::Resource {
         }
     }
 };
+
+#if defined(PROJECT6_COPY_FAULT_TESTING)
+void detail::DeviceTestAccess::mark_head_fence_unknown(const Device& device,
+                                                        const Device::Texture2D& texture) {
+    (void)device.check_texture(texture);
+    texture.resource_->head_fence_unknown = true;
+}
+#endif
 
 void Device::Texture2D::Resource::require_resident_mip(UINT mip) const {
     if (mip >= mips.size()) {
