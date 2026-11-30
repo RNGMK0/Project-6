@@ -26,16 +26,15 @@ Isolated XCL bridge worktree: `D:\Project 6\xcl-antigravity-bridge` (built at `D
 
 ## Reproduce the Live Native Bridge Run (Interactive Desktop)
 
-Run from an interactive PowerShell window so the 1280×720 XCL window appears on your main desktop:
+Use the permanent interactive launcher (`Launch-Project6-Interactive.ps1`). Even when invoked from a non-interactive or isolated agent desktop (`WinSta0\exebox-*`), it dispatches via an on-demand Interactive Scheduled Task onto `WinSta0\Default`, holds `tools\with-gpu-lock.ps1` for the full lifetime of `xcl.exe`, preserves the warm shader cache and bridge env vars, verifies the child `XCLGameWindow` HWND, and never auto-closes:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "D:\Project 6\rhi-antigravity-integration\tools\with-gpu-lock.ps1" `
-  powershell -NoProfile -ExecutionPolicy Bypass -File "D:\Project 6\rhi-antigravity-integration\tools\xcl\run_live_native_bridge.ps1" `
-  -Xcl "D:\Project 6\build-xcl-antigravity-bridge\release\xcl.exe" `
-  -Title "D:\XBOX DUMP PROJECT 6\XBOX DUMP PROJECT 6\game_scarlett_master.exe" `
-  -BridgeDll "D:\Project 6\build-antigravity-integration\Release\project6_xcl_bridge.dll" `
-  -EvidenceDir "D:\Project 6\build-xcl-antigravity-bridge\live-manual-001"
+powershell -NoProfile -ExecutionPolicy Bypass -File "D:\Project 6\rhi-antigravity-integration\Launch-Project6-Interactive.ps1"
 ```
+
+- Verified live on `WinSta0\Default` (`SessionId = 1`, `HWND 0x20AB8`, `Class: XCLGameWindow`, `1296×759` outer / `1280×720` client on `\\.\DISPLAY1`, `Visible: true`, `Minimized: false`, `Cloaked: 0`), confirmed visible by user.
+- Live trace `xcl-live-interactive-1796060474397.jsonl` (SHA-256 `db29c91b870afb73a87687d7e5e15142c157e8edf2986a931a0fba142ae365d8`) validated `COMPLETE` by `tools/renderer_trace_validate.py`.
+- Note: The live session presented 5,416 frames (~29 FPS) before hitting `0x887A0007` (`DXGI_ERROR_DEVICE_RESET`) during `1024×1024` BC1/BC7 placed-texture creation at 32,854 / 36,565 MB system commit (confirming the M11 4 GB VRAM / 16 GB RAM budget bottleneck).
 
 ## Next Actionable Steps (M8 -> M10 -> M11)
 
