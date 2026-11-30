@@ -11,7 +11,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iomanip>
 #include <iostream>
+#include <numeric>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -1308,6 +1310,120 @@ void test_descriptor_pool_rebinding(Adapter adapter) {
             "Peak descriptor use must match the number of distinct sampled textures");
 }
 
+void benchmark_mip_eviction_stall(Adapter adapter) {
+    DeviceOptions opts;
+    opts.staging_ring_bytes = 32ULL * 1024ULL * 1024ULL;
+    opts.heap_chunk_bytes = 8ULL * 1024ULL * 1024ULL;
+    opts.enable_heap_suballocation = true;
+    Device dev(adapter, opts);
+
+    constexpr std::uint32_t heavy_dim = 2048U;
+    constexpr std::uint32_t tex_dim = 256U;
+    constexpr std::uint32_t head_mips = 3U;
+    constexpr std::uint32_t total_mips = 9U;
+
+    const auto make_pixels = [](std::uint32_t dim, std::uint8_t value) {
+        std::vector<std::byte> pixels(static_cast<std::size_t>(dim) * dim * 4U,
+                                      static_cast<std::byte>(value));
+        for (std::size_t i = 3U; i < pixels.size(); i += 4U) {
+            pixels[i] = std::byte{255};
+        }
+        return pixels;
+    };
+
+    auto heavy_src = dev.create_rgba8_texture(heavy_dim, heavy_dim, TextureUsage::Sampled);
+    auto heavy_dst = dev.create_rgba8_texture(heavy_dim, heavy_dim, TextureUsage::RenderTarget);
+    dev.upload(heavy_src, make_pixels(heavy_dim, 0x33U));
+
+    auto copy_buf = dev.create_buffer(8ULL * 1024ULL * 1024ULL);
+    const std::vector<std::byte> copy_payload(copy_buf.size(), std::byte{0x55});
+
+    auto streamed = dev.create_streaming_texture2d(tex_dim, tex_dim, TextureFormat::Rgba8Unorm,
+                                                   head_mips, total_mips);
+    const auto head_mip0 = make_pixels(tex_dim, 0xA1U);
+    const auto tail_mip = make_pixels(tex_dim >> head_mips, 0x42U);
+    dev.upload(streamed, head_mip0, 0U);
+    dev.upload(streamed, tail_mip, head_mips);
+    auto sample_rt = dev.create_rgba8_texture(tex_dim, tex_dim, TextureUsage::RenderTarget);
+    dev.blit(streamed, sample_rt);
+    dev.wait_idle();
+
+    constexpr int warmup_rounds = 2;
+    constexpr int measured_rounds = 12;
+    std::vector<double> samples_ms;
+    samples_ms.reserve(measured_rounds);
+    std::uint64_t full_drains = 0ULL;
+    std::uint64_t total_reclaimed = 0ULL;
+
+    for (int round = 0; round < warmup_rounds + measured_rounds; ++round) {
+        if (!streamed.high_mips_resident()) {
+            (void)dev.promote_texture_mips(streamed);
+            dev.upload(streamed, head_mip0, 0U);
+            dev.wait_idle();
+        }
+        (void)dev.enqueue_upload(copy_buf, 0U, copy_payload);
+        dev.blit(heavy_src, heavy_dst);
+        dev.blit(heavy_src, heavy_dst);
+
+        const std::uint64_t submitted = dev.current_fence();
+        const std::uint64_t before_done = dev.completed_fence();
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::uint64_t reclaimed = dev.evict_texture_mips(streamed);
+        const auto t1 = std::chrono::steady_clock::now();
+        const std::uint64_t after_done = dev.completed_fence();
+
+        require(reclaimed > 0ULL && !streamed.high_mips_resident(),
+                "Benchmark eviction must demote the streaming head");
+        dev.wait_idle();
+
+        if (round >= warmup_rounds) {
+            const double elapsed_ms =
+                std::chrono::duration<double, std::milli>(t1 - t0).count();
+            samples_ms.push_back(elapsed_ms);
+            total_reclaimed += reclaimed;
+            if (submitted > before_done && after_done >= submitted) {
+                ++full_drains;
+            }
+        }
+    }
+
+    std::vector<double> sorted = samples_ms;
+    std::sort(sorted.begin(), sorted.end());
+    const double sum_ms = std::accumulate(samples_ms.begin(), samples_ms.end(), 0.0);
+    const double avg_ms = sum_ms / static_cast<double>(samples_ms.size());
+    const auto pct = [&](double q) {
+        const std::size_t idx =
+            std::min(sorted.size() - 1U, static_cast<std::size_t>(q * static_cast<double>(sorted.size() - 1U)));
+        return sorted[idx];
+    };
+
+    const auto s = dev.memory_stats();
+    const auto& info = dev.adapter_info();
+    std::cout << std::fixed << std::setprecision(4)
+              << "{\"bench\":\"mip_eviction_unrelated_work\""
+              << ",\"vendor\":" << info.vendor_id << ",\"device\":" << info.device_id
+              << ",\"rounds\":" << measured_rounds
+              << ",\"full_queue_drains\":" << full_drains
+              << ",\"evict_min_ms\":" << sorted.front()
+              << ",\"evict_p50_ms\":" << pct(0.50)
+              << ",\"evict_p95_ms\":" << pct(0.95)
+              << ",\"evict_max_ms\":" << sorted.back()
+              << ",\"evict_avg_ms\":" << avg_ms
+              << ",\"total_reclaimed_bytes\":" << total_reclaimed
+              << ",\"local_budget_bytes\":" << s.local_budget_bytes
+              << ",\"local_usage_bytes\":" << s.local_usage_bytes
+              << ",\"nonlocal_budget_bytes\":" << s.nonlocal_budget_bytes
+              << ",\"nonlocal_usage_bytes\":" << s.nonlocal_usage_bytes
+              << ",\"process_private_bytes\":" << s.process_private_bytes
+              << ",\"process_working_set_bytes\":" << s.process_working_set_bytes
+              << ",\"heap_capacity_bytes\":" << s.heap_capacity_bytes
+              << ",\"heap_allocated_bytes\":" << s.heap_allocated_bytes
+              << ",\"heap_free_bytes\":" << s.heap_free_bytes
+              << ",\"staging_ring_capacity_bytes\":" << s.staging_ring_capacity_bytes
+              << ",\"descriptor_pool_live\":" << s.descriptor_pool_live
+              << ",\"descriptor_pool_pages\":" << s.descriptor_pool_pages << "}\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1315,6 +1431,7 @@ int main(int argc, char** argv) {
     bool validate = false;
     bool allocator_only = false;
     bool stats_only = false;
+    bool bench_eviction = false;
     double soak_seconds = 0.0;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
@@ -1333,6 +1450,8 @@ int main(int argc, char** argv) {
         } else if (arg == "--stats") {
             // One-shot footprint report (M17 baseline); no test work is run.
             stats_only = true;
+        } else if (arg == "--bench-eviction") {
+            bench_eviction = true;
         } else if (arg == "--allocator-only") {
             // Portable allocator coverage (size classes, quiescence matrix, hardening): no device.
             allocator_only = true;
@@ -1344,6 +1463,10 @@ int main(int argc, char** argv) {
     try {
         if (validate) {
             Device::enable_gpu_validation();
+        }
+        if (bench_eviction) {
+            benchmark_mip_eviction_stall(adapter);
+            return 0;
         }
         if (stats_only) {
             Device report(adapter);

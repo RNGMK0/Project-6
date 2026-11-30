@@ -14,6 +14,10 @@
 
 namespace project6::rhi {
 
+namespace detail {
+struct DeviceTestAccess;
+}
+
 enum class Adapter {
     Hardware,
     Warp,
@@ -203,6 +207,7 @@ public:
 
     private:
         friend class Device;
+        friend struct detail::DeviceTestAccess;
         struct Resource;
 
         explicit Buffer(std::unique_ptr<Resource> resource);
@@ -224,6 +229,7 @@ public:
 
     private:
         friend class Device;
+        friend struct detail::DeviceTestAccess;
         struct Resource;
 
         explicit Texture2D(std::unique_ptr<Resource> resource);
@@ -238,6 +244,7 @@ public:
 
     private:
         friend class Device;
+        friend struct detail::DeviceTestAccess;
         struct Resource;
 
         explicit WindowSurface(std::unique_ptr<Resource> resource);
@@ -280,6 +287,7 @@ public:
 
     private:
         friend class Device;
+        friend struct detail::DeviceTestAccess;
         struct Resource;
 
         explicit MappedBuffer(std::unique_ptr<Resource> resource);
@@ -438,11 +446,13 @@ public:
     void wait_idle() const;
 
 private:
+    friend struct detail::DeviceTestAccess;
     [[nodiscard]] const Buffer::Resource& check_range(
         const Buffer& buffer, std::size_t offset, std::size_t bytes) const;
     [[nodiscard]] const Texture2D::Resource& check_texture(const Texture2D& texture) const;
     [[nodiscard]] Texture2D::Resource& check_texture_mutable(const Texture2D& texture) const;
-    // Releases one streaming texture's high-resolution resource; the caller has validated the state.
+    // Schedules fence-guarded retirement of one streaming texture's high-resolution resource and
+    // switches subsequent draws to the resident tail; caller has validated the state.
     std::uint64_t evict_streaming_head(Texture2D::Resource& texture) const;
     // Evicts unpinned streaming textures, coldest first, until tracked VRAM is under 85% of the
     // effective budget. Returns the number of high-resolution resources released.
@@ -461,5 +471,14 @@ private:
 
     std::shared_ptr<State> state_;
 };
+
+namespace detail {
+
+struct DeviceTestAccess {
+    static void mark_head_fence_unknown(const Device& device, const Device::Texture2D& texture);
+    [[nodiscard]] static std::size_t pending_deferred_reclamations(const Device& device);
+};
+
+} // namespace detail
 
 } // namespace project6::rhi
