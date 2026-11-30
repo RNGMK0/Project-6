@@ -156,3 +156,64 @@ Full contract table and ordering rules: `docs/MEMORY_ARCHITECTURE.md` §5.
   fences with a test that unrelated queued work no longer blocks retirement; then complete the M17
   measurement baseline (live bytes, heap capacity, fragmentation, staging/fallback peaks, descriptor
   pressure, DXGI usage/budget, process footprint) on the RTX 3050.
+
+## Eviction resumed on current main (2026-11-30)
+
+Branch `eviction/deferred-mip-retirement-final` (worktree
+`D:\Project 6\rhi-eviction-final`) replays the recovered work onto `main`
+`ea47330`. `1ce2b9d` (merged PR #6) has the same tree as the old checkpoint
+base `b2ed473`, so the replay is directly comparable.
+
+- `ecd98bc`: recovered asynchronous streaming eviction (`5e0b275`). The five
+  `src/d3d12_device.cpp` conflicts take the per-head/per-tail Direct and Copy
+  fence tracking and `record_direct` calls, while keeping `bool pinned`, the
+  `b2ed473` `mip_valid` assignments in copy, copy-reinterpret, clear and blit,
+  and the `require_resident_mip` bounds check.
+- `b0e1fd3`: physical mip retirement after the deferred fences (`02806c3`).
+- New regression `test_deferred_eviction_lifetime`: eviction returns with a
+  pre-eviction draw and unrelated COPY work pending; the already-submitted
+  draw still reads the old high-resolution backing; a later draw samples the
+  resident tail; the unrelated copy lands intact; the old allocation leaves
+  heap accounting only after completion, and the tail survives.
+
+Verification on `ea47330` + `ecd98bc` + `b0e1fd3` + the regression:
+
+```text
+strict x64 MSVC 19.44 Release /W4 /WX /EHsc /GR : clean
+ctest -C Release                                : 23/23 passed
+rhi_memory_manager_test --warp --validate        : passed
+rhi_memory_manager_test --hardware --validate    : passed on RTX 3050 Laptop (10de:25a2)
+rhi_memory_manager_test --hardware --bench-eviction : 12 rounds, 0 full drains,
+  evict_p50 0.0019 ms, max 0.0068 ms, 4,718,592 bytes reclaimed
+WARP benchmark                                  : 12 rounds, 0 full drains,
+  evict_p50 0.0072 ms, max 0.0103 ms, 4,718,592 bytes reclaimed
+```
+
+The preserved baseline measured 12 full drains with median 0.0087 ms (WARP)
+and 0.0045 ms (RTX) before deferred retirement. The replayed branch keeps
+zero full drains and lower medians.
+
+### Verified tip (2026-11-30)
+
+- Branch `eviction/deferred-mip-retirement-final`.
+- Verified code tip: `a5f87125d7d75ba44bf0293d3d02d4ed56f0c1c0` (`ecd98bc` +
+  `b0e1fd3` + the deferred-lifetime regression).
+- This handoff edit itself is a documentation-only follow-up on that tip; CI
+  also runs on the follow-up branch head.
+- Commands actually run: strict x64 MSVC 19.44 Release build
+  `/W4 /WX /EHsc /GR`; `ctest --test-dir build-eviction-final -C Release
+  --output-on-failure` -> **23/23 passed**;
+  `rhi_memory_manager_test --warp --validate` -> passed;
+  `rhi_memory_manager_test --hardware --validate` -> passed on RTX 3050 Laptop;
+  `rhi_memory_manager_test --warp --bench-eviction` and
+  `--hardware --bench-eviction` -> 12 rounds, 0 full drains, 4,718,592 bytes
+  reclaimed.
+- CI on the verified tip: [run 46402407935](https://github.com/RNGMK0/Project-6/actions/runs/46402407935),
+  `warp` completed successfully.
+- Live branch tip and its CI: `git rev-parse
+  eviction/deferred-mip-retirement-final` and
+  https://github.com/RNGMK0/Project-6/actions?query=branch%3Aeviction%2Fdeferred-mip-retirement-final
+  (stable, always resolves to the current head).
+- Next action: maintainer review and merge. Keep this branch separate from the
+  compatibility host and recorder PRs. No live GPU prerequisite blocks this
+  slice.
