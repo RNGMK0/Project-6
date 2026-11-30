@@ -89,6 +89,10 @@ hardware.
   The authored test verifies a nonzero first vertex and denials for a wrong
   list and wrong site. Static lifecycle evidence now distinguishes checked
   device initialization, resource reset and stale global slots after shutdown.
+- The inline nonindexed emission now captures the same draw range before
+  command-cursor publication. The exact mapped harness accepted both packet
+  headers and rejected invalid cursor advances and start instances. All 20
+  strict CTests passed.
 
 ## Verified baseline
 

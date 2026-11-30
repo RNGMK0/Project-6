@@ -46,6 +46,8 @@ enum class DrawProbeStatus : std::uint32_t {
     ContextUnavailable,
     InstructionMismatch,
     CommandListMismatch,
+    PacketUnavailable,
+    PacketShapeMismatch,
 };
 
 enum DrawContextPresence : std::uint32_t {
@@ -186,6 +188,13 @@ extern "C" P6_RAGE_RUNTIME_API DrawProbeStatus p6_rage_observe_nonindexed_draw_v
     const PassiveSession* session, const void* original_instruction, const void* render_ctx,
     const void* command_list, std::uint32_t vertex_count, std::uint32_t instance_count,
     std::uint32_t first_vertex, NonIndexedDrawObservation* observation) noexcept;
+
+// At the verified inline publication instruction, the five packet dwords have
+// been written. Capture RSI (RenderCtx), RDI (list) and RAX (next cursor)
+// before the title publishes the new cursor. The snapshot is synchronous.
+extern "C" P6_RAGE_RUNTIME_API DrawProbeStatus p6_rage_observe_inline_nonindexed_draw_v1(
+    const PassiveSession* session, const void* original_instruction, const void* render_ctx,
+    const void* command_list, const void* next_cursor, NonIndexedDrawObservation* observation) noexcept;
 
 // Capture original RCX and RDX before the selected buffer call and capture AL
 // at its return, on the same thread and before the caller resumes. Use the

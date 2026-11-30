@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <array>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -459,6 +460,31 @@ void verify_mapped_session(const wchar_t* path) {
                 vertex_count, 1, first_vertex, &recorded) == DrawProbeStatus::UnrecognizedReturnAddress,
             "Confused the nonindexed call instruction with its return site");
     std::cout << "Verified the mapped nonindexed draw dispatch and authored arguments\n";
+    std::vector<std::byte> inline_list(0x30);
+    std::array<std::uint32_t, 5> inline_packet{0x4003c300, 2, vertex_count, first_vertex, 0};
+    const auto cursor = reinterpret_cast<std::uintptr_t>(inline_packet.data());
+    const auto* next_cursor = reinterpret_cast<const std::byte*>(inline_packet.data()) + sizeof(inline_packet);
+    const auto next = reinterpret_cast<std::uintptr_t>(next_cursor);
+    set(inline_list, 0x18, static_cast<std::uint64_t>(cursor));
+    set(inline_list, 0x28, static_cast<std::uint64_t>(next));
+    set(context, 0x127c8, static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(inline_list.data())));
+    const auto* publish = base + 0x0bffb2;
+    const auto observe_inline = [&](const void* advance) {
+        return p6_rage_observe_inline_nonindexed_draw_v1(session, publish, context.data(), inline_list.data(),
+                                                        advance, &recorded);
+    };
+    require(observe_inline(next_cursor) == DrawProbeStatus::Observed && recorded.context.call_rva == 0x0bffb2 &&
+                recorded.vertex_count == vertex_count && recorded.instance_count == 2 &&
+                recorded.first_vertex == first_vertex && recorded.first_instance == 0,
+            "Did not decode the authored nonindexed packet in original order");
+    inline_packet[0] = 0x4003e600;
+    require(observe_inline(next_cursor) == DrawProbeStatus::Observed &&
+                observe_inline(next_cursor - 4) == DrawProbeStatus::PacketShapeMismatch,
+            "Rejected the second packet header or accepted the wrong cursor advance");
+    inline_packet[4] = 1;
+    require(observe_inline(next_cursor) == DrawProbeStatus::PacketShapeMismatch && recorded.instance_count == 0,
+            "Accepted inconsistent inline start instance");
+    std::cout << "Verified the mapped inline draw publication with authored packet fields\n";
     PassiveSession* other_session = nullptr;
     const auto other_status = p6_rage_open_passive_session_v1(path, module.get(), &other_session, &report);
     const std::unique_ptr<PassiveSession, decltype(&p6_rage_close_passive_session_v1)> other_lease(

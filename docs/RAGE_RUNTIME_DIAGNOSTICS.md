@@ -134,10 +134,14 @@ return value. The command list was selected from `RenderCtx+0x127c8`.
 `p6_rage_observe_nonindexed_draw_v1` verifies the dispatch site and matches
 the captured list against the same context snapshot. It records the exact
 vertex range and topology metadata without opening any object. Another path
-in the same routine writes five dwords inline at `0x0bff9a..0x0bffa7` and
-publishes its command cursor at `0x0bffb2`. The callback covers the indirect
-dispatch. Inline packet publication and correlation to a particular traced
-shader pair still need live evidence.
+in the same routine writes five dwords at `0x0bff9a..0x0bffa7` and publishes
+the updated cursor at `0x0bffb2`. The inline callback takes RSI (context),
+RDI (command list) and RAX (next cursor) before publication. It checks the
+original list cursor at `+0x18` against its write threshold at `+0x28` and
+validates the five dwords: command header, instance count, vertex count,
+start vertex and start instance zero. It accepts the two observed command
+headers `0x4003c300` and `0x4003e600`. Both callback paths still need live
+association with a particular pipeline and bound vertex resource.
 
 ## Present worker observation
 

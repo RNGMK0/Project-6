@@ -38,6 +38,17 @@ constexpr std::uint32_t nonindexed_draw_call = 0x0bff03;
 constexpr std::array nonindexed_draw_instructions{
     std::byte{0xff}, std::byte{0x50}, std::byte{0x60},
 };
+constexpr std::uint32_t inline_draw_publish = 0x0bffb2;
+constexpr std::array inline_draw_instructions{
+    std::byte{0x48}, std::byte{0x89}, std::byte{0x47}, std::byte{0x18},
+};
+
+struct DrawInstruction {
+    std::uint32_t rva;
+    Bytes bytes;
+};
+constexpr DrawInstruction nonindexed_draw{nonindexed_draw_call, nonindexed_draw_instructions};
+constexpr DrawInstruction inline_draw{inline_draw_publish, inline_draw_instructions};
 constexpr std::array draw_calls{
     DrawCallSite{0x248cf0c, ScarlettHookRvaTable::kDrawCtxFlush},
     DrawCallSite{0x248cf36, 0x32130},
@@ -371,18 +382,22 @@ ProbeStatus probe(const wchar_t* path, const void* module, bool map_image, Probe
             return ProbeStatus::LoadedImageMismatch;
         }
     }
-    const auto nonindexed = image.backed(nonindexed_draw_call,
-        static_cast<std::uint32_t>(nonindexed_draw_instructions.size()), IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE);
-    if (nonindexed.size() != nonindexed_draw_instructions.size() ||
-        std::memcmp(nonindexed.data(), nonindexed_draw_instructions.data(), nonindexed.size()) != 0) {
-        report.failed_rva = nonindexed_draw_call;
-        return ProbeStatus::BoundaryMismatch;
-    }
-    if (module) {
-        std::array<std::byte, nonindexed_draw_instructions.size()> mapped{};
-        if (!read_mapped(module, nonindexed_draw_call, mapped) || mapped != nonindexed_draw_instructions) {
-            report.failed_rva = nonindexed_draw_call;
-            return ProbeStatus::LoadedImageMismatch;
+    for (const auto site : {nonindexed_draw, inline_draw}) {
+        const auto original = image.backed(site.rva, static_cast<std::uint32_t>(site.bytes.size()),
+                                            IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE);
+        if (original.size() != site.bytes.size() ||
+            std::memcmp(original.data(), site.bytes.data(), original.size()) != 0) {
+            report.failed_rva = site.rva;
+            return ProbeStatus::BoundaryMismatch;
+        }
+        if (module) {
+            std::array<std::byte, inline_draw_instructions.size()> storage{};
+            const auto mapped = std::span(storage).first(site.bytes.size());
+            if (!read_mapped(module, site.rva, mapped) ||
+                std::memcmp(mapped.data(), site.bytes.data(), mapped.size()) != 0) {
+                report.failed_rva = site.rva;
+                return ProbeStatus::LoadedImageMismatch;
+            }
         }
     }
     for (const auto rva : globals) {
@@ -465,6 +480,24 @@ bool read_draw_context(const void* context, DrawObservation& out, std::uint64_t*
            read(bytes, 0x123fd - first, out.cached_topology) &&
            read(bytes, 0x12380 - first, out.requested_shading_rate) &&
            read(bytes, 0x12400 - first, out.cached_shading_rate);
+}
+
+DrawProbeStatus read_nonindexed_context(const PassiveSession& session, const void* instruction,
+    const void* render_ctx, const void* command_list, DrawInstruction site, DrawObservation& context) noexcept {
+    const auto base = reinterpret_cast<std::uintptr_t>(session.image_base);
+    const auto address = reinterpret_cast<std::uintptr_t>(instruction);
+    if (address < base || address - base != site.rva) return DrawProbeStatus::UnrecognizedReturnAddress;
+
+    std::array<std::byte, inline_draw_instructions.size()> storage{};
+    const auto mapped = std::span(storage).first(site.bytes.size());
+    if (!read_mapped(session.image_base, site.rva, mapped) ||
+        std::memcmp(mapped.data(), site.bytes.data(), mapped.size()) != 0) return DrawProbeStatus::InstructionMismatch;
+
+    std::uint64_t original_list = 0;
+    if (!read_draw_context(render_ctx, context, &original_list)) return DrawProbeStatus::ContextUnavailable;
+    if (original_list != reinterpret_cast<std::uintptr_t>(command_list)) return DrawProbeStatus::CommandListMismatch;
+    context.call_rva = site.rva;
+    return DrawProbeStatus::Observed;
 }
 
 bool matches_call_return(const PassiveSession& session, const void* address, std::uint32_t call) noexcept {
@@ -668,20 +701,44 @@ DrawProbeStatus p6_rage_observe_nonindexed_draw_v1(const PassiveSession* session
     if (!observation) return DrawProbeStatus::InvalidArgument;
     *observation = {};
     if (!session || !original_instruction || !render_ctx || !command_list) return DrawProbeStatus::InvalidArgument;
-    const auto base = reinterpret_cast<std::uintptr_t>(session->image_base);
-    const auto address = reinterpret_cast<std::uintptr_t>(original_instruction);
-    if (address < base || address - base != nonindexed_draw_call) return DrawProbeStatus::UnrecognizedReturnAddress;
+    DrawObservation context{};
+    const auto status = read_nonindexed_context(*session, original_instruction, render_ctx, command_list,
+                                                nonindexed_draw, context);
+    if (status != DrawProbeStatus::Observed) return status;
+    *observation = NonIndexedDrawObservation{context, vertex_count, instance_count, first_vertex, 0};
+    return DrawProbeStatus::Observed;
+}
 
-    std::array<std::byte, nonindexed_draw_instructions.size()> instruction{};
-    if (!read_mapped(session->image_base, nonindexed_draw_call, instruction) || instruction != nonindexed_draw_instructions) {
-        return DrawProbeStatus::InstructionMismatch;
+DrawProbeStatus p6_rage_observe_inline_nonindexed_draw_v1(const PassiveSession* session, const void* original_instruction,
+    const void* render_ctx, const void* command_list, const void* next_cursor,
+    NonIndexedDrawObservation* observation) noexcept {
+    if (!observation) return DrawProbeStatus::InvalidArgument;
+    *observation = {};
+    if (!session || !original_instruction || !render_ctx || !command_list || !next_cursor) {
+        return DrawProbeStatus::InvalidArgument;
     }
     DrawObservation context{};
-    std::uint64_t original_list = 0;
-    if (!read_draw_context(render_ctx, context, &original_list)) return DrawProbeStatus::ContextUnavailable;
-    if (original_list != reinterpret_cast<std::uintptr_t>(command_list)) return DrawProbeStatus::CommandListMismatch;
-    context.call_rva = nonindexed_draw_call;
-    *observation = NonIndexedDrawObservation{context, vertex_count, instance_count, first_vertex, 0};
+    const auto status = read_nonindexed_context(*session, original_instruction, render_ctx, command_list,
+                                                inline_draw, context);
+    if (status != DrawProbeStatus::Observed) return status;
+
+    std::array<std::uint64_t, 3> cursors{};
+    if (!read_mapped(command_list, 0x18, std::as_writable_bytes(std::span(cursors)))) {
+        return DrawProbeStatus::PacketUnavailable;
+    }
+    std::array<std::uint32_t, 5> packet{};
+    const auto start = cursors[0];
+    const auto limit = cursors[2];
+    const auto end = reinterpret_cast<std::uintptr_t>(next_cursor);
+    if (start == 0 || start >= limit || end <= start || end - start != sizeof(packet)) {
+        return DrawProbeStatus::PacketShapeMismatch;
+    }
+    if (!read_mapped(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(start)), 0,
+                     std::as_writable_bytes(std::span(packet)))) return DrawProbeStatus::PacketUnavailable;
+    if ((packet[0] != 0x4003c300 && packet[0] != 0x4003e600) || packet[4] != 0) {
+        return DrawProbeStatus::PacketShapeMismatch;
+    }
+    *observation = NonIndexedDrawObservation{context, packet[2], packet[1], packet[3], packet[4]};
     return DrawProbeStatus::Observed;
 }
 
