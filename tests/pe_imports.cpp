@@ -122,6 +122,46 @@ void verify_inventory(bool wide) {
     require(inventory_pe_imports(no_imports).imports.empty(), "Absent import directories were rejected");
 }
 
+void verify_provider_census() {
+    using namespace project6::inspection;
+    auto provider_image = make_fixture(true);
+    put(provider_image, directory(true, 0), 0x1400, 4);
+    put(provider_image, directory(true, 0) + 4, 40, 4);
+    put(provider_image, raw(0x1410), 6, 4);
+    put(provider_image, raw(0x1414), 3, 4);
+    put(provider_image, raw(0x1418), 1, 4);
+    put(provider_image, raw(0x141c), 0x1440, 4);
+    put(provider_image, raw(0x1420), 0x1450, 4);
+    put(provider_image, raw(0x1424), 0x1458, 4);
+    put(provider_image, raw(0x1440), 0x1500, 4);
+    put(provider_image, raw(0x1444), 0x1510, 4);
+    put(provider_image, raw(0x1450), 0x1460, 4);
+    put_name(provider_image, 0x1460, "D3D12CreateDevice");
+    const auto exports = inventory_pe_exports(provider_image);
+    const auto imports = inventory_pe_imports(make_fixture(true));
+    require(classify_pe_import(imports.imports[0], &exports, false) == ImportAvailability::ExportUnverified,
+            "A regular export-name match alone was marked verified");
+    require(classify_pe_import(imports.imports[0], &exports, true) == ImportAvailability::Verified,
+            "Verified binding did not require and match a provider export");
+    require(classify_pe_import(imports.imports[1], &exports, false) == ImportAvailability::ExportUnverified,
+            "A populated ordinal or its table base was lost");
+    auto hole = imports.imports[1];
+    hole.ordinal = std::uint16_t{8};
+    require(classify_pe_import(hole, &exports, true) == ImportAvailability::Missing,
+            "A zero export-table entry resolved as an ordinal");
+    require(imports.imports[2].delay_loaded &&
+                classify_pe_import(imports.imports[2], nullptr, false) == ImportAvailability::Missing,
+            "A delay import with no provider did not report missing");
+
+    put(provider_image, raw(0x1458), 3, 2);
+    try {
+        (void)inventory_pe_exports(provider_image);
+    } catch (const std::runtime_error&) {
+        return;
+    }
+    throw std::runtime_error("Accepted a name index past the export address table");
+}
+
 void expect_error(std::span<const std::byte> bytes, std::string_view expected) {
     try {
         (void)inventory_pe_imports(bytes);
@@ -188,6 +228,7 @@ int main() {
     try {
         verify_inventory(true);
         verify_inventory(false);
+        verify_provider_census();
         verify_malformed_images();
         return 0;
     } catch (const std::exception& error) {

@@ -79,3 +79,103 @@ Historical VIctory logs establish reference behavior. Inspected local
 launchers register a synthetic active-license provider. A fresh title
 session needs an entitlement-preserving offline host. Live resource routing,
 general shader lowering and the first genuine title frame remain open.
+
+## Offline host check after PR #5
+
+The pinned title imports `d3d12_xs.dll`, `xg_xs.dll`, `xmem.dll`,
+`AcpHal.dll`, `xapu.dll`, `chad.dll` and `XCRDAPI.dll`. None was present
+beside the executable or in the two Windows system DLL directories. The
+existing VIctory host remains a diagnostic reference. The missing
+dependency is an authorized offline host for this exact image that resolves
+the Xbox providers while preserving the original entitlement, and exposes
+the cooperative create, bind, retirement and fence callbacks.
+
+The strict Windows build's read-only mapping matched 22 function prefixes
+and nine renderer storage locations. The authored WARP callback fixture
+passed routing, SRV lookup and same-address reuse. The live creation,
+upload, bind and fence-gated release remain unverified pending that host.
+
+## Windows compatibility host
+
+This branch now incorporates `main` at `ea47330` (PR #6 and PR #8) with merge
+commit `9779987`. The `CMakeLists.txt` resolution keeps the
+`PROJECT6_COPY_FAULT_TESTING` definition together with all host test
+registrations. A fresh strict x64 MSVC 19.44 Release build with
+`/W4 /WX /EHsc /GR` passed and all 28 CTests passed on the merged tree.
+
+### Verified tip (2026-11-30)
+
+- Branch `codex/windows-compat-host`, PR #7 (draft, base `main`).
+- Verified code tip: `421b9c22c43c9325ab933512cffa5389ec3855a0` (merge
+  `9779987` plus the merge-verification handoff commit).
+- This handoff edit itself is a documentation-only follow-up on that tip; CI
+  also runs on the follow-up branch head.
+- Commands actually run:
+  `cmake -S . -B build-pr7-merged -A x64 -DCMAKE_CXX_FLAGS="/W4 /WX /EHsc /GR"`,
+  `cmake --build build-pr7-merged --config Release --parallel`, then
+  `ctest --test-dir build-pr7-merged -C Release --output-on-failure` ->
+  **28/28 passed**.
+- CI on the verified tip: [run 46400764536](https://github.com/RNGMK0/Project-6/actions/runs/46400764536)
+  and [run 46400755670](https://github.com/RNGMK0/Project-6/actions/runs/46400755670),
+  both `warp` completed successfully.
+- Live branch tip and its CI: `git rev-parse codex/windows-compat-host` and
+  https://github.com/RNGMK0/Project-6/actions?query=branch%3Acodex%2Fwindows-compat-host
+  (stable, always resolves to the current head).
+- Next action: maintainer review and merge PR #7. PR #9 is stacked on this
+  branch; live buffer/frame tests still need the authorized cooperative host.
+
+The stock Windows launch under the shared GPU lock created a process and
+then exited with `0xC0000135` (`STATUS_DLL_NOT_FOUND`). Preflight found seven
+absent regular imports. The status establishes the loader failure without
+identifying a first DLL. GameInput acquisition, query and cleanup passed in
+the owned Windows fixture. The exact mapped renderer routing fixture passed
+on WARP. Live buffer and draw callbacks remain open.
+
+The repeat stock launch with the exact SHA-256 reproduced the same loader
+exit. The C++ census found 37 unresolved imports across the seven providers,
+548 export matches with compatibility unverified, and two app-state
+imports covered by the owned Windows adapter fixture. The full census stays
+in the local build directory. An attempted FileIO trace returned access denied.
+
+Next, obtain a loader trace with file-I/O tracing access to identify the
+first unresolved module. Connect a provider only after verifying its exact
+Xbox interface and loading requirements on a host that preserves entitlement.
+The stock launch method, hash, census results, and fixture commands are in
+[Windows host notes](docs/WINDOWS_HOST.md).
+
+### XCL and storage provider checkpoint
+
+The local executable at
+`D:\XBOX DUMP PROJECT 6\XBOX DUMP PROJECT 6\game_scarlett_master.exe`
+matched SHA-256
+`E95020B2FA4A721DB3DF59FDECF75621730AC559D8835252F6C3B658D5A08993`.
+The pinned XCL checkout includes a loader route for all 37 unresolved
+imports. Several operations are stubs and matching routes alone do not
+establish full title compatibility. XCL supplies a local offline XUser and
+refuses XStore. The initial review stopped at the unresolved entitlement
+path. After the user confirmed authorization, a separate offline XCL
+diagnostic entered the title at 1.071 s, reached `PresentX` at 6.087 s,
+and exited normally with 1,361 presents after the window was closed.
+The first named interface warning was a nonfatal D3D12.X query for
+`0742a90b-c387-483f-b946-30a7e4e61458`. The stock loader exit still
+supplied no first module name.
+[Pinned XCL launch requirements and per-import evidence](docs/XCL_PROVIDER_COMPARISON.md)
+
+The exact image calls `DStorageGetFactory` with IID
+`62959d11-d45f-4884-a0a3-f7862ea243ae`, then requests 32 MiB at factory
+slot 8. The host-side adapter passed the owned fixture and the standalone
+Microsoft DirectStorage 1.2.3 check. Two runs under the shared lease
+accepted 32 MiB once both Microsoft DLLs were staged beside the host.
+Fresh x64 MSVC 19.44 Release builds with `/W4 /WX /EHsc /GR` passed
+25/25 CTests with and without the optional DirectStorage headers.
+The title's guest import still requires a verified loader binding.
+[Storage check and deployment evidence](docs/WINDOWS_HOST.md#directstorage-factory-check)
+
+Next, connect the existing passive session and buffer route to an authorized
+cooperative host for the pinned image. The host must register the loaded
+title base and supply the verified call-site observations and backing span
+for one `grcBuffer`, then supply its root SRV bind and retirement fence.
+Capture create, upload, bind and fence-gated release with one resource
+identity. XCL used its own renderer and supplied none of those Project 6
+callbacks. The separate stock Windows loader trace still needs file-I/O
+tracing access. The last attempt returned `0x80070005`.
