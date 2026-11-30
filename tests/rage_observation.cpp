@@ -403,7 +403,8 @@ void verify_mapped_session(const wchar_t* path) {
     const auto open_status = p6_rage_open_passive_session_v1(path, module.get(), &session, &report);
     const std::unique_ptr<PassiveSession, decltype(&p6_rage_close_passive_session_v1)> lease(
         session, p6_rage_close_passive_session_v1);
-    require(open_status == ProbeStatus::Verified && session && report.checked_loaded_entries == 22,
+    require(open_status == ProbeStatus::Verified && session && report.checked_loaded_entries == 22 &&
+                report.renderer_globals == 9,
             "The pinned mapped image did not open an observation session");
 
     std::vector<std::byte> context(0x127d8);
@@ -485,6 +486,28 @@ void verify_mapped_session(const wchar_t* path) {
     require(observe_inline(next_cursor) == DrawProbeStatus::PacketShapeMismatch && recorded.instance_count == 0,
             "Accepted inconsistent inline start instance");
     std::cout << "Verified the mapped inline draw publication with authored packet fields\n";
+    RendererLifecycleObservation lifecycle{};
+    const auto lifecycle_at = [&](std::size_t rva, std::uint32_t eax) {
+        return p6_rage_observe_renderer_lifecycle_v1(session, base + rva, eax, &lifecycle);
+    };
+    require(lifecycle_at(0x19f4f54, 1) == RendererProbeStatus::Observed &&
+                lifecycle.phase == RendererLifecyclePhase::DeviceReturn &&
+                lifecycle.device_result == DeviceInitResult::Succeeded && lifecycle.present_slots == 0,
+            "Invented initialized slot contents in the exact non-executing image");
+    require(lifecycle_at(0x19f4f54, 0) == RendererProbeStatus::Observed &&
+                lifecycle.device_result == DeviceInitResult::Failed &&
+                lifecycle_at(0x19f4f54, 2) == RendererProbeStatus::InvalidResult && lifecycle.instruction_rva == 0,
+            "Misclassified the checked device initializer result");
+    require(lifecycle_at(0x580437e, 18) == RendererProbeStatus::Observed &&
+                lifecycle.phase == RendererLifecyclePhase::SubsystemReturn &&
+                lifecycle.device_result == DeviceInitResult::NotReported,
+            "Interpreted an unchecked subsystem result as a Boolean");
+    require(lifecycle_at(0x22468c0, 1) == RendererProbeStatus::Observed &&
+                lifecycle.phase == RendererLifecyclePhase::ShutdownEntry &&
+                lifecycle.device_result == DeviceInitResult::NotReported &&
+                lifecycle_at(0x2497b12, 1) == RendererProbeStatus::UnrecognizedInstruction,
+            "Misclassified shutdown or accepted the physical continuation of a tail jump");
+    std::cout << "Verified mapped renderer lifecycle sites with authored original register values\n";
     PassiveSession* other_session = nullptr;
     const auto other_status = p6_rage_open_passive_session_v1(path, module.get(), &other_session, &report);
     const std::unique_ptr<PassiveSession, decltype(&p6_rage_close_passive_session_v1)> other_lease(

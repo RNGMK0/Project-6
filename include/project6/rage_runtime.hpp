@@ -78,6 +78,25 @@ struct NonIndexedDrawObservation {
     std::uint32_t first_instance;
 };
 
+enum class RendererProbeStatus : std::uint32_t {
+    Observed, InvalidArgument, UnrecognizedInstruction, InstructionMismatch, GlobalsUnavailable, InvalidResult,
+};
+
+enum class RendererLifecyclePhase : std::uint8_t { DeviceReturn, SubsystemReturn, ShutdownEntry };
+enum class DeviceInitResult : std::uint8_t { NotReported, Failed, Succeeded };
+
+enum RendererSlotPresence : std::uint32_t {
+    HasRendererDeviceSlot = 1u << 0,
+    HasRendererDirectQueueSlot = 1u << 1,
+};
+
+struct RendererLifecycleObservation {
+    std::uint32_t instruction_rva;
+    std::uint32_t present_slots;
+    RendererLifecyclePhase phase;
+    DeviceInitResult device_result;
+};
+
 enum class BufferProbeStatus : std::uint32_t {
     Accepted,
     InvalidArgument,
@@ -195,6 +214,12 @@ extern "C" P6_RAGE_RUNTIME_API DrawProbeStatus p6_rage_observe_nonindexed_draw_v
 extern "C" P6_RAGE_RUNTIME_API DrawProbeStatus p6_rage_observe_inline_nonindexed_draw_v1(
     const PassiveSession* session, const void* original_instruction, const void* render_ctx,
     const void* command_list, const void* next_cursor, NonIndexedDrawObservation* observation) noexcept;
+
+// Snapshot the original device result and slot presence. EAX is meaningful
+// only at the checked device initializer return. Nonzero slots can be stale.
+extern "C" P6_RAGE_RUNTIME_API RendererProbeStatus p6_rage_observe_renderer_lifecycle_v1(
+    const PassiveSession* session, const void* original_instruction, std::uint32_t original_eax,
+    RendererLifecycleObservation* observation) noexcept;
 
 // Capture original RCX and RDX before the selected buffer call and capture AL
 // at its return, on the same thread and before the caller resumes. Use the

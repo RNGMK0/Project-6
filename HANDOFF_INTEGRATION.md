@@ -51,11 +51,11 @@ Review the latest shared backend branches before each integration round.
 - The original A8 shader pair now passes the trace-sized 3840×2160 fixture on
   WARP and the RTX. Each draw preserves the alpha byte for all 8,294,400 pixels.
   Hardware validation reported zero errors. Source vertices are authored.
-- The indirect `DrawInstanced` call inside `0x0bfa70` can now report a typed
-  vertex range from a verified context. The worker also exposes one-plane
-  `PresentX` arguments and original HRESULT. The exact mapped probe checks
-  22 entry prefixes. The renderer lifecycle reference identifies where the
-  device's checked startup result and stale shutdown slots can be observed.
+- Both `DrawInstanced` emission paths inside `0x0bfa70` report a typed vertex
+  range from the verified context. The worker exposes one-plane `PresentX`
+  arguments and original HRESULT. The lifecycle callback reports the checked
+  device result, subsystem completion and shutdown entry. The exact probe
+  checks 22 entry prefixes and nine renderer storage locations.
   [Lifecycle notes](docs/RAGE_RENDERER_LIFECYCLE.md)
 
 ## Prioritized backlog

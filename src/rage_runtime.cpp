@@ -49,6 +49,20 @@ struct DrawInstruction {
 };
 constexpr DrawInstruction nonindexed_draw{nonindexed_draw_call, nonindexed_draw_instructions};
 constexpr DrawInstruction inline_draw{inline_draw_publish, inline_draw_instructions};
+constexpr std::uint32_t renderer_device_slot = 0x75df048;
+constexpr std::uint32_t renderer_queue_slot = 0x8759ff8;
+
+struct LifecycleSite {
+    std::uint32_t call;
+    std::uint32_t target;
+    std::uint32_t observation;
+    RendererLifecyclePhase phase;
+};
+constexpr std::array lifecycle_sites{
+    LifecycleSite{0x19f4f4f, ScarlettHookRvaTable::kDeviceInit, 0x19f4f54, RendererLifecyclePhase::DeviceReturn},
+    LifecycleSite{0x5804379, ScarlettHookRvaTable::kSubsystemInit, 0x580437e, RendererLifecyclePhase::SubsystemReturn},
+    LifecycleSite{0x22468c0, 0x43a4980, 0x22468c0, RendererLifecyclePhase::ShutdownEntry},
+};
 constexpr std::array draw_calls{
     DrawCallSite{0x248cf0c, ScarlettHookRvaTable::kDrawCtxFlush},
     DrawCallSite{0x248cf36, 0x32130},
@@ -140,11 +154,12 @@ constexpr std::array boundary{
     FunctionRange{0x55ac630, 0x55acc5e}, // Compact root signature decoder.
 };
 
-constexpr std::array<std::uint32_t, 8> globals{
+constexpr std::array<std::uint32_t, 9> globals{
     ScarlettHookRvaTable::kPoolCpuBaseGlobal,
     ScarlettHookRvaTable::kPoolCpuSpanGlobal,
     ScarlettHookRvaTable::kPoolGpuBaseGlobal,
-    0x75df048, // Renderer device pointer.
+    renderer_device_slot,
+    renderer_queue_slot,
     0x75e7360, // Command list tracking storage.
     0x75e73b0, // Descriptor base used by root argument binding.
     0x75e7760, // Root signature cache tree.
@@ -353,6 +368,18 @@ ProbeStatus probe(const wchar_t* path, const void* module, bool map_image, Probe
     };
     for (const auto site : draw_calls) {
         const auto status = check_transfer(site.call, site.target, std::byte{0xe8});
+        if (status != ProbeStatus::Verified) return status;
+    }
+    for (const auto site : lifecycle_sites) {
+        const auto status = check_transfer(site.call, site.target, std::byte{0xe8});
+        if (status != ProbeStatus::Verified) return status;
+    }
+    constexpr std::array shutdown_tail{
+        DrawCallSite{0x43a498e, 0x2497fc0}, DrawCallSite{0x2497fc0, 0x2497a90},
+        DrawCallSite{0x2497b0d, ScarlettHookRvaTable::kRendererShutdown},
+    };
+    for (const auto branch : shutdown_tail) {
+        const auto status = check_transfer(branch.call, branch.target, std::byte{0xe9});
         if (status != ProbeStatus::Verified) return status;
     }
     const auto buffer_call_status = check_transfer(buffer_call, buffer_thunk, std::byte{0xe8});
@@ -740,6 +767,42 @@ DrawProbeStatus p6_rage_observe_inline_nonindexed_draw_v1(const PassiveSession* 
     }
     *observation = NonIndexedDrawObservation{context, packet[2], packet[1], packet[3], packet[4]};
     return DrawProbeStatus::Observed;
+}
+
+RendererProbeStatus p6_rage_observe_renderer_lifecycle_v1(const PassiveSession* session,
+    const void* original_instruction, std::uint32_t original_eax, RendererLifecycleObservation* observation) noexcept {
+    if (!observation) return RendererProbeStatus::InvalidArgument;
+    *observation = {};
+    if (!session || !original_instruction) return RendererProbeStatus::InvalidArgument;
+    const auto base = reinterpret_cast<std::uintptr_t>(session->image_base);
+    const auto address = reinterpret_cast<std::uintptr_t>(original_instruction);
+    if (address < base) return RendererProbeStatus::UnrecognizedInstruction;
+
+    for (const auto site : lifecycle_sites) {
+        if (address - base != site.observation) continue;
+        std::array<std::byte, near_call_bytes> mapped{};
+        std::int32_t displacement = 0;
+        if (!read_mapped(session->image_base, site.call, mapped) || mapped.front() != std::byte{0xe8} ||
+            !read(mapped, 1, displacement) || static_cast<std::int64_t>(site.call + near_call_bytes) + displacement !=
+                site.target) return RendererProbeStatus::InstructionMismatch;
+
+        auto result = DeviceInitResult::NotReported;
+        if (site.phase == RendererLifecyclePhase::DeviceReturn) {
+            if (original_eax > 1) return RendererProbeStatus::InvalidResult;
+            result = original_eax == 1 ? DeviceInitResult::Succeeded : DeviceInitResult::Failed;
+        }
+        std::uint64_t device = 0, queue = 0;
+        if (!read_mapped(session->image_base, renderer_device_slot, std::as_writable_bytes(std::span(&device, 1))) ||
+            !read_mapped(session->image_base, renderer_queue_slot, std::as_writable_bytes(std::span(&queue, 1)))) {
+            return RendererProbeStatus::GlobalsUnavailable;
+        }
+        std::uint32_t slots = 0;
+        if (device != 0) slots |= HasRendererDeviceSlot;
+        if (queue != 0) slots |= HasRendererDirectQueueSlot;
+        *observation = RendererLifecycleObservation{site.observation, slots, site.phase, result};
+        return RendererProbeStatus::Observed;
+    }
+    return RendererProbeStatus::UnrecognizedInstruction;
 }
 
 BufferProbeStatus p6_rage_begin_buffer_v1(const PassiveSession* session, const void* original_return_address,

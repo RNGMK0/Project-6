@@ -27,6 +27,16 @@ ordinary return is `EAX=0` or `EAX=1` via `mov eax,esi` at `0x24787bb`. The fina
 success path sets SIL to one at `0x247967a` after ESI was cleared at `0x2479634`.
 The caller reads AL. This is the point to pair the Boolean with global presence.
 
+The runtime exposes `p6_rage_observe_renderer_lifecycle_v1` at the checked
+device return `0x19f4f54`, subsystem continuation `0x580437e`, and outer
+shutdown entry `0x22468c0`. The probe also verifies the shutdown tail chain.
+The callback reads device and direct queue slot presence from the same
+registered image. It interprets `EAX` only for the device return, where 0 and
+1 are the verified values. The exact image mapped without execution reports
+empty slots, including when the fixture supplies an authored success result.
+Live ordering, nonzero slot identities and backend activation still need host
+evidence.
+
 - The call at `0x24785b7` to `D3D12XboxCreateDevice` receives `&[0x75df048]` in
   R9. On success, `0x24785d4..0x2478628` copies this pointer to eleven other
   slots, including `0x8759d00`. These stores copy the same identity.

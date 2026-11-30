@@ -93,6 +93,11 @@ hardware.
   command-cursor publication. The exact mapped harness accepted both packet
   headers and rejected invalid cursor advances and start instances. All 20
   strict CTests passed.
+- The lifecycle callback now observes the checked device return, subsystem
+  return and outer shutdown entry. The exact non-executing map verified nine
+  renderer slots and the checked shutdown tail chain. The authored result
+  cases distinguished device success and failure from unchecked EAX. Strict
+  Release and all 20 CTests passed. Live device ownership remains open.
 
 ## Verified baseline
 
