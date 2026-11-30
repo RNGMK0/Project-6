@@ -1,0 +1,107 @@
+// Authored WARP regression for the cooperative host path.
+//
+// The fixture creates one game-shaped grcBuffer through the same native
+// creation path the live detours use, then issues the real root-SRV bind and
+// DIRECT submission that the live host performs at the verified graphics
+// root-SRV call. The trace must complete the buffer lifecycle. The frame
+// lifecycle stays incomplete because this fixture has no game draw or present.
+
+#include "project6/cooperative_host.hpp"
+#include "project6/rage_buffer_routing.hpp"
+#include "project6/renderer_trace_recorder.hpp"
+
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace project6;
+using namespace project6::rage_runtime;
+using namespace project6::scarlett_abi;
+using namespace project6::cooperative;
+
+void require(bool condition, const char* message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const std::string trace_path = argc > 1 ? argv[1] : "renderer-trace-cooperative.jsonl";
+    try {
+        project6::rhi::Device device(project6::rhi::Adapter::Warp);
+
+        // Advance the COPY timeline so the routed upload's fence is distinct.
+        auto scratch = device.create_buffer(0x40);
+        std::array<std::byte, 0x40> scratch_bytes{};
+        device.upload(scratch, 0, scratch_bytes);
+
+        AdapterActivationOptions options;
+        options.opt_in_enabled = true;
+        options.build_identity = {ScarlettBuildConstants::kTimeDateStamp, ScarlettBuildConstants::kImageBase,
+                                  ScarlettBuildConstants::kImageSize,
+                                  std::string(ScarlettBuildConstants::kSha256)};
+        ScarlettRhiBridge bridge(device, options);
+
+        std::ofstream out(trace_path, std::ios::binary);
+        require(out.good(), "Cannot open the cooperative trace path");
+        RendererTraceRecorderOptions recorder_options;
+        recorder_options.origin_kind = "authored_fixture";
+        recorder_options.session_id = "cooperative-authored";
+        recorder_options.origin_id = "cooperative-authored-fixture";
+        recorder_options.capture_run_id = "capture-cooperative-authored-0001";
+        recorder_options.build_id = "sha256:" + std::string(ScarlettBuildConstants::kSha256);
+        recorder_options.source = "cooperative-host:warp-authored-fixture";
+        RendererTraceRecorder recorder(out, recorder_options);
+        CooperativeHost host(device, bridge, recorder);
+
+        std::array<std::byte, 4096> backing{};
+        for (std::size_t i = 0; i < backing.size(); ++i) {
+            backing[i] = std::byte{static_cast<unsigned char>((i * 7U) ^ 0x5a)};
+        }
+        constexpr GuestGpuAddress guest_gpu{0x2000041000ULL};
+        constexpr std::uint64_t object_identity = 0x7f001000ULL;
+        constexpr std::uint64_t original_resource = 0x2468ace0ULL;
+        const auto created = host.created(
+            ObservedBufferBinding{object_identity, original_resource,
+                                  GuestCpuAddress{reinterpret_cast<std::uintptr_t>(backing.data())}, guest_gpu},
+            backing, "0x4ec5496");
+        require(created.has_value(), "The authored grcBuffer was not routed");
+
+        require(!host.bind(guest_gpu.value + 0x80, "game-direct"),
+                "Bound an address that does not belong to a routed buffer");
+        require(host.bind(guest_gpu.value, "game-direct"), "The native root-SRV bind failed");
+        require(host.has_selection() && host.selected_resource() == created->value,
+                "The selection did not carry the same resource identity");
+        require(host.last_bound_fence() != 0, "The native bind signalled no DIRECT fence");
+        require(device.completed_fence() <= host.last_bound_fence(),
+                "The bind fence completed before it was submitted");
+
+        const auto readback = bridge.readback_buffer(*created, 0, backing.size());
+        require(readback == std::vector<std::byte>(backing.begin(), backing.end()),
+                "The native bind or readback changed the routed bytes");
+
+        host.released(*created, "0x2496d47", 0);
+        host.flush();
+        require(bridge.pending_retirement_count() == 0, "Reclamation did not follow the observed fence");
+        require(!bridge.find_by_guest_gpu(guest_gpu).has_value(),
+                "The released buffer kept its guest GPU address");
+        out.close();
+        require(out.good(), "Writing the cooperative trace failed");
+
+        std::cout << "Cooperative WARP fixture: one routed buffer, native root-SRV bind and fence-gated reclamation\n"
+                  << "trace=" << trace_path << " resource=" << created->value
+                  << " bind_fence=" << host.last_bound_fence() << '\n'
+                  << "no game draw or present observed; frame lifecycle stays incomplete\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "cooperative host fixture failed: " << error.what() << '\n';
+        return 1;
+    }
+}
