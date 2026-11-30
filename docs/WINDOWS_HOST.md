@@ -27,12 +27,18 @@ System32, retains the interface while polling, and releases it before
 unloading the module. `p6_windows_host --input-check` runs the Windows factory
 and gamepad query. The owned fixture covers argument rejection, missing
 provider and missing export, plus acquiring, releasing, and reopening the
-real provider. The RTX machine returned the documented no-reading result
-with no gamepad attached. The original ordinal and Xbox interface version
+real provider. The RTX machine returned the documented no-reading result.
+The original ordinal and Xbox interface version
 remain unverified. The DirectStorage factory has a documented Windows
 counterpart, but the exact Xbox interface and queue contract need proof
 before it can satisfy the title's import.
 [GameInput factory](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/input/gameinput/functions/gameinputcreate)
+
+The app-state adapter registers and unregisters the official Windows
+suspend/resume callback. The host fixture passed null-callback rejection,
+registration, cleanup and reopen. A callback during suspension and the
+Xbox constrained-state contract still need evidence.
+[Windows app-state registration](https://learn.microsoft.com/en-us/windows/win32/api/appnotify/nf-appnotify-registerappstatechangenotification)
 
 ## Observed stock launch
 
@@ -52,9 +58,42 @@ explicit stock-load diagnostic.
 [Windows process initialization](https://learn.microsoft.com/en-gb/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessa) ·
 [NTSTATUS codes](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-erref/596a1078-e883-4972-9bbc-49e60bebca55)
 
+The same launch method from the title directory reproduced
+`0xC0000135` on PID 3576 after 16 ms. The shared lease covered the lifetimes
+of the helper and child. Windows Performance Recorder could not start the
+FileIO profile in this session and returned `0x80070005` (access denied).
+An authorized loader trace with file-I/O tracing access is the next way to
+identify the first unresolved module. The current Windows adapters do not
+resolve any of the seven missing static providers.
+[Windows Performance Recorder](https://learn.microsoft.com/en-us/windows-hardware/test/wpt/wpr-command-line-options)
+
 The WARP fixture matched the exact mapped image and verified the cooperative
 buffer route with authored inputs. Historical VIctory logs provide diagnostic
 draw and presentation evidence. They contain no live run through this host.
+
+## Import census
+
+`p6_pe_import_inventory <image.exe> --census` outputs one TSV row per
+import. Regular and delay imports share the same export matching rules.
+For ordinary DLLs, the tool reads PE export tables from the executable's
+directory or the architecture-appropriate Windows system directory.
+Windows API-set contracts resolve through the system loader on x64.
+The census never starts the title or loads app-local DLL code.
+
+* **Verified** means a resolvable import with an independently tested Windows
+  adapter contract. It does not show a title call executed successfully.
+* **Export found but compatibility unverified** means a candidate exports the
+  requested case-sensitive name or ordinal. A forwarding entry is evidence
+  of the export, and still needs compatibility verification.
+* **Missing** means the inspected candidates supplied no matching export.
+
+The pinned title produced 587 rows. There were 2 verified app-state imports,
+548 unverified matches, and 37 missing entries across the seven providers
+above. The loader exit code and this census answer different questions. The
+census has no startup ordering information. Tests build import and export
+tables from owned bytes and run the CLI against the owned input fixture.
+[VIctory Census reference](https://github.com/cyberclanker/victory-rhi/blob/gtx970/apps/victory/src/main.rs#L65-L88) ·
+[PE import and export directories](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
 
 ## Reproduce the build and preflight
 
@@ -63,12 +102,14 @@ cmake -S . -B build-host -A x64 '-DCMAKE_CXX_FLAGS=/W4 /WX /EHsc /GR'
 cmake --build build-host --config Release --parallel
 ctest --test-dir build-host -C Release --output-on-failure
 .\build-host\Release\p6_pe_import_inventory.exe $title
+.\build-host\Release\p6_pe_import_inventory.exe $title --census
 .\build-host\Release\p6_rage_probe.exe --map-image $title
 .\build-host\Release\p6_windows_host.exe --preflight $title
 .\build-host\Release\p6_windows_host.exe --input-check
+.\build-host\Release\p6_windows_host.exe --app-state-check
 .\build-host\Release\p6_rage_observation_test.exe $title
 ```
 
 Set `$title` to the local pinned executable. The title and raw local results
 stay outside the repository. The first strict MSVC 19.44.35229 run passed
-22/22 CTests.
+22/22 CTests. The census and app-state checkpoint adds two CTest cases.

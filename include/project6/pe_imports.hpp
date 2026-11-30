@@ -30,4 +30,21 @@ struct PeImportInventory {
 // std::runtime_error. The RVAs identify import slots, not code or host addresses.
 PeImportInventory inventory_pe_imports(std::span<const std::byte> file);
 
+struct PeExportInventory {
+    std::uint16_t machine;
+    std::vector<std::uint32_t> ordinals;
+    std::vector<std::string> names;
+
+    [[nodiscard]] bool contains(const PeImport& symbol) const;
+};
+
+// Includes named and ordinal-only exports. A forwarding entry is export
+// evidence. The caller still needs a verified ABI to bind it.
+PeExportInventory inventory_pe_exports(std::span<const std::byte> file);
+
+enum class ImportAvailability { Missing, ExportUnverified, Verified };
+
+[[nodiscard]] ImportAvailability classify_pe_import(
+    const PeImport& symbol, const PeExportInventory* provider, bool verified_binding);
+
 } // namespace project6::inspection

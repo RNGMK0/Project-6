@@ -21,6 +21,10 @@ target_compile_features(project6_pe_imports PUBLIC cxx_std_20)
 
 add_executable(p6_pe_import_inventory tools/pe_import_inventory.cpp)
 target_link_libraries(p6_pe_import_inventory PRIVATE project6_pe_imports)
+if(WIN32)
+    target_sources(p6_pe_import_inventory PRIVATE tools/windows_import_census.cpp)
+    target_compile_definitions(p6_pe_import_inventory PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+endif()
 
 add_library(project6_shader_container STATIC src/shader_container.cpp src/priv_root_signature.cpp)
 target_include_directories(project6_shader_container PUBLIC include)
@@ -130,6 +134,8 @@ if(WIN32)
         add_test(NAME host.preflight_rejects_unrelated_image COMMAND p6_windows_host --preflight
                  $<TARGET_FILE:p6_windows_input_test>)
         set_tests_properties(host.preflight_rejects_unrelated_image PROPERTIES WILL_FAIL TRUE)
+        add_test(NAME host.import_census COMMAND p6_pe_import_inventory
+                 $<TARGET_FILE:p6_windows_input_test> --census)
         add_executable(p6_native_pixel_lowering_test tests/native_pixel_lowering.cpp)
         target_link_libraries(p6_native_pixel_lowering_test PRIVATE project6_native_shader_lowering)
         add_test(NAME rhi.native_pixel_lowering COMMAND p6_native_pixel_lowering_test)

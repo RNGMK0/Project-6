@@ -104,8 +104,14 @@ identifying a first DLL. GameInput acquisition, query and cleanup passed in
 the owned Windows fixture. The exact mapped renderer routing fixture passed
 on WARP. Live buffer and draw callbacks remain open.
 
-The next title launch needs verified provider resolution and a host that
-preserves the executable's original entitlement. Establish the Xbox
-DirectStorage factory and queue contract before connecting a Windows
-storage adapter to the title. The stock launch method, exact hash and
-reviewable fixture commands are in [Windows host notes](docs/WINDOWS_HOST.md).
+The repeat stock launch with the exact SHA-256 reproduced the same loader
+exit. The C++ census found 37 unresolved imports across the seven providers,
+548 export matches with compatibility unverified, and two app-state
+imports covered by the owned Windows adapter fixture. The full census stays
+in the local build directory. An attempted FileIO trace returned access denied.
+
+Next, obtain a loader trace with file-I/O tracing access to identify the
+first unresolved module. Connect a provider only after verifying its exact
+Xbox interface and loading requirements on a host that preserves entitlement.
+The stock launch method, hash, census results, and fixture commands are in
+[Windows host notes](docs/WINDOWS_HOST.md).
