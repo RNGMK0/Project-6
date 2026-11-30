@@ -350,7 +350,9 @@ HostResourceId ScarlettRhiBridge::create_buffer_from_raw(std::span<const std::by
 }
 
 std::optional<HostResourceId> ScarlettRhiBridge::create_observed_buffer(
-    const ObservedBufferBinding& binding, std::span<const std::byte> initial_bytes) {
+    const ObservedBufferBinding& binding, std::span<const std::byte> initial_bytes,
+    std::uint64_t* completed_copy_fence) {
+  if (completed_copy_fence) *completed_copy_fence = 0;
   if (binding.object == 0 || binding.original_resource == 0 || binding.backing.value == 0 ||
       binding.gpu_address.value == 0 || initial_bytes.empty()) return std::nullopt;
 
@@ -359,7 +361,7 @@ std::optional<HostResourceId> ScarlettRhiBridge::create_observed_buffer(
       gpu_index_.contains(binding.gpu_address.value)) return std::nullopt;
 
   auto buffer = host_device_.create_buffer(initial_bytes.size());
-  host_device_.upload(buffer, 0, initial_bytes);
+  const auto copy_fence = host_device_.upload_with_copy_fence(buffer, 0, initial_bytes);
   const HostResourceId id{next_id_++};
   TrackedResourceMetadata meta;
   meta.id = id;
@@ -380,6 +382,7 @@ std::optional<HostResourceId> ScarlettRhiBridge::create_observed_buffer(
     resources_.erase(id.value);
     throw;
   }
+  if (completed_copy_fence) *completed_copy_fence = copy_fence;
   return id;
 }
 
@@ -734,7 +737,6 @@ bool ScarlettRhiBridge::bind_observed_buffer_srv(HostResourceId id, std::uint64_
     return false;
   }
   *fence = host_device_.bind_buffer_srv(*buffer);
-  it->second.meta.state = EngineResourceState::ShaderResource;
   return true;
 }
 
@@ -795,6 +797,23 @@ std::size_t ScarlettRhiBridge::retire_completed_fences(std::uint64_t completed_f
   const std::size_t retired = expired.size();
   expired.clear();
   return retired;
+}
+
+bool ScarlettRhiBridge::retire_completed_resource(HostResourceId id, std::uint64_t completed_fence) {
+  const auto host_completed = host_device_.completed_fence();
+  if (host_completed == std::numeric_limits<std::uint64_t>::max()) return false;
+  const auto observed = std::min(completed_fence, host_completed);
+  std::optional<PendingRetirement> retired;
+  {
+    std::lock_guard lock(mutex_);
+    const auto entry = std::find_if(pending_retirements_.begin(), pending_retirements_.end(),
+        [&](const PendingRetirement& value) { return value.entry.meta.id == id; });
+    if (entry == pending_retirements_.end() || entry->completion_fence > observed ||
+        entry->host_queue_fence > host_completed) return false;
+    retired.emplace(std::move(*entry));
+    pending_retirements_.erase(entry);
+  }
+  return true;
 }
 
 std::size_t ScarlettRhiBridge::live_resource_count() const noexcept {

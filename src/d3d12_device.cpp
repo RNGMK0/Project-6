@@ -1537,7 +1537,7 @@ struct Device::State {
     template <typename Record>
     UINT64 submit_transfer(const ComPtr<ID3D12Resource>& resource, const ComPtr<ID3D12Resource>& peer,
                            Record record, CopyCompletion completion = CopyCompletion::Completed,
-                           std::initializer_list<UINT64> copy_deps = {}) {
+                           std::initializer_list<UINT64> copy_deps = {}, UINT64* resource_last_use = nullptr) {
         const std::lock_guard lock(queue_mutex);
         const auto complete = next_completion();
 
@@ -1553,6 +1553,9 @@ struct Device::State {
         pending_resource = resource;
         pending_copy_peer = peer;
         direct_transfer_fence = complete;
+        if (resource_last_use) {
+            *resource_last_use = complete;
+        }
         execute(commands.Get());
         signal(complete);
         if (completion == CopyCompletion::Completed) {
@@ -1651,30 +1654,23 @@ struct Device::State {
     // Real root-SRV bind + submission used by the cooperative host. No draw is
     // needed to make the resource reach the native command list; the bind and
     // the submission are the evidence the trace records.
-    UINT64 bind_srv(ID3D12Resource* resource) {
-        if (resource == nullptr) {
-            throw std::invalid_argument("bind_srv requires a native resource");
+    UINT64 bind_srv(const ComPtr<ID3D12Resource>& resource, D3D12_RESOURCE_STATES before,
+                    UINT64 copy_dependency, UINT64& last_use) {
+        constexpr auto srv_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        {
+            const std::lock_guard lock(queue_mutex);
+            ensure_bind_root_locked();
         }
-        const std::lock_guard lock(queue_mutex);
-        const auto complete = next_completion();
-        ensure_bind_root_locked();
-        check(allocator->Reset(), "Reset cooperative bind allocator");
-        check(commands->Reset(allocator.Get(), nullptr), "Reset cooperative bind command list");
-        D3D12_RESOURCE_BARRIER barrier{};
-        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Transition.pResource = resource;
-        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
-        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        commands->ResourceBarrier(1, &barrier);
-        commands->SetGraphicsRootSignature(bind_root.Get());
-        commands->SetGraphicsRootShaderResourceView(0, resource->GetGPUVirtualAddress());
-        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-        commands->ResourceBarrier(1, &barrier);
-        check(commands->Close(), "Close cooperative bind command list");
-        execute(commands.Get());
-        signal(complete);
-        return complete;
+        return submit_transfer(resource, {}, [&](ID3D12GraphicsCommandList* list) {
+            auto barrier = transition(resource.Get(), before, srv_state, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
+            if (before != srv_state) list->ResourceBarrier(1, &barrier);
+            list->SetGraphicsRootSignature(bind_root.Get());
+            list->SetGraphicsRootShaderResourceView(0, resource->GetGPUVirtualAddress());
+            if (before != srv_state) {
+                std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+                list->ResourceBarrier(1, &barrier);
+            }
+        }, CopyCompletion::Submitted, {copy_dependency}, &last_use);
     }
 
     void ensure_bind_root_locked() {
@@ -1912,9 +1908,8 @@ struct Device::Buffer::Resource {
         if (owner) {
             owner->retire_resource(vram_id, last_direct_fence, pending_copy_fence);
         }
-        buffer.Reset();
         if (owner) {
-            owner->release_vram_allocation(vram_id, block, last_direct_fence, pending_copy_fence);
+            owner->release_vram_allocation(vram_id, block, last_direct_fence, pending_copy_fence, std::move(buffer));
         }
     }
 };
@@ -2441,7 +2436,7 @@ const Device::Buffer::Resource& Device::check_range(
     return resource;
 }
 
-void Device::upload_buffer_range(
+std::uint64_t Device::upload_buffer_range(
     const Buffer& destination, std::size_t offset, std::span<const std::byte> bytes, bool synchronous) const {
     const auto& resource = check_range(destination, offset, bytes.size());
     state_->ensure_resident(resource.vram_id, resource.block);
@@ -2457,10 +2452,16 @@ void Device::upload_buffer_range(
             list->CopyBufferRegion(resource.buffer.Get(), offset, staging, staging_offset, bytes.size());
         });
     resource.pending_copy_fence = synchronous ? 0ULL : copy_done;
+    return copy_done;
 }
 
 void Device::upload(const Buffer& destination, std::size_t offset, std::span<const std::byte> bytes) const {
-    upload_buffer_range(destination, offset, bytes, true);
+    (void)upload_with_copy_fence(destination, offset, bytes);
+}
+
+std::uint64_t Device::upload_with_copy_fence(
+    const Buffer& destination, std::size_t offset, std::span<const std::byte> bytes) const {
+    return upload_buffer_range(destination, offset, bytes, true);
 }
 
 void Device::enqueue_upload(const Buffer& destination, std::size_t offset, std::span<const std::byte> bytes) const {
@@ -3122,11 +3123,12 @@ void Device::transition_buffer(const Buffer& buffer, ResourceState new_state) co
 }
 
 std::uint64_t Device::bind_buffer_srv(const Buffer& buffer) const {
-    if (!buffer.resource_ || !buffer.resource_->buffer) {
-        throw std::invalid_argument("bind_buffer_srv requires a live buffer");
-    }
-    buffer.resource_->last_direct_fence = state_->bind_srv(buffer.resource_->buffer.Get());
-    return buffer.resource_->last_direct_fence;
+    const auto& resource = check_range(buffer, 0U, 1U);
+    state_->ensure_resident(resource.vram_id, resource.block);
+    const auto fence = state_->bind_srv(resource.buffer, resource.current_state,
+                                        resource.pending_copy_fence, resource.last_direct_fence);
+    resource.pending_copy_fence = 0;
+    return fence;
 }
 
 void Device::transition_barriers(std::span<const TextureBarrier> textures,

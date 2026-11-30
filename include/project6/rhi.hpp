@@ -346,6 +346,9 @@ public:
     // Synchronous transfers block the caller only for their own copy fence;
     // enqueue_upload submits asynchronously on the dedicated D3D12 COPY queue using the staging ring.
     void upload(const Buffer& destination, std::size_t offset, std::span<const std::byte> bytes) const;
+    // Synchronous upload with the exact COPY fence for this operation.
+    [[nodiscard]] std::uint64_t upload_with_copy_fence(const Buffer& destination, std::size_t offset,
+                                                       std::span<const std::byte> bytes) const;
     void enqueue_upload(const Buffer& destination, std::size_t offset, std::span<const std::byte> bytes) const;
     [[nodiscard]] std::vector<std::byte> readback(
         const Buffer& source, std::size_t offset, std::size_t bytes) const;
@@ -477,7 +480,7 @@ private:
                                                   TextureFormat format, TextureUsage usage,
                                                   std::uint32_t mip_levels,
                                                   std::uint32_t head_mips) const;
-    void upload_buffer_range(const Buffer& destination, std::size_t offset,
+    std::uint64_t upload_buffer_range(const Buffer& destination, std::size_t offset,
                              std::span<const std::byte> bytes, bool synchronous) const;
     void upload_texture(const Texture2D::Resource& texture, const LinearRgba8View& pixels, bool synchronous) const;
     // Returns the COPY-queue fence that covers the upload (0 for a synchronous upload).
