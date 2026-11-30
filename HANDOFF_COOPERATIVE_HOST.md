@@ -1,5 +1,13 @@
 # Cooperative Windows host handoff
 
+## Consolidated foundation
+
+PRs #10, #7 and #9 are now on `main` at code baseline `07247fc`. Use
+that foundation for independent development. The cooperative host code at
+`87d485d` remains isolated and experimental. Its live trace contains only
+the header, and the first genuine routed buffer remains open.
+[Consolidation handoff](https://github.com/RNGMK0/Project-6/blob/main/HANDOFF_PR_INTEGRATION.md)
+
 ## Isolated repair and live verification
 
 Branch `repair/cooperative-native-lifetime` preserves `cd72052` and stays
