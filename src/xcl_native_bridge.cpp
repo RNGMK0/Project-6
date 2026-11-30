@@ -826,6 +826,39 @@ int p6_xcl_on_texture_srv_create(
     return 1;
 }
 
+int p6_xcl_map_texture_subresource(
+    void* d3d12_resource, std::uint32_t original_subresource,
+    std::uint32_t* out_native_subresource) {
+    if (!d3d12_resource || !out_native_subresource) {
+        return 0;
+    }
+    auto& state = bridge();
+    const std::lock_guard lock(state.mutex);
+    const auto it = state.routed_textures.find(reinterpret_cast<std::uintptr_t>(d3d12_resource));
+    if (it == state.routed_textures.end()) {
+        return 0;
+    }
+    constexpr std::uint32_t kAllSubresources = 0xFFFFFFFFU;
+    if (original_subresource == kAllSubresources) {
+        *out_native_subresource = kAllSubresources;
+        return 1;
+    }
+    const std::uint32_t console_mips = std::max(1U, it->second.total_mips);
+    const std::uint32_t offset = it->second.mip_offset;
+    const std::uint32_t active_mips = std::max(1U, it->second.texture.active_mip_count());
+    const std::uint32_t orig_mip = original_subresource % console_mips;
+    const std::uint32_t orig_slice = original_subresource / console_mips;
+    if (orig_mip < offset) {
+        return -1;
+    }
+    const std::uint32_t native_mip = orig_mip - offset;
+    if (native_mip >= active_mips) {
+        return -1;
+    }
+    *out_native_subresource = orig_slice * active_mips + native_mip;
+    return 1;
+}
+
 int p6_xcl_on_texture_released(void* d3d12_resource) {
     if (!d3d12_resource) {
         return 0;

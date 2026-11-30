@@ -234,6 +234,8 @@ if ($HoldLockAndExec) {
     $env:XCL_TEXTURE_LEVEL_PAGES = '1'
     $env:XCL_SMALL_TEXTURES = '1'
     $env:XCL_SPARSE_LAZY = '1'
+    $env:XCL_VRAM_KEEP_SPARE_POOLS = '0'
+    $env:XCL_PSO_PRELOAD = '0'
     $env:XCL_PSO_REBUILD_RECIPES = '1'
     $env:XCL_PSO_PRESSURE_EVICT = '1'
     Remove-Item Env:XCL_RUN_SECONDS, Env:XCL_P6_COOPERATIVE_HOST, Env:XCL_CAPTURE_FRAME, Env:P6_XCL_OBSERVE -ErrorAction SilentlyContinue

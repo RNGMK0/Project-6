@@ -113,6 +113,16 @@ PROJECT6_XCL_BRIDGE_API int p6_xcl_on_texture_srv_create(
     void* d3d12_resource, std::uint32_t* inout_most_detailed_mip,
     std::uint32_t* inout_mip_levels);
 
+// M11: Maps an original console subresource index onto a Project 6-routed texture's native
+// subresource index (accounting for reduced mip-tail chains and texture arrays).
+// Returns:
+//   1  if `d3d12_resource` is Project 6-routed and `*out_native_subresource` is resident;
+//  -1  if `d3d12_resource` is Project 6-routed and `original_subresource` is an evicted high mip;
+//   0  if `d3d12_resource` is not routed by Project 6.
+PROJECT6_XCL_BRIDGE_API int p6_xcl_map_texture_subresource(
+    void* d3d12_resource, std::uint32_t original_subresource,
+    std::uint32_t* out_native_subresource);
+
 // M11: Retires a Project 6-routed texture when the title drops its last COM reference.
 // Schedules deferred fence-gated reclamation and reclaims empty heap chunks.
 // Returns 1 if `d3d12_resource` was retired by Project 6, 0 otherwise.

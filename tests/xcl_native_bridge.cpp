@@ -233,6 +233,46 @@ int run(const char* output_path, bool hardware) {
             "SRV hook must adjust tail-resident BC7 texture");
     require(tail_srv_most == 0U && tail_srv_mips == 8U,
             "SRV mip count must be clamped from 11 to 8 for the 128x128 tail");
+
+    // 7a. Verify original-to-native subresource mapping across reduced mip chains AND array slices:
+    // For console 11 mips with mip_offset=3 (8 active tail mips):
+    //   - ALL_SUBRESOURCES (0xFFFFFFFF) -> Resident(0xFFFFFFFF)
+    //   - Slice 0 mips 0..2 -> Evicted (-1); mips 3..10 -> Resident(0..7)
+    //   - Slice 1 mips 0..2 (orig 11..13) -> Evicted (-1); mips 3..10 (orig 14..21) -> Resident(8..15)
+    std::uint32_t mapped_sub = 0U;
+    require(p6_xcl_map_texture_subresource(tail_bc7_raw, 0xFFFFFFFFU, &mapped_sub) == 1 &&
+                mapped_sub == 0xFFFFFFFFU,
+            "ALL_SUBRESOURCES must map to ALL_SUBRESOURCES");
+    for (std::uint32_t m = 0U; m < 3U; ++m) {
+        require(p6_xcl_map_texture_subresource(tail_bc7_raw, m, &mapped_sub) == -1,
+                "Evicted slice-0 high mips (0..2) must report Evicted (-1)");
+        require(p6_xcl_map_texture_subresource(tail_bc7_raw, 11U + m, &mapped_sub) == -1,
+                "Evicted slice-1 high mips (11..13) must report Evicted (-1)");
+    }
+    for (std::uint32_t m = 3U; m < 11U; ++m) {
+        require(p6_xcl_map_texture_subresource(tail_bc7_raw, m, &mapped_sub) == 1 &&
+                    mapped_sub == (m - 3U),
+                "Resident slice-0 tail mips (3..10) must map to native 0..7");
+        require(p6_xcl_map_texture_subresource(tail_bc7_raw, 11U + m, &mapped_sub) == 1 &&
+                    mapped_sub == (8U + (m - 3U)),
+                "Resident slice-1 tail mips (14..21) must map to native 8..15");
+    }
+    // 7b. Verify a real D3D12 per-subresource transition barrier using the mapped native subresource
+    // succeeds on a fresh command list without DXGI_ERROR_INVALID_CALL.
+    require(SUCCEEDED(allocator->Reset()), "Reset allocator for tail barrier test failed");
+    require(SUCCEEDED(list->Reset(allocator.Get(), nullptr)), "Reset list for tail barrier test failed");
+    std::uint32_t mapped_mip5 = 0U;
+    require(p6_xcl_map_texture_subresource(tail_bc7_raw, 5U, &mapped_mip5) == 1 && mapped_mip5 == 2U,
+            "Console mip 5 must map to native subresource 2");
+    D3D12_RESOURCE_BARRIER tail_barrier{};
+    tail_barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    tail_barrier.Transition.pResource = tail_res;
+    tail_barrier.Transition.Subresource = mapped_mip5;
+    tail_barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+    tail_barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    list->ResourceBarrier(1U, &tail_barrier);
+    require(SUCCEEDED(list->Close()), "Close command list after mapped tail barrier failed");
+
     P6XclTextureStats tail_stats{};
     p6_xcl_get_texture_stats(&tail_stats);
     require(tail_stats.streaming_tail_created == 1ULL && tail_stats.evicted_heads == 1ULL &&
