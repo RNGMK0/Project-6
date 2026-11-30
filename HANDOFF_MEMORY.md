@@ -217,3 +217,15 @@ zero full drains and lower medians.
 - Next action: maintainer review and merge. Keep this branch separate from the
   compatibility host and recorder PRs. No live GPU prerequisite blocks this
   slice.
+
+### Integration delivery verification
+
+The replay code at `622b5fe` is based on current main `ea47330`.
+A fresh x64 MSVC Release build with `/W4 /WX /EHsc /GR` passed 23/23 CTests
+and 27/27 Python validator tests. The shared RTX 3050 Laptop lease covered
+correctness, memory, transfer, texture replay, Scarlett ABI and hidden
+presentation checks. The five-second soak finished 1,148 streaming cycles.
+The 12-round deferred eviction benchmark recorded zero full queue drains,
+4,718,592 bytes reclaimed, and 0.0062 ms median eviction. The regression
+checks the old backing against an already-submitted draw, the resident
+tail against a subsequent draw and heap accounting after the actual fences.
