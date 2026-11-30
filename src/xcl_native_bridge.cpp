@@ -776,73 +776,87 @@ void p6_xcl_on_after_execute(void* queue, void* const* lists, std::uint32_t list
 }
 
 void p6_xcl_on_present(void* queue, std::int32_t original_hresult) {
-    auto& state = bridge();
-    const std::lock_guard lock(state.mutex);
-    if (!state.device || !state.recorder) {
-        return;
-    }
-    ++state.frame_counter;
-    state.device->advance_frame();
-    if ((state.frame_counter % 30ULL) == 0ULL) {
-        (void)state.device->reclaim_empty_heap_chunks();
-    }
-    if ((state.frame_counter % 300ULL) == 0ULL) {
-        state.log_m11_telemetry_locked("present");
-    }
-    if ((state.frame_counter % 600ULL) == 0ULL) {
-        state.log_profiler_top_locked("present");
-    }
-    if (!state.active || !state.active->submitted) {
-        return;
-    }
-    if (queue != nullptr && queue != state.raw_direct_queue) {
-        return;
-    }
-    if (!state.active->presented) {
-        const char* status = "success";
-        if (original_hresult == static_cast<std::int32_t>(0x087A0001)) {
-            status = "occluded";
-        } else if (original_hresult < 0) {
-            status = "failed";
+    try {
+        auto& state = bridge();
+        const std::lock_guard lock(state.mutex);
+        if (!state.device || !state.recorder) {
+            return;
         }
-        state.recorder->present(state.session_id, std::to_string(state.active->submission_id),
-                                state.active->frame_id, "direct-0", status, original_hresult,
-                                "present-1", "project6_bound_frame");
-        state.recorder->flush();
-        state.active->presented = true;
+        ++state.frame_counter;
+        state.device->advance_frame();
+        if ((state.frame_counter % 30ULL) == 0ULL) {
+            (void)state.device->reclaim_empty_heap_chunks();
+        }
+        if ((state.frame_counter % 300ULL) == 0ULL) {
+            state.log_m11_telemetry_locked("present");
+        }
+        if ((state.frame_counter % 600ULL) == 0ULL) {
+            state.log_profiler_top_locked("present");
+        }
+        if (!state.active || !state.active->submitted) {
+            return;
+        }
+        if (queue != nullptr && queue != state.raw_direct_queue) {
+            return;
+        }
+        if (!state.active->presented) {
+            const char* status = "success";
+            if (original_hresult == static_cast<std::int32_t>(0x087A0001)) {
+                status = "occluded";
+            } else if (original_hresult < 0) {
+                status = "failed";
+            }
+            state.recorder->present(state.session_id, std::to_string(state.active->submission_id),
+                                    state.active->frame_id, "direct-0", status, original_hresult,
+                                    "present-1", "project6_bound_frame");
+            state.recorder->flush();
+            state.active->presented = true;
+        }
+        state.try_reclaim_locked(false);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "p6_xcl_on_present caught exception: %s\n", e.what());
+        std::fflush(stderr);
+    } catch (...) {
+        std::fprintf(stderr, "p6_xcl_on_present caught unknown exception\n");
+        std::fflush(stderr);
     }
-    state.try_reclaim_locked(false);
 }
 
 void p6_xcl_shutdown() {
-    auto& state = bridge();
-    const std::lock_guard lock(state.mutex);
-    if (state.device) {
-        state.log_m11_telemetry_locked("shutdown");
-        state.log_profiler_top_locked("shutdown");
-        const auto dred = state.device->capture_dred_diagnostics();
-        std::fprintf(stderr, "p6_m11[dred] %s\n", dred.c_str());
+    try {
+        auto& state = bridge();
+        const std::lock_guard lock(state.mutex);
+        if (state.device) {
+            state.log_m11_telemetry_locked("shutdown");
+            state.log_profiler_top_locked("shutdown");
+            const auto dred = state.device->capture_dred_diagnostics();
+            std::fprintf(stderr, "p6_m11[dred] %s\n", dred.c_str());
+            std::fflush(stderr);
+        }
+        if (state.device && state.active) {
+            state.try_reclaim_locked(true);
+        }
+        if (state.recorder) {
+            state.recorder->flush();
+            state.recorder.reset();
+        }
+        if (state.trace_file.is_open()) {
+            state.trace_file.close();
+        }
+        state.routed_textures.clear();
+        state.tex_stats.routed_live = 0ULL;
+        state.active.reset();
+        state.candidates.clear();
+        state.device.reset();
+        state.raw_device = nullptr;
+        state.raw_direct_queue = nullptr;
+        state.raw_copy_queue = nullptr;
+        state.adopted_luid = 0ULL;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "p6_xcl_shutdown caught exception: %s\n", e.what());
         std::fflush(stderr);
+    } catch (...) {
     }
-    if (state.device && state.active) {
-        state.try_reclaim_locked(true);
-    }
-    if (state.recorder) {
-        state.recorder->flush();
-        state.recorder.reset();
-    }
-    if (state.trace_file.is_open()) {
-        state.trace_file.close();
-    }
-    state.routed_textures.clear();
-    state.tex_stats.routed_live = 0ULL;
-    state.active.reset();
-    state.candidates.clear();
-    state.device.reset();
-    state.raw_device = nullptr;
-    state.raw_direct_queue = nullptr;
-    state.raw_copy_queue = nullptr;
-    state.adopted_luid = 0ULL;
 }
 
 std::uint64_t p6_xcl_adopted_luid() {
@@ -987,31 +1001,40 @@ int p6_xcl_on_texture_srv_create(
     if (!d3d12_resource) {
         return 0;
     }
-    auto& state = bridge();
-    const std::lock_guard lock(state.mutex);
-    if (!state.device) {
-        return 0;
-    }
-    const auto it = state.routed_textures.find(reinterpret_cast<std::uintptr_t>(d3d12_resource));
-    if (it == state.routed_textures.end()) {
-        return 0;
-    }
-    state.device->touch_resource(it->second.texture);
-    const std::uint32_t offset = it->second.mip_offset;
-    const std::uint32_t active_mips = it->second.texture.active_mip_count();
-    if (offset > 0U && active_mips > 0U) {
-        if (inout_most_detailed_mip) {
-            const std::uint32_t orig_most = *inout_most_detailed_mip;
-            const std::uint32_t adj_most = (orig_most > offset) ? (orig_most - offset) : 0U;
-            *inout_most_detailed_mip = std::min(adj_most, active_mips - 1U);
-            if (inout_mip_levels && *inout_mip_levels != 0xFFFFFFFFU) {
-                const std::uint32_t max_avail = active_mips - *inout_most_detailed_mip;
-                *inout_mip_levels = std::max(1U, std::min(*inout_mip_levels, max_avail));
-            }
+    try {
+        auto& state = bridge();
+        const std::lock_guard lock(state.mutex);
+        if (!state.device) {
+            return 0;
         }
-        ++state.tex_stats.srv_adjustments;
+        const auto it =
+            state.routed_textures.find(reinterpret_cast<std::uintptr_t>(d3d12_resource));
+        if (it == state.routed_textures.end()) {
+            return 0;
+        }
+        state.device->touch_resource(it->second.texture);
+        const std::uint32_t offset = it->second.mip_offset;
+        const std::uint32_t active_mips = it->second.texture.active_mip_count();
+        if (offset > 0U && active_mips > 0U) {
+            if (inout_most_detailed_mip) {
+                const std::uint32_t orig_most = *inout_most_detailed_mip;
+                const std::uint32_t adj_most = (orig_most > offset) ? (orig_most - offset) : 0U;
+                *inout_most_detailed_mip = std::min(adj_most, active_mips - 1U);
+                if (inout_mip_levels && *inout_mip_levels != 0xFFFFFFFFU) {
+                    const std::uint32_t max_avail = active_mips - *inout_most_detailed_mip;
+                    *inout_mip_levels = std::max(1U, std::min(*inout_mip_levels, max_avail));
+                }
+            }
+            ++state.tex_stats.srv_adjustments;
+        }
+        return 1;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "p6_xcl_on_texture_srv_create caught exception: %s\n", e.what());
+        std::fflush(stderr);
+        return 0;
+    } catch (...) {
+        return 0;
     }
-    return 1;
 }
 
 int p6_xcl_map_texture_subresource(
@@ -1020,52 +1043,66 @@ int p6_xcl_map_texture_subresource(
     if (!d3d12_resource || !out_native_subresource) {
         return 0;
     }
-    auto& state = bridge();
-    const std::lock_guard lock(state.mutex);
-    const auto it = state.routed_textures.find(reinterpret_cast<std::uintptr_t>(d3d12_resource));
-    if (it == state.routed_textures.end()) {
+    try {
+        auto& state = bridge();
+        const std::lock_guard lock(state.mutex);
+        const auto it =
+            state.routed_textures.find(reinterpret_cast<std::uintptr_t>(d3d12_resource));
+        if (it == state.routed_textures.end()) {
+            return 0;
+        }
+        constexpr std::uint32_t kAllSubresources = 0xFFFFFFFFU;
+        if (original_subresource == kAllSubresources) {
+            *out_native_subresource = kAllSubresources;
+            return 1;
+        }
+        const std::uint32_t console_mips = std::max(1U, it->second.total_mips);
+        const std::uint32_t offset = it->second.mip_offset;
+        const std::uint32_t active_mips = std::max(1U, it->second.texture.active_mip_count());
+        const std::uint32_t orig_mip = original_subresource % console_mips;
+        const std::uint32_t orig_slice = original_subresource / console_mips;
+        if (orig_mip < offset) {
+            return -1;
+        }
+        const std::uint32_t native_mip = orig_mip - offset;
+        if (native_mip >= active_mips) {
+            return -1;
+        }
+        *out_native_subresource = orig_slice * active_mips + native_mip;
+        return 1;
+    } catch (...) {
         return 0;
     }
-    constexpr std::uint32_t kAllSubresources = 0xFFFFFFFFU;
-    if (original_subresource == kAllSubresources) {
-        *out_native_subresource = kAllSubresources;
-        return 1;
-    }
-    const std::uint32_t console_mips = std::max(1U, it->second.total_mips);
-    const std::uint32_t offset = it->second.mip_offset;
-    const std::uint32_t active_mips = std::max(1U, it->second.texture.active_mip_count());
-    const std::uint32_t orig_mip = original_subresource % console_mips;
-    const std::uint32_t orig_slice = original_subresource / console_mips;
-    if (orig_mip < offset) {
-        return -1;
-    }
-    const std::uint32_t native_mip = orig_mip - offset;
-    if (native_mip >= active_mips) {
-        return -1;
-    }
-    *out_native_subresource = orig_slice * active_mips + native_mip;
-    return 1;
 }
 
 int p6_xcl_on_texture_released(void* d3d12_resource) {
     if (!d3d12_resource) {
         return 0;
     }
-    auto& state = bridge();
-    const std::lock_guard lock(state.mutex);
-    const auto it = state.routed_textures.find(reinterpret_cast<std::uintptr_t>(d3d12_resource));
-    if (it == state.routed_textures.end()) {
+    try {
+        auto& state = bridge();
+        const std::lock_guard lock(state.mutex);
+        const auto it =
+            state.routed_textures.find(reinterpret_cast<std::uintptr_t>(d3d12_resource));
+        if (it == state.routed_textures.end()) {
+            return 0;
+        }
+        // Erasing destroys Device::Texture2D, which schedules fence-gated deferred reclamation of
+        // both the ComPtr<ID3D12Resource> and its HeapSuballocator block.
+        state.routed_textures.erase(it);
+        ++state.tex_stats.released_total;
+        state.tex_stats.routed_live = state.routed_textures.size();
+        if (state.device && (state.tex_stats.released_total % 16ULL) == 0ULL) {
+            (void)state.device->reclaim_empty_heap_chunks();
+        }
+        return 1;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "p6_xcl_on_texture_released caught exception: %s\n", e.what());
+        std::fflush(stderr);
+        return 0;
+    } catch (...) {
         return 0;
     }
-    // Erasing destroys Device::Texture2D, which schedules fence-gated deferred reclamation of
-    // both the ComPtr<ID3D12Resource> and its HeapSuballocator block.
-    state.routed_textures.erase(it);
-    ++state.tex_stats.released_total;
-    state.tex_stats.routed_live = state.routed_textures.size();
-    if (state.device && (state.tex_stats.released_total % 16ULL) == 0ULL) {
-        (void)state.device->reclaim_empty_heap_chunks();
-    }
-    return 1;
 }
 
 void p6_xcl_get_texture_stats(P6XclTextureStats* out_stats) {
@@ -1103,42 +1140,48 @@ void p6_xcl_profile_allocation(
     if (!resource) {
         return;
     }
-    auto& state = bridge();
-    const std::lock_guard lock(state.mutex);
-    const auto ptr = reinterpret_cast<std::uintptr_t>(resource);
-    if (const auto prev = state.profile_live.find(ptr); prev != state.profile_live.end()) {
-        auto& ps = state.profile_buckets[prev->second.key];
-        if (ps.live_count > 0U) --ps.live_count;
-        ps.live_bytes = (ps.live_bytes >= prev->second.bytes) ? (ps.live_bytes - prev->second.bytes) : 0ULL;
-        state.profile_live.erase(prev);
+    try {
+        auto& state = bridge();
+        const std::lock_guard lock(state.mutex);
+        const auto ptr = reinterpret_cast<std::uintptr_t>(resource);
+        if (const auto prev = state.profile_live.find(ptr); prev != state.profile_live.end()) {
+            auto& ps = state.profile_buckets[prev->second.key];
+            if (ps.live_count > 0U) --ps.live_count;
+            ps.live_bytes = (ps.live_bytes >= prev->second.bytes) ? (ps.live_bytes - prev->second.bytes) : 0ULL;
+            state.profile_live.erase(prev);
+        }
+        const AllocBucketKey key{
+            category, dim, width, height, depth_or_array, mips, dxgi_format, samples, flags};
+        state.profile_live.emplace(ptr, LiveAllocRecord{key, estimated_bytes});
+        auto& st = state.profile_buckets[key];
+        ++st.live_count;
+        ++st.total_created;
+        st.live_bytes += estimated_bytes;
+        st.peak_count = std::max(st.peak_count, st.live_count);
+        st.peak_bytes = std::max(st.peak_bytes, st.live_bytes);
+    } catch (...) {
     }
-    const AllocBucketKey key{
-        category, dim, width, height, depth_or_array, mips, dxgi_format, samples, flags};
-    state.profile_live.emplace(ptr, LiveAllocRecord{key, estimated_bytes});
-    auto& st = state.profile_buckets[key];
-    ++st.live_count;
-    ++st.total_created;
-    st.live_bytes += estimated_bytes;
-    st.peak_count = std::max(st.peak_count, st.live_count);
-    st.peak_bytes = std::max(st.peak_bytes, st.live_bytes);
 }
 
 void p6_xcl_profile_release(void* resource) {
     if (!resource) {
         return;
     }
-    auto& state = bridge();
-    const std::lock_guard lock(state.mutex);
-    const auto ptr = reinterpret_cast<std::uintptr_t>(resource);
-    const auto it = state.profile_live.find(ptr);
-    if (it == state.profile_live.end()) {
-        return;
+    try {
+        auto& state = bridge();
+        const std::lock_guard lock(state.mutex);
+        const auto ptr = reinterpret_cast<std::uintptr_t>(resource);
+        const auto it = state.profile_live.find(ptr);
+        if (it == state.profile_live.end()) {
+            return;
+        }
+        auto& st = state.profile_buckets[it->second.key];
+        if (st.live_count > 0U) --st.live_count;
+        ++st.total_released;
+        st.live_bytes = (st.live_bytes >= it->second.bytes) ? (st.live_bytes - it->second.bytes) : 0ULL;
+        state.profile_live.erase(it);
+    } catch (...) {
     }
-    auto& st = state.profile_buckets[it->second.key];
-    if (st.live_count > 0U) --st.live_count;
-    ++st.total_released;
-    st.live_bytes = (st.live_bytes >= it->second.bytes) ? (st.live_bytes - it->second.bytes) : 0ULL;
-    state.profile_live.erase(it);
 }
 
 } // extern "C"

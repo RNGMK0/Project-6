@@ -46,7 +46,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "D:\Project 6\rhi-antigravit
   - **Retained background PSOs:** `5,260` (`5,252` unused 600+ frames) → **`22`** (`XCL_PSO_PRELOAD=0`, **99.6% reduction**, warm DXIL cache preserved).
   - **Peak process commit:** `32,854 MB` (baseline) → `17,819 MB` (`40b4d13`) → **`17,595 MB` (`d523c13`, -15.3 GB)**.
   - **Peak local VRAM:** `9,551 MB` (baseline) → `7,785 MB` (`40b4d13`) → **`7,746 MB` (`d523c13`)** (`640` Project 6 native BC textures using only `129 MB` heap, `306` streaming tails with `148 MB` high-mip VRAM reclaimed, `293` SRV adjustments; `15,215` lazy sampled textures at `0 MB`).
-  - **Remaining #1 VRAM consumers (next M11 target):** `target pages = 3,782 MB` (`1,107` GPU-owned RTV/DSV/UAV textures + `378 MB` fragmented free target pools), `other = 1,592 MB`, `sparse tiles = 1,018 MB`, `tracked committed sampled textures = 576 MB`, `arenas = 397 MB`.
+  - **Latest verified M11 run (`live-interactive-1796071057778` @ `fd2ee6f` — `XCL_DEVICE_TYPE=lockhart` + large `>=512` BC streaming tails + `XCL_VRAM_POOL_MB=16` + `XCL_PSO_PRELOAD=0`):**
+    - **Frames survived:** **`33,600+` frames (~20 minutes @ 29.4–29.9 FPS — 6.2× baseline)**.
+    - **GPU errors:** **ZERO** (0 TDR, 0 page fault, 0 `INVALID_CALL`, 0 `DEVICE_REMOVED`, 0 `E_OUTOFMEMORY`).
+    - **Peak process commit:** `32,854 MB` (baseline) → **`13,704 MB`** (**-19.1 GB**, cleanly inside 16 GB RAM).
+    - **Peak local VRAM:** `9,551 MB` (baseline) → **`5,434 MB`** (**-4.1 GB**; `p6_heap = 13 MB` for `216` live textures with `200` streaming tails, `138 MB` heap reclaimed, `139 MB` mip reclaimed, `target pools free = 7 MB`, `non-local = 1,396 / 7,384 MB`).
+    - **Exit cause:** `0xC0000409` in `ucrtbase.dll` (`abort()`/`std::terminate()`), addressed by guarding all `extern "C"` bridge entry points with `try/catch`.
 
 ## Next Actionable Steps (M11 Completion -> M10 -> M8)
 
