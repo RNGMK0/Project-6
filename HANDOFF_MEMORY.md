@@ -1,5 +1,14 @@
 # HANDOFF_MEMORY.md — native memory, allocator and streaming workstream
 
+## Current foundation on main
+
+Deferred mip retirement landed in [PR #10](https://github.com/RNGMK0/Project-6/pull/10)
+as `4009a33`. The consolidated code baseline is `07247fc`. RTX validation
+covered old backing lifetime, pinned residency, initialized mip selection,
+and actual reclaimed bytes. The final candidate reclaimed 4,718,592 bytes
+over 12 rounds with zero full queue drains.
+[Consolidated verification](HANDOFF_PR_INTEGRATION.md)
+
 This worktree (`D:\Project 6\rhi-memory`, branch `native-memory`) owns everything below the RHI
 integration boundary that Codex is building in `D:\Project 6\rhi-integration`
 (`rage-native-integration`):
@@ -214,9 +223,8 @@ zero full drains and lower medians.
   eviction/deferred-mip-retirement-final` and
   https://github.com/RNGMK0/Project-6/actions?query=branch%3Aeviction%2Fdeferred-mip-retirement-final
   (stable, always resolves to the current head).
-- Next action: maintainer review and merge. Keep this branch separate from the
-  compatibility host and recorder PRs. No live GPU prerequisite blocks this
-  slice.
+- PR #10 has landed. Base future allocator and streaming work on the
+  consolidated main foundation documented above.
 
 ### Integration delivery verification
 

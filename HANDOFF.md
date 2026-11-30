@@ -1,5 +1,13 @@
 # Project 6 handoff
 
+## Current foundation
+
+Start from `main` at the consolidated code baseline `07247fc`. PRs #10,
+#7 and #9 are merged. The [consolidation handoff](HANDOFF_PR_INTEGRATION.md)
+records the strict build, local and hosted tests, and RTX validation.
+Use the branches and worktrees below when reproducing their historical
+milestones. The cooperative title host remains experimental and isolated.
+
 Follow [AGENTS.md](AGENTS.md) for source and evidence rules, [PROGRESS.md](PROGRESS.md)
 for milestone status, and the RAGE engine reverse-engineering docs in `docs/` before
 extending the runtime adapter or D3D12 backend.

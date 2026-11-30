@@ -1,5 +1,15 @@
 # Project 6 progress
 
+## Consolidated main foundation
+
+- PRs #10, #7 and #9 landed in that order. The verified code baseline is
+  `07247fc`. The strict x64 Release build passed 30/30 CTests and 32/32 Python
+  tests, plus the leased RTX validation suite.
+- The authored recorder remains incomplete at native bind. The experimental
+  cooperative host is isolated at `87d485d`. Its live Project 6 trace
+  contained only the header.
+  [Consolidation handoff](HANDOFF_PR_INTEGRATION.md)
+
 ## PR #6 review fixes
 
 - Reproduced the findings in a detached worktree at `06721b2`. The new checks
@@ -28,7 +38,7 @@ on a Windows PC. Completion requires gameplay on the verified title build,
 correct rendering, stable sessions, and measured performance on the target
 hardware.
 
-## Windows host follow-up (draft PR #7)
+## Historical Windows host checkpoint (PR #7)
 
 - Matched the pinned local executable SHA-256 and compared all 37 missing
   regular imports against XCL `d52ff48`. XCL's offline XUser and unavailable
