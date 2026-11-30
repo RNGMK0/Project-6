@@ -112,9 +112,13 @@ FormatInfo describe_texture_format(TextureFormat format) {
     case TextureFormat::Rgba16Float: return {DXGI_FORMAT_R16G16B16A16_FLOAT, 8};
     case TextureFormat::Rgba32Float: return {DXGI_FORMAT_R32G32B32A32_FLOAT, 16};
     case TextureFormat::Bc1Unorm: return {DXGI_FORMAT_BC1_UNORM, 8, 4};
+    case TextureFormat::Bc1Srgb: return {DXGI_FORMAT_BC1_UNORM_SRGB, 8, 4};
+    case TextureFormat::Bc1Typeless: return {DXGI_FORMAT_BC1_TYPELESS, 8, 4};
     case TextureFormat::Bc3Unorm: return {DXGI_FORMAT_BC3_UNORM, 16, 4};
     case TextureFormat::Bc5Unorm: return {DXGI_FORMAT_BC5_UNORM, 16, 4};
     case TextureFormat::Bc7Unorm: return {DXGI_FORMAT_BC7_UNORM, 16, 4};
+    case TextureFormat::Bc7Srgb: return {DXGI_FORMAT_BC7_UNORM_SRGB, 16, 4};
+    case TextureFormat::Bc7Typeless: return {DXGI_FORMAT_BC7_TYPELESS, 16, 4};
     }
     throw std::invalid_argument("Unsupported texture format");
 }
@@ -129,10 +133,14 @@ bool is_blit_source_format(TextureFormat format) noexcept {
     case TextureFormat::D32Float:
     case TextureFormat::Rgba16Float:
     case TextureFormat::Bc1Unorm:
+    case TextureFormat::Bc1Srgb:
     case TextureFormat::Bc3Unorm:
     case TextureFormat::Bc5Unorm:
     case TextureFormat::Bc7Unorm:
+    case TextureFormat::Bc7Srgb:
         return true;
+    case TextureFormat::Bc1Typeless:
+    case TextureFormat::Bc7Typeless:
     case TextureFormat::R32Float:
     case TextureFormat::R32Uint:
     case TextureFormat::Rgba32Float:
@@ -2434,6 +2442,41 @@ std::uint64_t Device::Texture2D::high_mip_bytes() const noexcept {
     return resource_ && resource_->head_resident ? resource_->head_bytes : 0ULL;
 }
 
+ID3D12Resource* Device::Texture2D::active_native_resource() const noexcept {
+    if (!resource_) {
+        return nullptr;
+    }
+    if (resource_->streams_mips() && !resource_->head_resident) {
+        return resource_->tail.Get();
+    }
+    return resource_->texture.Get();
+}
+
+std::uint32_t Device::Texture2D::active_mip_offset() const noexcept {
+    if (!resource_) {
+        return 0U;
+    }
+    return (resource_->streams_mips() && !resource_->head_resident) ? resource_->head_mips : 0U;
+}
+
+std::uint32_t Device::Texture2D::active_mip_count() const noexcept {
+    if (!resource_) {
+        return 0U;
+    }
+    if (resource_->streams_mips()) {
+        return resource_->head_resident ? resource_->head_mips
+                                        : (resource_->total_mips - resource_->head_mips);
+    }
+    return resource_->total_mips;
+}
+
+std::uint64_t Device::Texture2D::total_resident_bytes() const noexcept {
+    if (!resource_) {
+        return 0ULL;
+    }
+    return (resource_->head_resident ? resource_->head_bytes : 0ULL) + resource_->tail_bytes;
+}
+
 Device::WindowSurface::WindowSurface(std::unique_ptr<Resource> resource) : resource_(std::move(resource)) {}
 Device::WindowSurface::WindowSurface(WindowSurface&&) noexcept = default;
 Device::WindowSurface& Device::WindowSurface::operator=(WindowSurface&&) noexcept = default;
@@ -2886,6 +2929,46 @@ void Device::check_gpu_validation() const {
                                      std::string(detail));
         }
     }
+}
+
+std::string Device::capture_dred_diagnostics() const {
+    if (!state_ || !state_->device) {
+        return "device=null";
+    }
+    const HRESULT reason = state_->device->GetDeviceRemovedReason();
+    std::ostringstream out;
+    out << "device_removed_reason=0x" << std::hex << static_cast<std::uint32_t>(reason) << std::dec;
+    if (SUCCEEDED(reason)) {
+        out << " (healthy)";
+        return out.str();
+    }
+    ComPtr<ID3D12DeviceRemovedExtendedData> dred;
+    if (FAILED(state_->device.As(&dred))) {
+        out << " dred=unavailable";
+        return out.str();
+    }
+    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT breadcrumbs{};
+    if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&breadcrumbs))) {
+        std::size_t node_count = 0;
+        const auto* node = breadcrumbs.pHeadAutoBreadcrumbNode;
+        while (node && node_count < 8U) {
+            const UINT completed = node->pLastBreadcrumbValue ? *node->pLastBreadcrumbValue : 0U;
+            out << " node[" << node_count << "](ops=" << node->BreadcrumbCount
+                << ",done=" << completed << ")";
+            node = node->pNext;
+            ++node_count;
+        }
+        if (node_count == 0U) {
+            out << " breadcrumbs=empty";
+        }
+    } else {
+        out << " breadcrumbs=unavailable";
+    }
+    D3D12_DRED_PAGE_FAULT_OUTPUT page_fault{};
+    if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&page_fault))) {
+        out << " page_fault_va=0x" << std::hex << page_fault.PageFaultVA << std::dec;
+    }
+    return out.str();
 }
 
 FormatSupport Device::format_support(TextureFormat format) const {

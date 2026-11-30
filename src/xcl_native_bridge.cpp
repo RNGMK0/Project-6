@@ -9,9 +9,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -33,6 +35,66 @@ using project6::rhi::Adapter;
 using project6::rhi::Device;
 using project6::rhi::DeviceOptions;
 using project6::rhi::ExternalDeviceContract;
+using project6::rhi::LowMemoryProfile;
+using project6::rhi::TextureFormat;
+using project6::rhi::TextureUsage;
+
+std::uint64_t env_u64(const char* name, std::uint64_t fallback) {
+    char buf[64]{};
+    const DWORD n = GetEnvironmentVariableA(name, buf, static_cast<DWORD>(sizeof(buf)));
+    if (n == 0 || n >= sizeof(buf)) {
+        return fallback;
+    }
+    char* end = nullptr;
+    const unsigned long long val = std::strtoull(buf, &end, 10);
+    return (end != buf) ? static_cast<std::uint64_t>(val) : fallback;
+}
+
+std::optional<TextureFormat> map_bc_dxgi_format(std::uint32_t dxgi_format, bool& is_bc7) noexcept {
+    switch (dxgi_format) {
+    case 70U: is_bc7 = false; return TextureFormat::Bc1Typeless;
+    case 71U: is_bc7 = false; return TextureFormat::Bc1Unorm;
+    case 72U: is_bc7 = false; return TextureFormat::Bc1Srgb;
+    case 97U: is_bc7 = true; return TextureFormat::Bc7Typeless;
+    case 98U: is_bc7 = true; return TextureFormat::Bc7Unorm;
+    case 99U: is_bc7 = true; return TextureFormat::Bc7Srgb;
+    default: return std::nullopt;
+    }
+}
+
+std::uint32_t compute_streaming_head_mips(
+    std::uint32_t width, std::uint32_t height, std::uint32_t mip_levels,
+    std::uint32_t tail_max_dim, std::uint32_t min_streaming_mips) noexcept {
+    if (mip_levels < min_streaming_mips || std::max(width, height) <= tail_max_dim) {
+        return 0U;
+    }
+    std::uint32_t head_mips = 0U;
+    for (std::uint32_t m = 0U; m + 1U < mip_levels; ++m) {
+        const std::uint32_t cur_max = std::max(std::max(1U, width >> m), std::max(1U, height >> m));
+        if (cur_max <= tail_max_dim) {
+            break;
+        }
+        const std::uint32_t next_w = std::max(1U, width >> (m + 1U));
+        const std::uint32_t next_h = std::max(1U, height >> (m + 1U));
+        if (next_w < 4U || next_h < 4U || (next_w % 4U) != 0U || (next_h % 4U) != 0U) {
+            break;
+        }
+        head_mips = m + 1U;
+    }
+    return head_mips;
+}
+
+struct RoutedTexture {
+    Device::Texture2D texture;
+    std::uint64_t guest_va = 0ULL;
+    std::uint32_t width = 0U;
+    std::uint32_t height = 0U;
+    std::uint32_t total_mips = 1U;
+    std::uint32_t mip_offset = 0U;
+    std::uint32_t dxgi_format = 0U;
+    bool is_bc7 = false;
+    bool tail_only = false;
+};
 
 std::string hex_rva(std::uint64_t rva) {
     std::ostringstream oss;
@@ -113,6 +175,63 @@ struct BridgeState {
     std::optional<ActiveRoutedBuffer> active;
     std::atomic<bool> completed_lifecycle{false};
 
+    // M11: Native BC1/BC7 placed-texture pool + RTX 3050 4 GB / 16 GB RAM low-memory profile.
+    LowMemoryProfile profile = LowMemoryProfile::rtx3050_4gb_16gb();
+    bool native_texture_routing = true;
+    bool always_stream_tail = false;
+    std::unordered_map<std::uintptr_t, RoutedTexture> routed_textures;
+    P6XclTextureStats tex_stats{};
+
+    void refresh_memory_peaks_locked(const project6::rhi::MemoryStats& ms) noexcept {
+        tex_stats.heap_allocated_bytes = ms.heap_allocated_bytes;
+        tex_stats.heap_reclaimed_bytes = ms.heap_reclaimed_bytes;
+        tex_stats.mip_reclaimed_bytes = ms.mip_reclaimed_bytes;
+        tex_stats.local_usage_bytes = ms.local_usage_bytes;
+        tex_stats.local_budget_bytes = ms.local_budget_bytes;
+        tex_stats.nonlocal_usage_bytes = ms.nonlocal_usage_bytes;
+        tex_stats.nonlocal_budget_bytes = ms.nonlocal_budget_bytes;
+        tex_stats.process_private_bytes = ms.process_private_bytes;
+        tex_stats.peak_local_usage_bytes =
+            std::max(tex_stats.peak_local_usage_bytes, ms.local_usage_bytes);
+        tex_stats.peak_process_private_bytes =
+            std::max(tex_stats.peak_process_private_bytes, ms.process_private_bytes);
+    }
+
+    void log_m11_telemetry_locked(const char* tag) {
+        if (!device) {
+            return;
+        }
+        const auto ms = device->memory_stats();
+        refresh_memory_peaks_locked(ms);
+        const auto mb = [](std::uint64_t b) { return b >> 20U; };
+        std::fprintf(
+            stderr,
+            "p6_m11[%s] frame=%llu local=%llu/%lluMB(peak=%lluMB) nonlocal=%llu/%lluMB "
+            "commit=%lluMB(peak=%lluMB) p6_heap=%lluMB(reclaimed=%lluMB) mip_reclaimed=%lluMB "
+            "tex(live=%llu,tot=%llu,bc1=%llu,bc7=%llu,tail=%llu,full=%llu,rel=%llu,trims=%llu,srv_adj=%llu)\n",
+            tag, static_cast<unsigned long long>(frame_counter),
+            static_cast<unsigned long long>(mb(ms.local_usage_bytes)),
+            static_cast<unsigned long long>(mb(ms.local_budget_bytes)),
+            static_cast<unsigned long long>(mb(tex_stats.peak_local_usage_bytes)),
+            static_cast<unsigned long long>(mb(ms.nonlocal_usage_bytes)),
+            static_cast<unsigned long long>(mb(ms.nonlocal_budget_bytes)),
+            static_cast<unsigned long long>(mb(ms.process_private_bytes)),
+            static_cast<unsigned long long>(mb(tex_stats.peak_process_private_bytes)),
+            static_cast<unsigned long long>(mb(ms.heap_allocated_bytes)),
+            static_cast<unsigned long long>(mb(ms.heap_reclaimed_bytes)),
+            static_cast<unsigned long long>(mb(ms.mip_reclaimed_bytes)),
+            static_cast<unsigned long long>(tex_stats.routed_live),
+            static_cast<unsigned long long>(tex_stats.routed_total),
+            static_cast<unsigned long long>(tex_stats.routed_bc1),
+            static_cast<unsigned long long>(tex_stats.routed_bc7),
+            static_cast<unsigned long long>(tex_stats.streaming_tail_created),
+            static_cast<unsigned long long>(tex_stats.full_res_created),
+            static_cast<unsigned long long>(tex_stats.released_total),
+            static_cast<unsigned long long>(tex_stats.pressure_trims),
+            static_cast<unsigned long long>(tex_stats.srv_adjustments));
+        std::fflush(stderr);
+    }
+
     const ObservedCandidate* find_candidate_for_span(std::uint64_t va, std::uint64_t size) const {
         for (auto it = candidates.rbegin(); it != candidates.rend(); ++it) {
             if (va >= it->guest_va && (va - it->guest_va) + size <= it->bytes) {
@@ -186,10 +305,30 @@ int p6_xcl_adopt_device(void* d3d12_device, void* direct_queue, void* copy_queue
         return state.raw_device == d3d12_device ? 1 : 0;
     }
     try {
-        DeviceOptions options;
-        options.enable_pipeline_cache = false;
-        options.staging_ring_bytes = 4ULL * 1024ULL * 1024ULL;
-        options.heap_chunk_bytes = 4ULL * 1024ULL * 1024ULL;
+        LowMemoryProfile profile = LowMemoryProfile::rtx3050_4gb_16gb();
+        const std::uint64_t budget_mb = env_u64("P6_VRAM_BUDGET_MB", 0ULL);
+        if (budget_mb > 0ULL) {
+            profile.vram_budget_bytes = budget_mb * 1024ULL * 1024ULL;
+        }
+        const std::uint64_t hw_pct = env_u64("P6_VRAM_HIGH_WATER_PCT", 0ULL);
+        if (hw_pct >= 50ULL && hw_pct <= 95ULL) {
+            profile.vram_high_water_percent = static_cast<std::uint32_t>(hw_pct);
+        }
+        const std::uint64_t commit_mb = env_u64("P6_COMMIT_WATERMARK_MB", 0ULL);
+        if (commit_mb > 0ULL) {
+            profile.system_commit_high_water_bytes = commit_mb * 1024ULL * 1024ULL;
+        }
+        const std::uint64_t tail_dim = env_u64("P6_TAIL_MAX_DIM", 0ULL);
+        if (tail_dim >= 32ULL && tail_dim <= 512ULL) {
+            profile.streaming_tail_max_dim = static_cast<std::uint32_t>(tail_dim);
+        }
+        state.profile = profile;
+        state.native_texture_routing = (env_u64("P6_NATIVE_TEXTURE_ROUTING", 1ULL) != 0ULL);
+        state.always_stream_tail = (env_u64("P6_ALWAYS_STREAM_TAIL", 0ULL) != 0ULL);
+        state.tex_stats = {};
+        state.routed_textures.clear();
+
+        DeviceOptions options = profile.to_device_options(/*enable_pipeline_cache=*/false);
 
         ExternalDeviceContract contract{};
         contract.device = static_cast<ID3D12Device*>(d3d12_device);
@@ -469,6 +608,13 @@ void p6_xcl_on_present(void* queue, std::int32_t original_hresult) {
         return;
     }
     ++state.frame_counter;
+    state.device->advance_frame();
+    if ((state.frame_counter % 30ULL) == 0ULL) {
+        (void)state.device->reclaim_empty_heap_chunks();
+    }
+    if ((state.frame_counter % 300ULL) == 0ULL) {
+        state.log_m11_telemetry_locked("present");
+    }
     if (!state.active || !state.active->submitted) {
         return;
     }
@@ -494,6 +640,12 @@ void p6_xcl_on_present(void* queue, std::int32_t original_hresult) {
 void p6_xcl_shutdown() {
     auto& state = bridge();
     const std::lock_guard lock(state.mutex);
+    if (state.device) {
+        state.log_m11_telemetry_locked("shutdown");
+        const auto dred = state.device->capture_dred_diagnostics();
+        std::fprintf(stderr, "p6_m11[dred] %s\n", dred.c_str());
+        std::fflush(stderr);
+    }
     if (state.device && state.active) {
         state.try_reclaim_locked(true);
     }
@@ -504,6 +656,8 @@ void p6_xcl_shutdown() {
     if (state.trace_file.is_open()) {
         state.trace_file.close();
     }
+    state.routed_textures.clear();
+    state.tex_stats.routed_live = 0ULL;
     state.active.reset();
     state.candidates.clear();
     state.device.reset();
@@ -521,6 +675,191 @@ std::uint64_t p6_xcl_adopted_luid() {
 
 int p6_xcl_has_completed_lifecycle() {
     return bridge().completed_lifecycle.load(std::memory_order_acquire) ? 1 : 0;
+}
+
+int p6_xcl_try_create_placed_texture(
+    void* d3d12_device, std::uint64_t guest_va, std::uint32_t width, std::uint32_t height,
+    std::uint32_t mip_levels, std::uint32_t dxgi_format, std::uint32_t /*initial_state*/,
+    std::uint64_t /*caller_rva*/, void** out_d3d12_resource, std::uint32_t* out_mip_offset) {
+    if (!d3d12_device || !out_d3d12_resource || !out_mip_offset || width < 4U || height < 4U ||
+        (width % 4U) != 0U || (height % 4U) != 0U || mip_levels == 0U) {
+        return 0;
+    }
+    bool is_bc7 = false;
+    const auto fmt = map_bc_dxgi_format(dxgi_format, is_bc7);
+    if (!fmt.has_value()) {
+        return 0;
+    }
+    const auto max_mips = static_cast<std::uint32_t>(std::bit_width(std::max(width, height)));
+    if (mip_levels > max_mips) {
+        return 0;
+    }
+
+    auto& state = bridge();
+    const std::lock_guard lock(state.mutex);
+    if (!state.device || state.raw_device != d3d12_device || !state.native_texture_routing) {
+        return 0;
+    }
+
+    try {
+        auto ms = state.device->memory_stats();
+        state.refresh_memory_peaks_locked(ms);
+
+        const std::uint64_t effective_budget =
+            (ms.local_budget_bytes > 0ULL)
+                ? std::min(state.profile.vram_budget_bytes, ms.local_budget_bytes)
+                : state.profile.vram_budget_bytes;
+        const std::uint64_t high_water =
+            (effective_budget * state.profile.vram_high_water_percent) / 100ULL;
+
+        auto is_under_pressure = [&](const project6::rhi::MemoryStats& s) {
+            return (s.local_usage_bytes >= high_water) ||
+                   (s.heap_allocated_bytes >= high_water) ||
+                   (s.process_private_bytes >= state.profile.system_commit_high_water_bytes);
+        };
+
+        bool pressure = is_under_pressure(ms);
+        if (pressure) {
+            (void)state.device->reclaim_empty_heap_chunks();
+            const std::size_t trimmed = state.device->trim_vram_to_budget(effective_budget);
+            ++state.tex_stats.pressure_trims;
+            state.tex_stats.evicted_heads += trimmed;
+            ms = state.device->memory_stats();
+            state.refresh_memory_peaks_locked(ms);
+            pressure = is_under_pressure(ms);
+        }
+
+        const std::uint32_t head_mips = compute_streaming_head_mips(
+            width, height, mip_levels, state.profile.streaming_tail_max_dim,
+            state.profile.min_streaming_mips);
+        const bool use_tail = (head_mips > 0U) && (state.always_stream_tail || pressure);
+
+        Device::Texture2D tex = use_tail
+            ? state.device->create_streaming_texture2d(width, height, *fmt, head_mips, mip_levels)
+            : state.device->create_texture2d(width, height, *fmt, TextureUsage::Sampled, mip_levels);
+
+        if (use_tail) {
+            // Immediately retire the unuploaded high-resolution head (0 GPU wait) so the texture
+            // lives on its always-resident <=128x128 tail with ~60x lower VRAM footprint.
+            (void)state.device->evict_texture_mips(tex);
+            ++state.tex_stats.evicted_heads;
+            ++state.tex_stats.streaming_tail_created;
+        } else {
+            ++state.tex_stats.full_res_created;
+        }
+
+        ID3D12Resource* raw_res = tex.active_native_resource();
+        if (!raw_res) {
+            return 0;
+        }
+        const std::uint32_t mip_offset = tex.active_mip_offset();
+        raw_res->AddRef();
+
+        RoutedTexture entry{
+            std::move(tex), guest_va, width, height, mip_levels, mip_offset, dxgi_format, is_bc7,
+            use_tail,
+        };
+        state.routed_textures.emplace(reinterpret_cast<std::uintptr_t>(raw_res), std::move(entry));
+        ++state.tex_stats.routed_total;
+        state.tex_stats.routed_live = state.routed_textures.size();
+        if (is_bc7) {
+            ++state.tex_stats.routed_bc7;
+        } else {
+            ++state.tex_stats.routed_bc1;
+        }
+        state.refresh_memory_peaks_locked(state.device->memory_stats());
+
+        *out_d3d12_resource = raw_res;
+        *out_mip_offset = mip_offset;
+        return 1;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "p6_xcl_try_create_placed_texture(%ux%u mips=%u fmt=%u) failed: %s\n",
+                     width, height, mip_levels, dxgi_format, e.what());
+        return 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+int p6_xcl_on_texture_srv_create(
+    void* d3d12_resource, std::uint32_t* inout_most_detailed_mip,
+    std::uint32_t* inout_mip_levels) {
+    if (!d3d12_resource) {
+        return 0;
+    }
+    auto& state = bridge();
+    const std::lock_guard lock(state.mutex);
+    if (!state.device) {
+        return 0;
+    }
+    const auto it = state.routed_textures.find(reinterpret_cast<std::uintptr_t>(d3d12_resource));
+    if (it == state.routed_textures.end()) {
+        return 0;
+    }
+    state.device->touch_resource(it->second.texture);
+    const std::uint32_t offset = it->second.mip_offset;
+    const std::uint32_t active_mips = it->second.texture.active_mip_count();
+    if (offset > 0U && active_mips > 0U) {
+        if (inout_most_detailed_mip) {
+            const std::uint32_t orig_most = *inout_most_detailed_mip;
+            const std::uint32_t adj_most = (orig_most > offset) ? (orig_most - offset) : 0U;
+            *inout_most_detailed_mip = std::min(adj_most, active_mips - 1U);
+            if (inout_mip_levels && *inout_mip_levels != 0xFFFFFFFFU) {
+                const std::uint32_t max_avail = active_mips - *inout_most_detailed_mip;
+                *inout_mip_levels = std::max(1U, std::min(*inout_mip_levels, max_avail));
+            }
+        }
+        ++state.tex_stats.srv_adjustments;
+    }
+    return 1;
+}
+
+int p6_xcl_on_texture_released(void* d3d12_resource) {
+    if (!d3d12_resource) {
+        return 0;
+    }
+    auto& state = bridge();
+    const std::lock_guard lock(state.mutex);
+    const auto it = state.routed_textures.find(reinterpret_cast<std::uintptr_t>(d3d12_resource));
+    if (it == state.routed_textures.end()) {
+        return 0;
+    }
+    // Erasing destroys Device::Texture2D, which schedules fence-gated deferred reclamation of
+    // both the ComPtr<ID3D12Resource> and its HeapSuballocator block.
+    state.routed_textures.erase(it);
+    ++state.tex_stats.released_total;
+    state.tex_stats.routed_live = state.routed_textures.size();
+    if (state.device && (state.tex_stats.released_total % 16ULL) == 0ULL) {
+        (void)state.device->reclaim_empty_heap_chunks();
+    }
+    return 1;
+}
+
+void p6_xcl_get_texture_stats(P6XclTextureStats* out_stats) {
+    if (!out_stats) {
+        return;
+    }
+    auto& state = bridge();
+    const std::lock_guard lock(state.mutex);
+    if (state.device) {
+        state.refresh_memory_peaks_locked(state.device->memory_stats());
+    }
+    *out_stats = state.tex_stats;
+}
+
+std::uint32_t p6_xcl_capture_dred_diagnostics(char* out_buf, std::uint32_t buf_bytes) {
+    if (!out_buf || buf_bytes == 0U) {
+        return 0U;
+    }
+    auto& state = bridge();
+    const std::lock_guard lock(state.mutex);
+    const std::string diag =
+        state.device ? state.device->capture_dred_diagnostics() : std::string("device=not_adopted");
+    const std::size_t copy_len =
+        std::min<std::size_t>(diag.size(), static_cast<std::size_t>(buf_bytes - 1U));
+    std::memcpy(out_buf, diag.data(), copy_len);
+    out_buf[copy_len] = '\0';
+    return static_cast<std::uint32_t>(copy_len);
 }
 
 } // extern "C"

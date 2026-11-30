@@ -15,6 +15,7 @@
 struct ID3D12Device;
 struct ID3D12CommandQueue;
 struct ID3D12GraphicsCommandList;
+struct ID3D12Resource;
 
 namespace project6::rhi {
 
@@ -133,6 +134,32 @@ struct DeviceOptions {
     bool enable_pipeline_cache = true;
 };
 
+/// Configurable low-memory profile for constrained PC GPUs and system RAM.
+/// Preserves texture validity via mip-tail residency, LRU eviction, and empty-chunk reclamation.
+struct LowMemoryProfile {
+    std::uint64_t vram_budget_bytes = 2600ULL * 1024ULL * 1024ULL;
+    std::uint32_t vram_high_water_percent = 80U;
+    std::uint64_t system_commit_high_water_bytes = 12288ULL * 1024ULL * 1024ULL;
+    std::size_t heap_chunk_bytes = 8ULL * 1024ULL * 1024ULL;
+    std::size_t staging_ring_bytes = 8ULL * 1024ULL * 1024ULL;
+    std::uint32_t streaming_tail_max_dim = 128U;
+    std::uint32_t min_streaming_mips = 4U;
+
+    [[nodiscard]] static constexpr LowMemoryProfile rtx3050_4gb_16gb() noexcept {
+        return LowMemoryProfile{};
+    }
+
+    [[nodiscard]] DeviceOptions to_device_options(bool enable_pipeline_cache = false) const noexcept {
+        DeviceOptions opts{};
+        opts.staging_ring_bytes = staging_ring_bytes;
+        opts.heap_chunk_bytes = heap_chunk_bytes;
+        opts.enable_heap_suballocation = true;
+        opts.budget_override_bytes = vram_budget_bytes;
+        opts.enable_pipeline_cache = enable_pipeline_cache;
+        return opts;
+    }
+};
+
 struct MemoryStats {
     std::uint64_t local_budget_bytes = 0;
     std::uint64_t local_usage_bytes = 0;
@@ -229,9 +256,13 @@ enum class TextureFormat {
     Rgba16Float,
     Rgba32Float,
     Bc1Unorm,
+    Bc1Srgb,
+    Bc1Typeless,
     Bc3Unorm,
     Bc5Unorm,
     Bc7Unorm,
+    Bc7Srgb,
+    Bc7Typeless,
 };
 
 struct FormatSupport {
@@ -326,6 +357,14 @@ public:
         [[nodiscard]] bool high_mips_resident() const noexcept;
         // Bytes the high-resolution resource occupies; 0 while it is evicted.
         [[nodiscard]] std::uint64_t high_mip_bytes() const noexcept;
+        // Currently active native D3D12 resource (tail when streaming head is evicted, else primary).
+        [[nodiscard]] ID3D12Resource* active_native_resource() const noexcept;
+        // Mip offset of `active_native_resource()` relative to the full console mip chain (0 when full).
+        [[nodiscard]] std::uint32_t active_mip_offset() const noexcept;
+        // Mip count of `active_native_resource()`.
+        [[nodiscard]] std::uint32_t active_mip_count() const noexcept;
+        // Total currently resident VRAM bytes (head + tail).
+        [[nodiscard]] std::uint64_t total_resident_bytes() const noexcept;
 
     private:
         friend class Device;
@@ -441,6 +480,8 @@ public:
     static void enable_gpu_validation();
     // Wait for this device's queue and fail if the debug layer recorded an error.
     void check_gpu_validation() const;
+    // Queries GetDeviceRemovedReason() and DRED auto-breadcrumbs / page-fault info when removed.
+    [[nodiscard]] std::string capture_dred_diagnostics() const;
     [[nodiscard]] FormatSupport format_support(TextureFormat format) const;
 
     // Fresh buffers have unspecified contents until initialized by upload().

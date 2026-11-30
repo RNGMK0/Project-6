@@ -70,4 +70,59 @@ PROJECT6_XCL_BRIDGE_API std::uint64_t p6_xcl_adopted_luid();
 // Diagnostic query: returns 1 once a complete Project 6 buffer + draw + present cycle finished.
 PROJECT6_XCL_BRIDGE_API int p6_xcl_has_completed_lifecycle();
 
+// M11: Native BC1/BC7 placed-texture memory management statistics.
+struct P6XclTextureStats {
+    std::uint64_t routed_total = 0;
+    std::uint64_t routed_live = 0;
+    std::uint64_t routed_bc1 = 0;
+    std::uint64_t routed_bc7 = 0;
+    std::uint64_t streaming_tail_created = 0;
+    std::uint64_t full_res_created = 0;
+    std::uint64_t released_total = 0;
+    std::uint64_t pressure_trims = 0;
+    std::uint64_t evicted_heads = 0;
+    std::uint64_t srv_adjustments = 0;
+    std::uint64_t heap_allocated_bytes = 0;
+    std::uint64_t heap_reclaimed_bytes = 0;
+    std::uint64_t mip_reclaimed_bytes = 0;
+    std::uint64_t local_usage_bytes = 0;
+    std::uint64_t local_budget_bytes = 0;
+    std::uint64_t nonlocal_usage_bytes = 0;
+    std::uint64_t nonlocal_budget_bytes = 0;
+    std::uint64_t process_private_bytes = 0;
+    std::uint64_t peak_local_usage_bytes = 0;
+    std::uint64_t peak_process_private_bytes = 0;
+};
+
+// M11: Attempts to allocate a compatible sampled 2D BC1/BC7 texture (DXGI formats 70/71/72/97/98/99)
+// inside Project 6's budget-aware native HeapSuballocator and streaming mip-tail manager.
+// Under RTX 3050 4 GB / 16 GB RAM budget pressure, trims LRU allocations, reclaims empty heap
+// chunks, and starts large textures on their always-resident <=128x128 mip tail so every texture
+// remains genuinely valid and sampleable without exhausting VRAM.
+// Returns 1 if Project 6 allocated the resource (writing an AddRef'd ID3D12Resource* to
+// `*out_d3d12_resource` and its mip offset to `*out_mip_offset`), or 0 to let XCL handle it.
+PROJECT6_XCL_BRIDGE_API int p6_xcl_try_create_placed_texture(
+    void* d3d12_device, std::uint64_t guest_va, std::uint32_t width, std::uint32_t height,
+    std::uint32_t mip_levels, std::uint32_t dxgi_format, std::uint32_t initial_state,
+    std::uint64_t caller_rva, void** out_d3d12_resource, std::uint32_t* out_mip_offset);
+
+// M11: Adjusts SRV mip range for a Project 6-routed texture (touching LRU and shifting
+// MostDetailedMip / MipLevels when the texture is resident on its mip tail).
+// Returns 1 if `d3d12_resource` is owned by Project 6, 0 otherwise.
+PROJECT6_XCL_BRIDGE_API int p6_xcl_on_texture_srv_create(
+    void* d3d12_resource, std::uint32_t* inout_most_detailed_mip,
+    std::uint32_t* inout_mip_levels);
+
+// M11: Retires a Project 6-routed texture when the title drops its last COM reference.
+// Schedules deferred fence-gated reclamation and reclaims empty heap chunks.
+// Returns 1 if `d3d12_resource` was retired by Project 6, 0 otherwise.
+PROJECT6_XCL_BRIDGE_API int p6_xcl_on_texture_released(void* d3d12_resource);
+
+// M11: Copies current native texture memory management and DXGI/commit stats.
+PROJECT6_XCL_BRIDGE_API void p6_xcl_get_texture_stats(P6XclTextureStats* out_stats);
+
+// M11: Captures GetDeviceRemovedReason() and DRED breadcrumbs/page-fault summary into `out_buf`.
+PROJECT6_XCL_BRIDGE_API std::uint32_t p6_xcl_capture_dred_diagnostics(
+    char* out_buf, std::uint32_t buf_bytes);
+
 } // extern "C"

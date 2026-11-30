@@ -223,6 +223,19 @@ if ($HoldLockAndExec) {
     $env:P6_XCL_NATIVE_TRACE = $tempTrace
     $env:P6_XCL_TITLE_SHA256 = $PinnedSha256
     $env:P6_XCL_RUN_ID = $RunId
+    # M11 RTX 3050 4 GB VRAM / 16 GB RAM low-memory profile + DRED & memory diagnostics
+    if (-not $env:P6_NATIVE_TEXTURE_ROUTING) { $env:P6_NATIVE_TEXTURE_ROUTING = '1' }
+    if (-not $env:P6_VRAM_BUDGET_MB) { $env:P6_VRAM_BUDGET_MB = '2600' }
+    if (-not $env:P6_VRAM_HIGH_WATER_PCT) { $env:P6_VRAM_HIGH_WATER_PCT = '80' }
+    if (-not $env:P6_COMMIT_WATERMARK_MB) { $env:P6_COMMIT_WATERMARK_MB = '12288' }
+    if (-not $env:P6_TAIL_MAX_DIM) { $env:P6_TAIL_MAX_DIM = '128' }
+    $env:XCL_DRED = '1'
+    $env:XCL_ACTIVITY = '1'
+    $env:XCL_TEXTURE_LEVEL_PAGES = '1'
+    $env:XCL_SMALL_TEXTURES = '1'
+    $env:XCL_SPARSE_LAZY = '1'
+    $env:XCL_PSO_REBUILD_RECIPES = '1'
+    $env:XCL_PSO_PRESSURE_EVICT = '1'
     Remove-Item Env:XCL_RUN_SECONDS, Env:XCL_P6_COOPERATIVE_HOST, Env:XCL_CAPTURE_FRAME, Env:P6_XCL_OBSERVE -ErrorAction SilentlyContinue
 
     # Launch XCL visibly in normal windowed mode (1280x720 default XCL window) — no hidden flags.

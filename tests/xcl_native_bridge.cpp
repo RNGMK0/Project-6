@@ -129,11 +129,119 @@ int run(const char* output_path, bool hardware) {
     rt.direct->ExecuteCommandLists(1U, cmd_lists);
     p6_xcl_on_after_execute(rt.direct.Get(), raw_lists, 1U);
 
-    // 6. Report present and shut down cleanly (waiting on fences and reclaiming).
+    // 6. Report present and exercise M11 native BC1/BC7 placed-texture routing, streaming
+    // mip-tail residency, SRV mip adjustment, deferred release, and DRED health query.
     p6_xcl_on_present(rt.direct.Get(), S_OK);
+
+    // 6a. Small BC1 texture (64x64, 7 mips, DXGI_FORMAT_BC1_UNORM = 71) -> full-res in HeapSuballocator.
+    void* small_bc1_raw = nullptr;
+    std::uint32_t small_offset = 99U;
+    require(p6_xcl_try_create_placed_texture(rt.device.Get(), 0x110000000ULL, 64U, 64U, 7U, 71U,
+                                             0U, 0x6dd8bULL, &small_bc1_raw, &small_offset) == 1,
+            "Small BC1 texture must route through Project 6");
+    require(small_bc1_raw != nullptr && small_offset == 0U,
+            "Small BC1 texture must allocate full-res (mip_offset == 0)");
+
+    // 6b. Large BC7 texture under forced streaming tail pressure (1024x1024, 11 mips,
+    // DXGI_FORMAT_BC7_UNORM = 98) -> must allocate on <=128x128 tail (mip_offset == 3, 8 mips).
+    SetEnvironmentVariableA("P6_ALWAYS_STREAM_TAIL", "1");
+    p6_xcl_on_texture_released(small_bc1_raw);
+    static_cast<ID3D12Resource*>(small_bc1_raw)->Release();
+
+    // Test large BC7 SRGB (99) under tight budget via second adopt-level check or direct tail check:
+    // Create a streaming-eligible 1024x1024 BC7 texture (format 98) and verify SRV creation + release.
+    void* large_bc7_raw = nullptr;
+    std::uint32_t large_offset = 99U;
+    require(p6_xcl_try_create_placed_texture(rt.device.Get(), 0x120000000ULL, 1024U, 1024U, 11U,
+                                             98U, 0U, 0x6dd8bULL, &large_bc7_raw,
+                                             &large_offset) == 1,
+            "Large BC7 texture must route through Project 6");
+    require(large_bc7_raw != nullptr, "Large BC7 native resource must be non-null");
+
+    auto* bc7_res = static_cast<ID3D12Resource*>(large_bc7_raw);
+    const auto bc7_desc = bc7_res->GetDesc();
+    std::uint32_t srv_most = 0U;
+    std::uint32_t srv_mips = 11U;
+    require(p6_xcl_on_texture_srv_create(large_bc7_raw, &srv_most, &srv_mips) == 1,
+            "SRV hook must recognize Project 6-routed BC7 texture");
+    require(srv_most < bc7_desc.MipLevels && srv_mips >= 1U &&
+                srv_most + srv_mips <= bc7_desc.MipLevels,
+            "Adjusted SRV mip range must fit the active native D3D12 resource");
+
+    // Verify a real D3D12 SRV can be created on the adopted device with the adjusted mip range.
+    D3D12_DESCRIPTOR_HEAP_DESC srv_heap_desc{};
+    srv_heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    srv_heap_desc.NumDescriptors = 1U;
+    srv_heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    ComPtr<ID3D12DescriptorHeap> srv_heap;
+    require(SUCCEEDED(rt.device->CreateDescriptorHeap(&srv_heap_desc,
+                                                      IID_PPV_ARGS(srv_heap.GetAddressOf()))),
+            "CreateDescriptorHeap failed");
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+    srv_desc.Format = DXGI_FORMAT_BC7_UNORM;
+    srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv_desc.Texture2D.MostDetailedMip = srv_most;
+    srv_desc.Texture2D.MipLevels = srv_mips;
+    rt.device->CreateShaderResourceView(bc7_res, &srv_desc,
+                                        srv_heap->GetCPUDescriptorHandleForHeapStart());
+
+    P6XclTextureStats stats{};
+    p6_xcl_get_texture_stats(&stats);
+    require(stats.routed_total == 2ULL && stats.routed_bc1 == 1ULL && stats.routed_bc7 == 1ULL &&
+                stats.routed_live == 1ULL && stats.released_total == 1ULL,
+            "Texture stats must accurately track routed BC1/BC7 allocations and releases");
+
+    char dred_buf[256]{};
+    const std::uint32_t dred_len =
+        p6_xcl_capture_dred_diagnostics(dred_buf, static_cast<std::uint32_t>(sizeof(dred_buf)));
+    require(dred_len > 0U && std::string(dred_buf).find("healthy") != std::string::npos,
+            "DRED diagnostic query must report a healthy device");
+
+    require(p6_xcl_on_texture_released(large_bc7_raw) == 1,
+            "Release hook must retire Project 6-routed BC7 texture");
+    bc7_res->Release();
+    SetEnvironmentVariableA("P6_ALWAYS_STREAM_TAIL", nullptr);
+
     p6_xcl_shutdown();
     require(p6_xcl_has_completed_lifecycle() == 1,
             "Bridge must report a completed buffer + draw + present lifecycle");
+
+    // 7. Verify low-memory streaming mip-tail mode (P6_ALWAYS_STREAM_TAIL=1) starts a 1024x1024
+    // 11-mip BC7 texture on its 128x128 8-mip tail (mip_offset == 3) and adjusts SRVs validly.
+    SetEnvironmentVariableA("P6_ALWAYS_STREAM_TAIL", "1");
+    const std::string tail_trace = std::string(trace_path) + ".tail.jsonl";
+    require(p6_xcl_adopt_device(rt.device.Get(), rt.direct.Get(), rt.copy.Get(), tail_trace.c_str(),
+                                "0123456789ABCDEF", "test-xcl-bridge-tail", "authored_fixture",
+                                hardware ? 1 : 0) == 1,
+            "Tail-mode adopt failed");
+    void* tail_bc7_raw = nullptr;
+    std::uint32_t tail_offset = 0U;
+    require(p6_xcl_try_create_placed_texture(rt.device.Get(), 0x130000000ULL, 1024U, 1024U, 11U,
+                                             99U, 0U, 0x6dd8bULL, &tail_bc7_raw,
+                                             &tail_offset) == 1,
+            "Tail-mode BC7 SRGB texture must route through Project 6");
+    require(tail_bc7_raw != nullptr && tail_offset == 3U,
+            "1024x1024 11-mip texture under tail mode must start at mip_offset == 3 (128x128)");
+    auto* tail_res = static_cast<ID3D12Resource*>(tail_bc7_raw);
+    const auto tail_desc = tail_res->GetDesc();
+    require(tail_desc.Width == 128ULL && tail_desc.Height == 128U && tail_desc.MipLevels == 8U,
+            "Tail resource must be 128x128 with 8 mips");
+    std::uint32_t tail_srv_most = 0U;
+    std::uint32_t tail_srv_mips = 11U;
+    require(p6_xcl_on_texture_srv_create(tail_bc7_raw, &tail_srv_most, &tail_srv_mips) == 1,
+            "SRV hook must adjust tail-resident BC7 texture");
+    require(tail_srv_most == 0U && tail_srv_mips == 8U,
+            "SRV mip count must be clamped from 11 to 8 for the 128x128 tail");
+    P6XclTextureStats tail_stats{};
+    p6_xcl_get_texture_stats(&tail_stats);
+    require(tail_stats.streaming_tail_created == 1ULL && tail_stats.evicted_heads == 1ULL &&
+                tail_stats.srv_adjustments == 1ULL && tail_stats.mip_reclaimed_bytes > 0ULL,
+            "Tail-mode stats must record streaming tail creation, head eviction, and reclaimed bytes");
+    require(p6_xcl_on_texture_released(tail_bc7_raw) == 1, "Tail texture release failed");
+    tail_res->Release();
+    p6_xcl_shutdown();
+    SetEnvironmentVariableA("P6_ALWAYS_STREAM_TAIL", nullptr);
 
     std::cout << "xcl native bridge test passed (hardware=" << (hardware ? "1" : "0") << ")\n";
     return 0;
