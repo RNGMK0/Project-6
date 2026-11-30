@@ -19,3 +19,7 @@
 *.xex
 *.xvc
 *.xvd
+
+# Python bytecode from the offline validator tests
+__pycache__/
+*.pyc

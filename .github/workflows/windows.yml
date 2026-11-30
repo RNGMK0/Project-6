@@ -10,6 +10,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - run: cmake -S . -B build -A x64
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: cmake -S . -B build -A x64 '-DCMAKE_CXX_FLAGS=/W4 /WX /EHsc /GR'
       - run: cmake --build build --config Release
       - run: ctest --test-dir build -C Release --output-on-failure
+      - run: python -m unittest discover -s tools/tests

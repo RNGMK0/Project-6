@@ -117,7 +117,8 @@ if(WIN32)
         PROJECT6_RAGE_RUNTIME_EXPORTS WIN32_LEAN_AND_MEAN NOMINMAX)
     target_link_libraries(project6_rage_runtime PRIVATE bcrypt)
 
-    add_library(project6_rage_buffer_routing STATIC src/rage_buffer_routing.cpp)
+    add_library(project6_rage_buffer_routing STATIC src/rage_buffer_routing.cpp
+                                               src/renderer_trace_recorder.cpp)
     target_include_directories(project6_rage_buffer_routing PUBLIC include)
     target_compile_features(project6_rage_buffer_routing PUBLIC cxx_std_20)
     target_link_libraries(project6_rage_buffer_routing PUBLIC project6_rage_runtime project6_scarlett_abi)
@@ -180,6 +181,20 @@ if(WIN32)
         target_compile_definitions(p6_rage_observation_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
         target_link_libraries(p6_rage_observation_test PRIVATE project6_rage_buffer_routing)
         add_test(NAME rhi.rage_runtime_rejects_unregistered_host COMMAND p6_rage_observation_test)
+
+        add_executable(p6_renderer_trace_recorder_test tests/renderer_trace_recorder.cpp)
+        target_compile_definitions(p6_renderer_trace_recorder_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+        target_link_libraries(p6_renderer_trace_recorder_test PRIVATE project6_rage_buffer_routing)
+        add_test(NAME rhi.recorder.one_buffer_trace COMMAND p6_renderer_trace_recorder_test
+                 ${CMAKE_CURRENT_BINARY_DIR}/renderer-trace-warp.jsonl)
+        find_package(Python3 QUIET COMPONENTS Interpreter)
+        if(Python3_Interpreter_FOUND)
+            set_tests_properties(rhi.recorder.one_buffer_trace PROPERTIES FIXTURES_SETUP warp_trace)
+            add_test(NAME rhi.recorder.validate_output COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/check_warp_recorder.py
+                     ${CMAKE_CURRENT_BINARY_DIR}/renderer-trace-warp.jsonl)
+            set_tests_properties(rhi.recorder.validate_output PROPERTIES FIXTURES_REQUIRED warp_trace)
+        endif()
 
         add_executable(p6_d3d12_priv_root_signature_test tests/d3d12_priv_root_signature.cpp)
         target_link_libraries(p6_d3d12_priv_root_signature_test PRIVATE project6_rhi d3d12)

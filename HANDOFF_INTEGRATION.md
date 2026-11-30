@@ -95,6 +95,102 @@ and nine renderer storage locations. The authored WARP callback fixture
 passed routing, SRV lookup and same-address reuse. The live creation,
 upload, bind and fence-gated release remain unverified pending that host.
 
+## One-buffer renderer trace recorder (branch `codex/one-buffer-recorder`)
+
+`RendererTraceRecorder` (`include/project6/renderer_trace_recorder.hpp`,
+`src/renderer_trace_recorder.cpp`) writes the `project6.renderer_trace.v1`
+JSON Lines the validator consumes. It owns no GPU state and never invents a
+fence. The upload fence comes from `Device::copy_fence_observation()` — the
+actual COPY queue submission and the observed COPY completion — while
+`TransferRecord.fence_value` remains the bridge's transfer-log sequence number
+for existing callers and is not treated as a fence. A synchronous CPU wait is
+recorded separately as `buffer_wait_observed` (`wait_kind: "cpu"`), which is
+completion evidence for that queue. A guest GPU address lookup is
+`buffer_resolve` (resolution only); `buffer_bind` is emitted only when a
+Project 6 bind is actually observed. A GPU readback is `buffer_readback` (a
+read use, not a bind). `buffer_release_requested` is the retirement callback;
+`buffer_reclaimed` is a separate call made only after
+`ScarlettRhiBridge::retire_completed_fences` observed the fence.
+
+`tests/renderer_trace_recorder.cpp` replays the authored WARP buffer
+lifecycle through the same native path `BufferRouting::finish_creation` uses
+(`create_observed_buffer`), resolves the binding by guest GPU address, reads
+the buffer back as the last GPU use, then releases through
+`schedule_retire`/`retire_completed_fences`. It deliberately emits no native
+bind, draw or present, and it advances the COPY timeline with an unrelated raw
+upload first so the native fence (`copy-q=2`) cannot be confused with the
+bridge transfer counter (`1`). Built as `p6_renderer_trace_recorder_test` and
+registered in CTest as `rhi.recorder.one_buffer_trace`; it writes
+`renderer-trace-warp.jsonl` into the build directory.
+
+Verification on this machine (x64 MSVC 19.44 Release, `/W4 /WX /EHsc /GR`):
+
+```powershell
+cmake -S . -B build-recorder -A x64 -DCMAKE_CXX_FLAGS="/W4 /WX /EHsc /GR"
+cmake --build build-recorder --config Release --parallel
+ctest --test-dir build-recorder -C Release --output-on-failure   # 29/29
+python -m unittest discover -s tools/tests                         # 32 tests OK
+python tools/renderer_trace_validate.py build-recorder/renderer-trace-warp.jsonl
+```
+
+The validator result is `verdict: INCOMPLETE`, `buffer lifecycle: INCOMPLETE
+(1 resource)`, `frame lifecycle: INCOMPLETE (0 frames)`, exit `1`, with the
+only buffer missing evidence `buffer_bind` and `no frame events`. This is the
+honest outcome: the fixture observes upload, CPU wait, address resolution,
+readback and fence-gated retirement, but no native bind, draw or present.
+
+### Verified tip (2026-11-30)
+
+- Branch `codex/one-buffer-recorder`, PR #9 (draft, base
+  `codex/windows-compat-host`).
+- Verified code tip: `ae80d700851d95be411b68dc7f94f91c8103502e` (evidence fix
+  plus the bytecode-ignore follow-up).
+- This handoff edit itself is a documentation-only follow-up on that tip; CI
+  also runs on the follow-up branch head.
+- Commands actually run:
+  `python -m unittest discover -s tools/tests` -> **32 tests OK**;
+  `cmake -S . -B build-recorder -A x64 -DCMAKE_CXX_FLAGS="/W4 /WX /EHsc /GR"`,
+  `cmake --build build-recorder --config Release --parallel`, then
+  `ctest --test-dir build-recorder -C Release --output-on-failure` ->
+  **29/29 passed**; validator on the generated WARP trace -> `INCOMPLETE`, with
+  buffer missing only `buffer_bind` and frame `INCOMPLETE (0 frames)`.
+- CI on the verified tip: [run 46402474949](https://github.com/RNGMK0/Project-6/actions/runs/46402474949)
+  and [run 46402464479](https://github.com/RNGMK0/Project-6/actions/runs/46402464479),
+  both `warp` completed successfully.
+- Live branch tip and its CI: `git rev-parse codex/one-buffer-recorder` and
+  https://github.com/RNGMK0/Project-6/actions?query=branch%3Acodex%2Fone-buffer-recorder
+  (stable, always resolves to the current head).
+- Next action: review/merge after PR #7. A complete live buffer lifecycle
+  needs the authorized cooperative host to map the pinned image and expose a
+  real Project 6 bind (then draw/present for the frame path).
+
+### Exact connection still needed for a game-created buffer
+
+The recorder is not yet fed by `p6_rage_*` callbacks because `PassiveSession`
+can only be opened by `p6_rage_open_passive_session_v1` against the pinned
+`game_scarlett_master.exe` image, and that image is not present here (the
+missing Xbox providers are recorded above). Once an authorized offline host
+maps the image and exposes the cooperative create, bind, retirement and fence
+callbacks, feed the recorder at these existing call sites in
+`tests/rage_buffer_routing.cpp`:
+
+- `BufferRouting::finish_creation` -> `buffer_created` (resource id) and
+  `buffer_upload` (`Device::copy_fence_observation().submitted`); the bridge's
+  `transfer_log()` fence stays a sequence number.
+- a synchronous upload wait -> `buffer_wait_observed` with the observed COPY
+  completion value.
+- the verified graphics root-SRV observation -> `buffer_bind` only when the
+  bind is actually issued; an address lookup alone is `buffer_resolve`.
+- the last draw submitting that buffer -> `buffer_last_use`
+  (`Device::current_fence()`).
+- `BufferRouting::begin_retirement` -> `buffer_release_requested`;
+  `BufferRouting::finish_retirement` plus `retire_completed_fences` ->
+  `buffer_fence_completed` and `buffer_reclaimed`.
+
+Keep raw traces under an ignored `local/` path. A real draw and present must
+be recorded before the frame lifecycle can pass. The XCL launch remains the
+baseline; no new title capture was made on this branch.
+
 ## Windows compatibility host
 
 This branch now incorporates `main` at `ea47330` (PR #6 and PR #8) with merge

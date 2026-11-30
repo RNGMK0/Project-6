@@ -44,6 +44,9 @@ BUFFER_EVENTS = {
     "buffer_bind",
     "buffer_synchronize",
     "buffer_last_use",
+    "buffer_readback",
+    "buffer_wait_observed",
+    "buffer_resolve",
     "buffer_fence_completed",
     "buffer_release_requested",
     "buffer_reclaimed",
@@ -359,6 +362,8 @@ class Validator:
             "uploaded": [],
             "synchronized": [],
             "bound": [],
+            "resolved": [],
+            "readback": [],
             "last_gpu_use": [],
             "fence_completed": [],
             "release_requested": [],
@@ -412,6 +417,42 @@ class Validator:
                 _optional_id(record, "submission_id", missing, event.locator)
                 binds.append({"event": event, "queue": queue, "kind": kind})
                 _stage(stages, "bound", event)
+            elif event.kind == "buffer_readback":
+                queue = _read_id(record, "queue_id", event.locator, missing)
+                kind = self._queue_kind(event, missing)
+                fence = _read_fence(record, "fence", event.locator, missing)
+                _read_int(record, "bytes", event.locator, missing, minimum=0)
+                _optional_text(record, "direction", missing, event.locator)
+                if fence is not None and queue is not None and fence["queue_id"] != queue:
+                    problem(
+                        "fence_queue_mismatch",
+                        f"readback fence queue {fence['queue_id']} does not match queue {queue}",
+                        event.locator,
+                    )
+                # A GPU readback is a GPU read use, but it is not a native bind.
+                last_uses.append({"event": event, "queue": queue, "fence": fence})
+                _stage(stages, "readback", event)
+                _stage(stages, "last_gpu_use", event)
+            elif event.kind == "buffer_wait_observed":
+                wait_kind = _read_text(record, "wait_kind", event.locator, missing)
+                fence = _read_fence(record, "fence", event.locator, missing)
+                queue = _optional_id(record, "queue_id", missing, event.locator)
+                if fence is not None and queue is not None and fence["queue_id"] != queue:
+                    problem(
+                        "fence_queue_mismatch",
+                        f"wait fence queue {fence['queue_id']} does not match queue {queue}",
+                        event.locator,
+                    )
+                resolved_queue = queue or (fence["queue_id"] if fence is not None else None)
+                # A CPU wait that observed this fence complete is completion
+                # evidence for the queue, recorded separately from submission.
+                if wait_kind == "cpu" and fence is not None:
+                    completions.append({"event": event, "queue": resolved_queue, "fence": fence})
+                    _stage(stages, "fence_completed", event)
+            elif event.kind == "buffer_resolve":
+                _read_id(record, "gpu_address", event.locator, missing)
+                _optional_id(record, "queue_id", missing, event.locator)
+                _stage(stages, "resolved", event)
             elif event.kind == "buffer_synchronize":
                 from_queue = _read_id(record, "from_queue_id", event.locator, missing)
                 to_queue = _read_id(record, "to_queue_id", event.locator, missing)
