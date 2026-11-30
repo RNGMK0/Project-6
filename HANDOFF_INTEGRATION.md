@@ -95,6 +95,62 @@ and nine renderer storage locations. The authored WARP callback fixture
 passed routing, SRV lookup and same-address reuse. The live creation,
 upload, bind and fence-gated release remain unverified pending that host.
 
+## One-buffer renderer trace recorder (branch `codex/one-buffer-recorder`)
+
+`RendererTraceRecorder` (`include/project6/renderer_trace_recorder.hpp`,
+`src/renderer_trace_recorder.cpp`) writes the `project6.renderer_trace.v1`
+JSON Lines the validator consumes. It owns no GPU state and never invents a
+fence: the host passes `TransferRecord.fence_value` for the native upload,
+`Device::current_fence()` for a use, and `Device::completed_fence()` after a
+wait for completion evidence. `buffer_release_requested` is the retirement
+callback; `buffer_reclaimed` is a separate call made only after
+`ScarlettRhiBridge::retire_completed_fences` observed the fence.
+
+`tests/renderer_trace_recorder.cpp` replays the authored WARP buffer
+lifecycle through the same native path `BufferRouting::finish_creation` uses
+(`create_observed_buffer`), resolves the binding by guest GPU address, reads
+the buffer back as the last GPU use, then releases through
+`schedule_retire`/`retire_completed_fences`. It deliberately emits no draw or
+present. Built as `p6_renderer_trace_recorder_test` and registered in CTest as
+`rhi.recorder.one_buffer_trace`; it writes `renderer-trace-warp.jsonl` into the
+build directory.
+
+Verification on this machine:
+
+```powershell
+cmake -S . -B build-recorder -A x64 -DCMAKE_CXX_FLAGS="/W4 /WX /EHsc /GR"
+cmake --build build-recorder --config Release --parallel
+ctest --test-dir build-recorder -C Release --output-on-failure   # 26/26
+python <pr8-worktree>\tools\renderer_trace_validate.py build-recorder\renderer-trace-warp.jsonl
+```
+
+The validator result is `verdict: INCOMPLETE`, `buffer lifecycle: COMPLETE
+(1 resource)`, `frame lifecycle: INCOMPLETE (0 frames)`, exit `1` — the
+buffer chain is proven and the frame path correctly stays open.
+
+### Exact connection still needed for a game-created buffer
+
+The recorder is not yet fed by `p6_rage_*` callbacks because `PassiveSession`
+can only be opened by `p6_rage_open_passive_session_v1` against the pinned
+`game_scarlett_master.exe` image, and that image is not present here (the
+missing Xbox providers are recorded above). Once an authorized offline host
+maps the image and exposes the cooperative create, bind, retirement and fence
+callbacks, feed the recorder at these existing call sites in
+`tests/rage_buffer_routing.cpp`:
+
+- `BufferRouting::finish_creation` -> `buffer_created` (resource id) and
+  `buffer_upload` (`bridge.transfer_log()` fence).
+- the verified graphics root-SRV observation -> `buffer_bind`.
+- the last draw submitting that buffer -> `buffer_last_use`
+  (`Device::current_fence()`).
+- `BufferRouting::begin_retirement` -> `buffer_release_requested`;
+  `BufferRouting::finish_retirement` plus `retire_completed_fences` ->
+  `buffer_fence_completed` and `buffer_reclaimed`.
+
+Keep raw traces under an ignored `local/` path. A real draw and present must
+be recorded before the frame lifecycle can pass. The XCL launch remains the
+baseline; no new title capture was made on this branch.
+
 ## Windows compatibility host
 
 The stock Windows launch under the shared GPU lock created a process and
