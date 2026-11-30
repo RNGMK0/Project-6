@@ -151,7 +151,7 @@ HeapSuballocator::HeapSuballocator(std::uint64_t default_chunk_bytes)
     if (default_chunk_bytes_ > (std::numeric_limits<std::uint64_t>::max)() / 8ULL) {
         throw std::invalid_argument("Heap chunk size is too large for a size-class ladder");
     }
-    const auto round_up_placement = [](std::uint64_t value) noexcept {
+    const auto round_up_placement = [](std::uint64_t value) noexcept -> std::uint64_t {
         return (value + placement - 1ULL) & ~(placement - 1ULL);
     };
     // Ladder around the configured chunk size: 1/16, 1/4, 1x and 4x, each rounded to the placement

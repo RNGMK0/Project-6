@@ -289,7 +289,8 @@ class ScarlettRhiBridge {
   // Addresses are opaque keys. This path uses the observed guest GPU address
   // directly and does not derive it from the guest CPU address.
   [[nodiscard]] std::optional<HostResourceId> create_observed_buffer(
-      const ObservedBufferBinding& binding, std::span<const std::byte> initial_bytes);
+      const ObservedBufferBinding& binding, std::span<const std::byte> initial_bytes,
+      std::uint64_t* completed_copy_fence = nullptr);
   [[nodiscard]] std::optional<HostResourceId> find_observed_buffer(std::uint64_t object) const noexcept;
   bool retire_observed_buffer(HostResourceId expected, std::uint64_t object,
       std::uint64_t original_resource, GuestCpuAddress backing, std::uint64_t completion_fence);
@@ -340,9 +341,15 @@ class ScarlettRhiBridge {
   [[nodiscard]] std::vector<std::byte> readback_texture_mip(HostResourceId id, std::uint32_t mip = 0);
   [[nodiscard]] std::vector<std::byte> readback_buffer(HostResourceId id, std::size_t offset, std::size_t bytes);
 
+  /// Issues a real root-SRV bind of a routed native buffer on the device's
+  /// DIRECT command list and submits it. The fence covers that submission.
+  bool bind_observed_buffer_srv(HostResourceId id, std::uint64_t* fence);
+
   /// Queues a resource for destruction only once GPU/queue progress passes `completion_fence` and its D3D12 fence.
   void schedule_retire(HostResourceId id, std::uint64_t completion_fence);
   std::size_t retire_completed_fences(std::uint64_t completed_fence);
+  // Retire this exact generation once both DIRECT gates are observed complete.
+  bool retire_completed_resource(HostResourceId id, std::uint64_t completed_fence);
   [[nodiscard]] std::size_t live_resource_count() const noexcept;
   [[nodiscard]] std::size_t pending_retirement_count() const noexcept;
   [[nodiscard]] std::vector<TransferRecord> transfer_log() const;

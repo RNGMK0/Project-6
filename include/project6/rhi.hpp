@@ -346,6 +346,9 @@ public:
     // Synchronous transfers block the caller only for their own copy fence;
     // enqueue_upload submits asynchronously on the dedicated D3D12 COPY queue using the staging ring.
     void upload(const Buffer& destination, std::size_t offset, std::span<const std::byte> bytes) const;
+    // Synchronous upload with the exact COPY fence for this operation.
+    [[nodiscard]] std::uint64_t upload_with_copy_fence(const Buffer& destination, std::size_t offset,
+                                                       std::span<const std::byte> bytes) const;
     void enqueue_upload(const Buffer& destination, std::size_t offset, std::span<const std::byte> bytes) const;
     [[nodiscard]] std::vector<std::byte> readback(
         const Buffer& source, std::size_t offset, std::size_t bytes) const;
@@ -430,6 +433,13 @@ public:
     void transition_barriers(std::span<const TextureBarrier> textures,
                              std::span<const BufferBarrier> buffers = {}) const;
 
+    // Records a real native bind of `buffer` as graphics root SRV 0 on a DIRECT
+    // command list and submits it. This is a genuine D3D12 submission, not a
+    // bookkeeping event; the returned fence covers the command list. It is used
+    // by the cooperative host to prove the Project 6 buffer reached a native
+    // command list. Throws on a backend or device failure.
+    [[nodiscard]] std::uint64_t bind_buffer_srv(const Buffer& buffer) const;
+
     void advance_frame() const;
     void set_vram_budget_override(std::uint64_t bytes) const;
     std::size_t trim_vram_to_budget(std::uint64_t target_budget_bytes = 0ULL) const;
@@ -470,7 +480,7 @@ private:
                                                   TextureFormat format, TextureUsage usage,
                                                   std::uint32_t mip_levels,
                                                   std::uint32_t head_mips) const;
-    void upload_buffer_range(const Buffer& destination, std::size_t offset,
+    std::uint64_t upload_buffer_range(const Buffer& destination, std::size_t offset,
                              std::span<const std::byte> bytes, bool synchronous) const;
     void upload_texture(const Texture2D::Resource& texture, const LinearRgba8View& pixels, bool synchronous) const;
     // Returns the COPY-queue fence that covers the upload (0 for a synchronous upload).
