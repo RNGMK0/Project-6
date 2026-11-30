@@ -44,6 +44,7 @@ BUFFER_EVENTS = {
     "buffer_bind",
     "buffer_synchronize",
     "buffer_last_use",
+    "buffer_fence_completed",
     "buffer_release_requested",
     "buffer_reclaimed",
 }
@@ -359,6 +360,7 @@ class Validator:
             "synchronized": [],
             "bound": [],
             "last_gpu_use": [],
+            "fence_completed": [],
             "release_requested": [],
             "reclaimed": [],
         }
@@ -373,6 +375,7 @@ class Validator:
         binds: list[dict[str, Any]] = []
         syncs: list[dict[str, Any]] = []
         last_uses: list[dict[str, Any]] = []
+        completions: list[dict[str, Any]] = []
         releases: list[Event] = []
         reclaims: list[dict[str, Any]] = []
         creation_resource: str | None = None
@@ -448,6 +451,18 @@ class Validator:
                     )
                 last_uses.append({"event": event, "queue": queue, "fence": fence})
                 _stage(stages, "last_gpu_use", event)
+            elif event.kind == "buffer_fence_completed":
+                fence = _read_fence(record, "fence", event.locator, missing)
+                queue = _optional_id(record, "queue_id", missing, event.locator)
+                if fence is not None and queue is not None and fence["queue_id"] != queue:
+                    problem(
+                        "fence_queue_mismatch",
+                        f"completion fence queue {fence['queue_id']} does not match queue {queue}",
+                        event.locator,
+                    )
+                resolved_queue = queue or (fence["queue_id"] if fence is not None else None)
+                completions.append({"event": event, "queue": resolved_queue, "fence": fence})
+                _stage(stages, "fence_completed", event)
             elif event.kind == "buffer_release_requested":
                 _optional_id(record, "call_rva", missing, event.locator)
                 _optional_text(record, "reason", missing, event.locator)
@@ -570,6 +585,68 @@ class Validator:
                     reclaim["event"].locator,
                 )
 
+        requirements: dict[str, dict[str, Any]] = {}
+
+        def add_requirement(queue: str, fence: dict[str, Any], event: Event, kind: str) -> None:
+            item = requirements.setdefault(queue, {"value": -1, "seq": None, "evidence": []})
+            if fence["value"] > item["value"]:
+                item["value"] = fence["value"]
+            if event.seq is not None and (item["seq"] is None or event.seq > item["seq"]):
+                item["seq"] = event.seq
+            item["evidence"].append(f"{event.locator} ({kind})")
+
+        for upload in uploads:
+            if upload["fence"] is not None:
+                add_requirement(upload["fence"]["queue_id"], upload["fence"], upload["event"], "upload")
+        for use in last_uses:
+            if use["fence"] is not None:
+                add_requirement(use["fence"]["queue_id"], use["fence"], use["event"], "last_use")
+
+        covering_completions: dict[str, dict[str, Any]] = {}
+        for queue, requirement in requirements.items():
+            required_value = requirement["value"]
+            required_seq = requirement["seq"]
+            candidates = [
+                completion
+                for completion in completions
+                if completion["queue"] == queue
+                and completion["fence"] is not None
+                and completion["fence"]["value"] >= required_value
+                and completion["event"].seq is not None
+                and (required_seq is None or completion["event"].seq > required_seq)
+            ]
+            if not candidates:
+                lower = [
+                    completion
+                    for completion in completions
+                    if completion["queue"] == queue and completion["fence"] is not None
+                ]
+                if lower:
+                    problem(
+                        "fence_completion_regression",
+                        f"completion on {queue} does not cover required fence {queue}={required_value}",
+                        lower[-1]["event"].locator,
+                    )
+                missing.append(
+                    f"{label}: buffer_fence_completed for {queue} covering fence {queue}={required_value} "
+                    f"after {', '.join(requirement['evidence'])}"
+                )
+                continue
+            covering_completions[queue] = min(
+                candidates, key=lambda completion: completion["event"].seq or 0
+            )
+
+        for queue, completion in covering_completions.items():
+            completion_seq = completion["event"].seq
+            for reclaim in reclaims:
+                reclaim_seq = reclaim["event"].seq
+                if completion_seq is not None and reclaim_seq is not None and reclaim_seq < completion_seq:
+                    problem(
+                        "reclamation_before_fence_completion",
+                        f"reclamation seq {reclaim_seq} precedes {queue} completion seq {completion_seq}",
+                        reclaim["event"].locator,
+                    )
+
         for upload in uploads:
             uq = upload["queue"]
             ukind = upload["kind"]
@@ -596,19 +673,59 @@ class Validator:
                         f"{label}: buffer_synchronize from {uq} to {bq} "
                         f"between upload seq {useq} and bind seq {bseq}"
                     )
-                    continue
-                for sync in candidates:
-                    signal = sync["signal"]
-                    upload_fence = upload["fence"]
-                    if signal is None or upload_fence is None:
-                        continue
-                    if signal["queue_id"] == upload_fence["queue_id"] and signal["value"] < upload_fence["value"]:
-                        problem(
-                            "sync_fence_regression",
-                            f"signal fence {signal['queue_id']}={signal['value']} does not cover "
-                            f"upload fence {upload_fence['queue_id']}={upload_fence['value']}",
-                            sync["event"].locator,
-                        )
+
+        for sync in syncs:
+            from_queue = sync["from"]
+            to_queue = sync["to"]
+            signal = sync["signal"]
+            wait = sync["wait"]
+            sync_seq = sync["event"].seq
+            if from_queue is None or to_queue is None or signal is None or wait is None or sync_seq is None:
+                continue
+
+            if signal["queue_id"] == from_queue:
+                producer_values = [
+                    fence["value"]
+                    for fence in (
+                        [upload["fence"] for upload in uploads if upload["event"].seq is not None and upload["event"].seq < sync_seq]
+                        + [use["fence"] for use in last_uses if use["event"].seq is not None and use["event"].seq < sync_seq]
+                    )
+                    if fence is not None and fence["queue_id"] == from_queue
+                ]
+                if producer_values and signal["value"] < max(producer_values):
+                    problem(
+                        "sync_fence_regression",
+                        f"signal fence {signal['queue_id']}={signal['value']} does not cover "
+                        f"producer fence {from_queue}={max(producer_values)}",
+                        sync["event"].locator,
+                    )
+
+            consumer_candidates = [
+                completion
+                for completion in completions
+                if completion["queue"] == to_queue
+                and completion["fence"] is not None
+                and completion["fence"]["value"] >= wait["value"]
+                and completion["event"].seq is not None
+                and completion["event"].seq > sync_seq
+            ]
+            if not consumer_candidates:
+                lower = [
+                    completion
+                    for completion in completions
+                    if completion["queue"] == to_queue and completion["fence"] is not None
+                ]
+                if lower:
+                    problem(
+                        "cross_queue_wait_regression",
+                        f"consumer {to_queue} completion does not cover wait "
+                        f"{wait['queue_id']}={wait['value']}",
+                        lower[-1]["event"].locator,
+                    )
+                missing.append(
+                    f"{label}: buffer_fence_completed for {to_queue} covering cross-queue wait "
+                    f"{wait['queue_id']}={wait['value']} after sync seq {sync_seq}"
+                )
 
         last_use_with_fence = next(
             (use for use in reversed(last_uses) if use["fence"] is not None and use["event"].seq is not None),

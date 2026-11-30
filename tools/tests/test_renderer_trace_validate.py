@@ -189,6 +189,142 @@ class RendererTraceValidatorTests(unittest.TestCase):
         self.assertIn("session-a/mesh#2: buffer_reclaimed", generation_two["missing_evidence"])
         self.assertEqual(result["verdict"], "incomplete")
 
+    def test_compute_timeline_requires_completion_evidence(self) -> None:
+        records = self.base_records()
+        records.extend(
+            [
+                {
+                    "type": "buffer_last_use",
+                    "seq": 45,
+                    "session_id": "session-a",
+                    "buffer_id": "mesh",
+                    "generation": 1,
+                    "queue_id": "compute-q",
+                    "fence": {"queue_id": "compute-q", "value": 50},
+                },
+                {
+                    "type": "buffer_synchronize",
+                    "seq": 46,
+                    "session_id": "session-a",
+                    "buffer_id": "mesh",
+                    "generation": 1,
+                    "from_queue_id": "compute-q",
+                    "to_queue_id": "direct-q",
+                    "signal_fence": {"queue_id": "compute-q", "value": 50},
+                    "wait_fence": {"queue_id": "direct-q", "value": 8},
+                },
+            ]
+        )
+        result = self.validate_records(records)
+        self.assertEqual(result["verdict"], "incomplete")
+        mesh = self.resource(result, "session-a/mesh#1")
+        self.assertEqual(mesh["status"], "incomplete")
+        self.assertTrue(
+            any(
+                "buffer_fence_completed for compute-q covering fence compute-q=50" in item
+                for item in mesh["missing_evidence"]
+            ),
+            mesh["missing_evidence"],
+        )
+
+    def test_cross_queue_wait_must_cover_producer_last_use(self) -> None:
+        records = self.base_records()
+        records.extend(
+            [
+                {
+                    "type": "buffer_last_use",
+                    "seq": 45,
+                    "session_id": "session-a",
+                    "buffer_id": "mesh",
+                    "generation": 1,
+                    "queue_id": "compute-q",
+                    "fence": {"queue_id": "compute-q", "value": 50},
+                },
+                {
+                    "type": "buffer_synchronize",
+                    "seq": 46,
+                    "session_id": "session-a",
+                    "buffer_id": "mesh",
+                    "generation": 1,
+                    "from_queue_id": "compute-q",
+                    "to_queue_id": "direct-q",
+                    "signal_fence": {"queue_id": "compute-q", "value": 1},
+                    "wait_fence": {"queue_id": "direct-q", "value": 1},
+                },
+                {
+                    "type": "buffer_fence_completed",
+                    "seq": 74,
+                    "session_id": "session-a",
+                    "buffer_id": "mesh",
+                    "generation": 1,
+                    "fence": {"queue_id": "compute-q", "value": 50},
+                },
+            ]
+        )
+        result = self.validate_records(records)
+        self.assertEqual(result["verdict"], "incomplete")
+        mesh = self.resource(result, "session-a/mesh#1")
+        self.assertIn("sync_fence_regression", self.problem_codes(mesh["problems"]))
+        self.assertTrue(
+            any("producer fence compute-q=50" in item["message"] for item in mesh["problems"]),
+            mesh["problems"],
+        )
+
+    def test_cross_queue_consumer_must_complete_past_wait(self) -> None:
+        records = self.base_records()
+        records.extend(
+            [
+                {
+                    "type": "buffer_last_use",
+                    "seq": 45,
+                    "session_id": "session-a",
+                    "buffer_id": "mesh",
+                    "generation": 1,
+                    "queue_id": "compute-q",
+                    "fence": {"queue_id": "compute-q", "value": 50},
+                },
+                {
+                    "type": "buffer_synchronize",
+                    "seq": 46,
+                    "session_id": "session-a",
+                    "buffer_id": "mesh",
+                    "generation": 1,
+                    "from_queue_id": "compute-q",
+                    "to_queue_id": "direct-q",
+                    "signal_fence": {"queue_id": "compute-q", "value": 50},
+                    "wait_fence": {"queue_id": "direct-q", "value": 50},
+                },
+                {
+                    "type": "buffer_fence_completed",
+                    "seq": 74,
+                    "session_id": "session-a",
+                    "buffer_id": "mesh",
+                    "generation": 1,
+                    "fence": {"queue_id": "compute-q", "value": 50},
+                },
+            ]
+        )
+        result = self.validate_records(records)
+        self.assertEqual(result["verdict"], "incomplete")
+        mesh = self.resource(result, "session-a/mesh#1")
+        self.assertIn("cross_queue_wait_regression", self.problem_codes(mesh["problems"]))
+        self.assertTrue(
+            any(
+                "buffer_fence_completed for direct-q covering cross-queue wait direct-q=50" in item
+                for item in mesh["missing_evidence"]
+            ),
+            mesh["missing_evidence"],
+        )
+
+    def test_reclamation_must_follow_fence_completion(self) -> None:
+        records = self.base_records()
+        reclaim = self.find(records, "buffer_reclaimed", buffer_id="mesh", generation=1)
+        reclaim["seq"] = 74
+        result = self.validate_records(records)
+        self.assertEqual(result["verdict"], "incomplete")
+        mesh = self.resource(result, "session-a/mesh#1")
+        self.assertIn("reclamation_before_fence_completion", self.problem_codes(mesh["problems"]))
+
     def test_release_request_without_reclamation_is_incomplete(self) -> None:
         records = [
             record

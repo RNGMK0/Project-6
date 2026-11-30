@@ -28,13 +28,28 @@ session.
 ## What is checked
 
 **Buffer lifecycle** joins `buffer_created`, `buffer_upload`, `buffer_bind`,
-`buffer_last_use`, `buffer_release_requested`, and `buffer_reclaimed` by
-`(session_id, buffer_id, generation)`. Generation reuse is a separate chain.
-A release request is not reclamation. If upload happens on a different queue
-from the binding, or on the COPY queue before a DIRECT binding, an explicit
-`buffer_synchronize` is required between the two events. Fence values are
-compared only when the fence queues match; values on different queues are
-separate timelines.
+`buffer_last_use`, `buffer_fence_completed`, `buffer_release_requested`, and
+`buffer_reclaimed` by `(session_id, buffer_id, generation)`. Generation reuse is
+a separate chain. A release request is not reclamation. If upload happens on a
+different queue from the binding, or on the COPY queue before a DIRECT binding,
+an explicit `buffer_synchronize` is required between the two events. Fence
+values are compared only when the fence queues match; values on different
+queues are separate timelines.
+
+Completion evidence is required for **every** fence timeline that touched the
+buffer, not only the queue that happens to reclaim it. Each upload and each
+`buffer_last_use` creates a requirement for a later `buffer_fence_completed`
+on that same queue whose value covers the requirement. A later DIRECT use and
+completion cannot stand in for an outstanding COMPUTE use: the COMPUTE
+completion is still missing and the resource stays `incomplete`.
+
+A `buffer_synchronize` must signal at or above the highest producer fence
+observed on `from_queue_id` before the sync. If the producer's last use needs
+`compute-q=50`, a signal of `compute-q=1` is a `sync_fence_regression`. The
+consumer must then record `buffer_fence_completed` on `to_queue_id` at or
+above the `wait_fence` value, after the sync; otherwise the result is
+`cross_queue_wait_regression` plus missing evidence. Reclamation that precedes
+the covering completion is `reclamation_before_fence_completion`.
 
 **Frame lifecycle** joins `draw`, `command_list_submitted`, and `present` by
 `(session_id, submission_id)` and checks that `frame_id`, `queue_id`, and
@@ -92,6 +107,11 @@ These fields are not available in the current observation structs:
 - The binding event itself, plus its queue and command list.
 - Last-use queue and fence; release must be separated from actual reclamation,
   and reclamation must be recorded after the fence is observed.
+- `buffer_fence_completed` for every queue that uploaded or used the buffer:
+  `queue_id` (optional, defaults to the fence queue) and `fence`. Record it
+  when the host actually observes the queue fence value complete, once per
+  observed milestone or at least once at or above each required value. Without
+  it a trace is incomplete even when another queue later completed.
 - `draw` and `command_list_submitted` frame, queue, and submission identities.
   The draw callback supplies the command-list pointer as an input but does not
   report it in `NonIndexedDrawObservation`.
@@ -114,6 +134,10 @@ and one complete frame chain:
   `wait_fence`.
 - `buffer_bind`: `queue_id`, `queue_kind`.
 - `buffer_last_use`: `queue_id`, `fence`.
+- `buffer_fence_completed`: one per queue that uploaded or used the buffer,
+  with a value at or above that queue's highest recorded fence. The COMPUTE
+  queue must appear here if the buffer was used on COMPUTE, even when DIRECT
+  completed later.
 - `buffer_release_requested`: the retirement callback event.
 - `buffer_reclaimed`: `fence` observed after the release request.
 - `draw`: `frame_id` (or `frame_token`), `queue_id`, `command_list_id`,
@@ -142,9 +166,17 @@ python -m unittest discover -s tools/tests
 Result on Windows, Python 3.13.9:
 
 ```text
-Ran 23 tests in 0.247s
+Ran 27 tests in 0.302s
 OK
 ```
+
+Two regressions pinned against the previously accepted false verdicts:
+`test_compute_timeline_requires_completion_evidence` (a later DIRECT
+completion does not excuse an unfinished COMPUTE timeline) and
+`test_cross_queue_wait_must_cover_producer_last_use` (signal `compute-q=1`
+does not cover a producer last use at `compute-q=50`).
+`test_cross_queue_consumer_must_complete_past_wait` and
+`test_reclamation_must_follow_fence_completion` cover the consumer side.
 
 The owned fixture also passes both paths:
 
