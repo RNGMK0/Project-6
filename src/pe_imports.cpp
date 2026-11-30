@@ -110,6 +110,49 @@ public:
         return std::move(inventory_);
     }
 
+    PeExportInventory exports() const {
+        PeExportInventory result{inventory_.machine, {}, {}};
+        if (directories_.empty()) return result;
+        const auto rva = read_le<std::uint32_t>(directories_, 0);
+        const auto size = read_le<std::uint32_t>(directories_, 4);
+        if (rva == 0 && size == 0) return result;
+        if (rva == 0 || size < 40 || static_cast<std::uint64_t>(rva) + size > inventory_.image_size) {
+            invalid("Invalid PE export directory");
+        }
+        const auto directory = slice(at_rva(rva), 0, 40, "Truncated PE export directory");
+        const auto base = read_le<std::uint32_t>(directory, 16);
+        const auto address_count = read_le<std::uint32_t>(directory, 20);
+        const auto name_count = read_le<std::uint32_t>(directory, 24);
+        const auto table = [&](std::size_t field, std::uint32_t count, std::size_t stride) {
+            if (count == 0) return Bytes{};
+            const auto address = read_le<std::uint32_t>(directory, field);
+            if (address == 0) invalid("Missing PE export table");
+            const auto bytes = at_rva(address);
+            if (count > bytes.size() / stride) invalid("Truncated PE export table");
+            return bytes.first(count * stride);
+        };
+        const auto addresses = table(28, address_count, 4);
+        const auto names = table(32, name_count, 4);
+        const auto indices = table(36, name_count, 2);
+        for (std::size_t index = 0; index < address_count; ++index) {
+            const auto address = read_le<std::uint32_t>(addresses, index * 4);
+            if (address == 0) continue;
+            const auto ordinal = static_cast<std::uint64_t>(base) + index;
+            if (ordinal > UINT32_MAX || address >= inventory_.image_size) invalid("Invalid PE export address");
+            result.ordinals.push_back(static_cast<std::uint32_t>(ordinal));
+        }
+        for (std::size_t index = 0; index < name_count; ++index) {
+            const auto target = read_le<std::uint16_t>(indices, index * 2);
+            if (target >= address_count || read_le<std::uint32_t>(addresses, static_cast<std::size_t>(target) * 4) == 0) {
+                invalid("Invalid PE named export index");
+            }
+            const auto name = read_le<std::uint32_t>(names, index * 4);
+            if (name == 0) invalid("Missing PE export name");
+            result.names.push_back(read_name(name, 0));
+        }
+        return result;
+    }
+
 private:
     Bytes at_rva(std::uint32_t rva) const {
         if (rva < headers_size_) {
@@ -252,6 +295,21 @@ private:
 
 PeImportInventory inventory_pe_imports(std::span<const std::byte> file) {
     return Image(file).inventory();
+}
+
+PeExportInventory inventory_pe_exports(std::span<const std::byte> file) {
+    return Image(file).exports();
+}
+
+bool PeExportInventory::contains(const PeImport& symbol) const {
+    if (symbol.ordinal) return std::ranges::binary_search(ordinals, static_cast<std::uint32_t>(*symbol.ordinal));
+    return std::ranges::find(names, symbol.name) != names.end();
+}
+
+ImportAvailability classify_pe_import(const PeImport& symbol, const PeExportInventory* provider,
+                                      bool verified_binding) {
+    if (!provider || !provider->contains(symbol)) return ImportAvailability::Missing;
+    return verified_binding ? ImportAvailability::Verified : ImportAvailability::ExportUnverified;
 }
 
 } // namespace project6::inspection
