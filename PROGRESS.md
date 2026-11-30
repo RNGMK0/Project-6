@@ -5,6 +5,20 @@ on a Windows PC. Completion requires gameplay on the verified title build,
 correct rendering, stable sessions, and measured performance on the target
 hardware.
 
+## Windows host follow-up (draft PR #7)
+
+- Matched the pinned local executable SHA-256 and compared all 37 missing
+  regular imports against XCL `d52ff48`. XCL's offline XUser and unavailable
+  XStore leave the exact build's original-entitlement launch path unresolved.
+  The last observed title attempt remains the stock loader's `0xC0000135`.
+- Verified the title's storage factory IID and 32 MiB staging call statically.
+  The host adapter passed the owned fixture and the standalone Microsoft
+  DirectStorage 1.2.3 check. Strict x64 MSVC Release passed 25/25 CTests with
+  and without the optional SDK. Guest import binding and live renderer
+  events remain open.
+  [XCL comparison](docs/XCL_PROVIDER_COMPARISON.md) ·
+  [Integration handoff](HANDOFF_INTEGRATION.md#xcl-and-storage-provider-checkpoint)
+
 ## Native integration milestones (`rage-native-integration`)
 
 - PR #4 merged as `63c3539`. The merge commit and `259699f` have identical

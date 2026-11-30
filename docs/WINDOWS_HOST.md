@@ -20,7 +20,7 @@ in a non-executing mapping. The seven absent DLLs are regular static imports.
 | `xg_xs.dll` | [D3D12 texture footprints](https://learn.microsoft.com/en-us/windows/win32/direct3d12/upload-and-readback-of-texture-data) and Project 6 tiling conversion | Console swizzle and ABI |
 | `xmem.dll` | [VirtualAlloc](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc) and D3D12 placed resources | Console address and memory contracts |
 | `AcpHal.dll`, `xapu.dll`, `chad.dll` | [XAudio2](https://learn.microsoft.com/en-us/windows/win32/xaudio2/xaudio2-introduction) | Console DSP, address mapping and command queues |
-| `XCRDAPI.dll` | [DirectStorage factory and staging buffer](https://learn.microsoft.com/en-us/windows/win32/dstorage/dstorage/nn-dstorage-idstoragefactory) | Xbox factory interface, queue and file ABI |
+| `XCRDAPI.dll` | [DirectStorage factory and staging buffer](https://learn.microsoft.com/en-us/windows/win32/dstorage/dstorage/nn-dstorage-idstoragefactory) | Guest import binding, queue and file ABI |
 
 The first adapter opens the Windows SDK v0 GameInput factory by name from
 System32, retains the interface while polling, and releases it before
@@ -28,10 +28,7 @@ unloading the module. `p6_windows_host --input-check` runs the Windows factory
 and gamepad query. The owned fixture covers argument rejection, missing
 provider and missing export, plus acquiring, releasing, and reopening the
 real provider. The RTX machine returned the documented no-reading result.
-The original ordinal and Xbox interface version
-remain unverified. The DirectStorage factory has a documented Windows
-counterpart, but the exact Xbox interface and queue contract need proof
-before it can satisfy the title's import.
+The original ordinal and Xbox interface version remain unverified.
 [GameInput factory](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/input/gameinput/functions/gameinputcreate)
 
 The app-state adapter registers and unregisters the official Windows
@@ -94,6 +91,38 @@ census has no startup ordering information. Tests build import and export
 tables from owned bytes and run the CLI against the owned input fixture.
 [VIctory Census reference](https://github.com/cyberclanker/victory-rhi/blob/gtx970/apps/victory/src/main.rs#L65-L88) ·
 [PE import and export directories](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
+
+## DirectStorage factory check
+
+The host adapter recognizes the pinned title's factory IID, wraps the
+documented Windows factory, and forwards the staging size and result.
+The owned CTest exercises exact IID selection, argument rejection, output
+clearing, HRESULT propagation and cleanup. The test suite works without the
+DirectStorage SDK. The live Windows factory check uses the optional Microsoft
+SDK headers and redistributable from the same package.
+[Exact title call and XCL comparison](XCL_PROVIDER_COMPARISON.md#storage-contract)
+
+Extract Microsoft's DirectStorage package outside the repository and set
+`$sdk` to its top-level directory. Keep both redistributable DLLs alongside
+the built host executable as required by the default DirectStorage core
+search. `--storage-check` requires the absolute DLL path.
+
+```powershell
+$build = 'D:\Project 6\build-windows-xcl-provider'
+cmake -S . -B $build -A x64 '-DCMAKE_CXX_FLAGS=/W4 /WX /EHsc /GR' "-DPROJECT6_DSTORAGE_INCLUDE_DIR=$sdk\native\include"
+cmake --build $build --config Release --parallel
+ctest --test-dir $build -C Release --output-on-failure
+Copy-Item "$sdk\native\bin\x64\dstorage.dll", "$sdk\native\bin\x64\dstoragecore.dll" "$build\Release"
+& "$build\Release\p6_windows_host.exe" --storage-check "$build\Release\dstorage.dll"
+```
+
+On this machine the standalone check with the 1.2.3 package returned
+`E_NOTIMPL` when the core DLL lived only by the externally loaded DLL.
+With both package binaries beside the host executable, the factory accepted
+32 MiB in two separate runs. A missing DLL returned `0x8007007E`. These
+checks ran the Windows provider directly. No title process participated.
+[Microsoft DirectStorage package 1.2.3](https://www.nuget.org/packages/Microsoft.Direct3D.DirectStorage/1.2.3) ·
+[Microsoft DirectStorage deployment guidance](https://github.com/microsoft/DirectStorage/blob/main/Docs/DeveloperGuidance.md)
 
 ## Reproduce the build and preflight
 

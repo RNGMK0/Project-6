@@ -2,6 +2,7 @@
 #include "project6/rage_runtime.hpp"
 #include "project6/windows_app_state.hpp"
 #include "project6/windows_game_input.hpp"
+#include "project6/windows_storage.hpp"
 #include "read_image.hpp"
 
 #include <windows.h>
@@ -40,7 +41,8 @@ constexpr std::array providers{
     Provider{"chad.dll", "Static audio DSP imports. Startup calls unverified.",
              "XAudio2 effects for host DSP", "Xbox DSP stream contract unverified."},
     Provider{"xcrdapi.dll", "Static factory caller at 0x141d8e4d0 requests a 32 MiB staging buffer. Live timing unknown.",
-             "DirectStorage IDStorageFactory and SetStagingBufferSize", "Xbox factory interface and queue ABI unverified."},
+             "DirectStorage IDStorageFactory and SetStagingBufferSize",
+             "Factory IID and staging call slice verified statically. Host storage check available. Guest binding unresolved."},
     Provider{"gameinput.dll", "Static ordinal 1 import. Startup call and Xbox interface version unverified.",
              "Windows SDK GameInputCreate and IGameInput", "Named Windows adapter implemented. Xbox ordinal binding unverified."},
     Provider{"api-ms-win-core-psm-appnotify-l1-1-0.dll", "Static app state registration imports. Startup calls unverified.",
@@ -119,6 +121,25 @@ void CALLBACK on_app_state(BOOLEAN, void*) {}
 int wmain(int argc, wchar_t** argv) {
     try {
         if (argc == 3 && std::wstring_view(argv[1]) == L"--preflight") return preflight(argv[2]);
+        if (argc == 3 && std::wstring_view(argv[1]) == L"--storage-check") {
+            auto dll = std::filesystem::path(argv[2]);
+            StorageFactoryPtr factory;
+            const HRESULT opened = acquire_scarlett_storage_factory(
+                &scarlett_storage_factory_iid, &factory, open_windows_storage_factory, &dll);
+            if (FAILED(opened)) {
+                std::cerr << "Windows DirectStorage factory acquisition failed. HRESULT 0x" << std::hex
+                          << static_cast<std::uint32_t>(opened) << '\n';
+                return 1;
+            }
+            const HRESULT staged = factory->set_staging_buffer_size(scarlett_startup_staging_bytes);
+            if (FAILED(staged)) {
+                std::cerr << "Windows DirectStorage staging request failed. HRESULT 0x" << std::hex
+                          << static_cast<std::uint32_t>(staged) << '\n';
+                return 1;
+            }
+            std::cout << "Windows DirectStorage factory accepted the 32 MiB staging request.\n";
+            return 0;
+        }
         if (argc == 2 && std::wstring_view(argv[1]) == L"--input-check") {
             GameInputAdapter input;
             GamepadState state{};
@@ -145,7 +166,8 @@ int wmain(int argc, wchar_t** argv) {
             std::cout << "Windows app state registration, cleanup, and reopen passed.\n";
             return 0;
         }
-        std::cerr << "Usage: p6_windows_host --preflight <image.exe> | --input-check | --app-state-check\n";
+        std::cerr << "Usage: p6_windows_host --preflight <image.exe> | --input-check | --app-state-check"
+                     " | --storage-check <absolute-path-to-dstorage.dll>\n";
         return 2;
     } catch (const std::exception& error) {
         std::cerr << "Windows host: " << error.what() << '\n';

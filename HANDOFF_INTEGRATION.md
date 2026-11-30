@@ -115,3 +115,34 @@ first unresolved module. Connect a provider only after verifying its exact
 Xbox interface and loading requirements on a host that preserves entitlement.
 The stock launch method, hash, census results, and fixture commands are in
 [Windows host notes](docs/WINDOWS_HOST.md).
+
+### XCL and storage provider checkpoint
+
+The local executable at
+`D:\XBOX DUMP PROJECT 6\XBOX DUMP PROJECT 6\game_scarlett_master.exe`
+matched SHA-256
+`E95020B2FA4A721DB3DF59FDECF75621730AC559D8835252F6C3B658D5A08993`.
+The pinned XCL checkout includes a loader route for all 37 unresolved
+imports. Several operations are stubs and matching routes alone do not
+establish full title compatibility. XCL supplies a local offline XUser and
+refuses XStore. A supported XCL launch path for this build that preserves
+its original entitlement remains the missing prerequisite. No XCL process
+was launched and the stock loader exit still supplied no first module name.
+[Pinned XCL launch requirements and per-import evidence](docs/XCL_PROVIDER_COMPARISON.md)
+
+The exact image calls `DStorageGetFactory` with IID
+`62959d11-d45f-4884-a0a3-f7862ea243ae`, then requests 32 MiB at factory
+slot 8. The host-side adapter passed the owned fixture and the standalone
+Microsoft DirectStorage 1.2.3 check. Two runs under the shared lease
+accepted 32 MiB once both Microsoft DLLs were staged beside the host.
+Fresh x64 MSVC 19.44 Release builds with `/W4 /WX /EHsc /GR` passed
+25/25 CTests with and without the optional DirectStorage headers.
+The title's guest import still requires a verified loader binding.
+[Storage check and deployment evidence](docs/WINDOWS_HOST.md#directstorage-factory-check)
+
+Next, capture the first unresolved DLL using an authorized stock Windows
+loader trace with file-I/O tracing access. The last attempt failed at trace
+startup with `0x80070005`. For live integration, use an authorized host for
+the pinned build with its original entitlement available. Use its
+cooperative callbacks to record one real buffer's identity through create,
+upload, bind and fence-gated release. No live buffer event has been recorded.
