@@ -36,8 +36,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "D:\Project 6\rhi-antigravit
 - Live trace `xcl-live-interactive-1796060474397.jsonl` (SHA-256 `db29c91b870afb73a87687d7e5e15142c157e8edf2986a931a0fba142ae365d8`) validated `COMPLETE` by `tools/renderer_trace_validate.py`.
 - Note: The live session presented 5,416 frames (~29 FPS) before hitting `0x887A0007` (`DXGI_ERROR_DEVICE_RESET`) during `1024×1024` BC1/BC7 placed-texture creation at 32,854 / 36,565 MB system commit (confirming the M11 4 GB VRAM / 16 GB RAM budget bottleneck).
 
-## Next Actionable Steps (M8 -> M10 -> M11)
+## M11 Native Texture Memory Management Progress (`40b4d13`)
 
-1. **M10 (Expand native buffer & texture routing)**: Replace the single-buffer proof gate in `src/xcl_native_bridge.cpp` with a bounded pool of routed vertex/index/constant/structured buffers and native textures backed by Project 6's suballocator + dirty-range upload tracking.
-2. **M8 (Shader & pipeline integration)**: Capture and lower the live startup shader/PSO variants (starting with the active draws like `pso_ptr=4499703856`) through `project6_shader_container`, `project6_native_shader_lowering`, and `project6_pipeline_cache`, preserving Wave64 semantics.
-3. **M11 (4 GB VRAM budget control)**: Route placed textures through Project 6's budget-aware mip-tail eviction so the post-TOS loading screen stays inside the 3,367 MB RTX 3050 budget and avoids the `0x887A0007` TDR.
+- Added `LowMemoryProfile::rtx3050_4gb_16gb()` (`2,600 MiB` soft VRAM ceiling, `80%` high-water, `12,288 MiB` commit watermark, `8 MiB` heap chunks, `8 MiB` staging ring, `128×128` streaming mip tail), BC1/BC3/BC5/BC7 typeless+SRGB formats, `Texture2D::active_native_resource()` / `active_mip_offset()` / `active_mip_count()`, and `Device::capture_dred_diagnostics()`.
+- Wired live `CreatePlacedResourceX` BC1/BC3/BC5/BC7 sampled 2D textures into Project 6's native `HeapSuballocator` and streaming mip-tail manager (`p6_xcl_try_create_placed_texture`, `p6_xcl_on_texture_srv_create`, `p6_xcl_on_texture_released`) plus `XCL_DRED=1`, `XCL_ACTIVITY=1`, `XCL_TEXTURE_LEVEL_PAGES=1`, `XCL_SMALL_TEXTURES=1`, `XCL_SPARSE_LAZY=1`, and `XCL_PSO_PRESSURE_EVICT=1` in `Launch-Project6-Interactive.ps1`.
+- **Live RTX 3050 comparison (`live-interactive-1796062194757` vs baseline `live-interactive-1796060474397`):**
+  - **Frames survived:** `5,416` → **`12,528` frames (~7.5 min @ 29.9 FPS, 2.3× longer)**.
+  - **Crash mode:** `0x887A0007` TDR (baseline) → `0x887A0006` DRED page fault (fixed by pinning external textures) → `0x887A0001` (`DXGI_ERROR_INVALID_CALL`, 0 TDR, 0 page fault).
+  - **Peak process commit:** `32,854 MB` → **`17,819 MB`** (-15.0 GB).
+  - **Peak local VRAM:** `9,551 MB` → **`7,785 MB`** (`640` Project 6 native BC textures using only `129 MB` heap, `306` streaming tails with `148 MB` high-mip VRAM reclaimed, `293` SRV adjustments; `15,204` lazy sampled textures at `0 MB`).
+  - **Remaining #1 VRAM consumers:** `target pages = 3,751 MB` (`1,103` GPU-owned RTV/DSV/UAV textures), `other = 1,592 MB` VRAM / `5,879 MB` commit (`5,252` retained unused background graphics PSOs), `sparse tiles = 1,056 MB`.
+
+## Next Actionable Steps (M11 Completion -> M10 -> M8)
+
+1. **M11 (Fix `0x887A0001` & reclaim GPU-owned target pages / graphics PSOs)**:
+   - Guard per-subresource barriers/transitions in `title_textures.rs` / `list_x.rs` for tail-shifted textures (`rd.MipLevels < console_mips`) to eliminate `0x887A0001`.
+   - Extend budget-aware residency/reclamation to GPU-owned `target pages` (`3,751 MB`) and unused background graphics PSOs (`5,252` unused for 600+ frames) so local VRAM stays inside the `3,367 MB` RTX 3050 budget through the loading screen into the offline world.
+2. **M10 (Expand native buffer routing)**: Replace the single-buffer proof gate in `src/xcl_native_bridge.cpp` with a bounded pool of routed vertex/index/constant/structured buffers backed by Project 6's suballocator + dirty-range upload tracking.
+3. **M8 (Shader & pipeline integration)**: Capture and lower the live startup shader/PSO variants (starting with active draws like `pso_ptr=4499703856`) through `project6_shader_container`, `project6_native_shader_lowering`, and `project6_pipeline_cache`, preserving Wave64 semantics.
