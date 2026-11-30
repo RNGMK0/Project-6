@@ -885,6 +885,24 @@ void test_review_regressions(Adapter adapter) {
     auto output = dev.create_rgba8_texture(8, 8, TextureUsage::RenderTarget);
     const std::vector<std::byte> pixels(8 * 8 * 4, std::byte{0xa7});
     dev.upload(source, pixels);
+    const auto before_bounds = dev.memory_stats();
+    const auto direct_before_bounds = dev.current_fence();
+    const auto expect_bounds = [](const auto& operation) {
+        try {
+            operation();
+        } catch (const std::out_of_range&) {
+            return;
+        }
+        throw std::runtime_error("Invalid texture mip must report std::out_of_range");
+    };
+    expect_bounds([&] { (void)dev.readback(streamed, 4); });
+    expect_bounds([&] { dev.copy_texture_region(streamed, {0, 0, 8, 8}, output, 0, 0, 4, 0); });
+    expect_bounds([&] { dev.copy_texture_region(source, {0, 0, 8, 8}, streamed, 0, 0, 0, 4); });
+    expect_bounds([&] { dev.copy_reinterpret(streamed, output, 4, 0); });
+    expect_bounds([&] { dev.copy_reinterpret(source, streamed, 0, 4); });
+    require(dev.current_fence() == direct_before_bounds &&
+                dev.memory_stats().copy_queue_submissions == before_bounds.copy_queue_submissions,
+            "An out-of-range mip submitted GPU work");
     require_throws("A chain with no initialized fallback was sampled", [&] { dev.blit(streamed, output); });
     dev.copy_texture_region(source, {0, 0, 4, 4}, streamed, 0, 0);
     require_throws("A partial copy made an uninitialized mip sampleable", [&] { dev.blit(streamed, output); });

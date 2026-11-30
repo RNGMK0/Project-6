@@ -1904,6 +1904,9 @@ struct Device::Texture2D::Resource {
 };
 
 void Device::Texture2D::Resource::require_resident_mip(UINT mip) const {
+    if (mip >= mips.size()) {
+        throw std::out_of_range("Texture mip index exceeds the texture mip chain");
+    }
     if (mip_evicted(mip)) {
         throw std::logic_error(
             "Texture mip is evicted: call promote_texture_mips and re-upload the high-resolution mips");
