@@ -1,5 +1,28 @@
 # Project 6 progress
 
+## PR #6 review fixes
+
+- Reproduced the findings in a detached worktree at `06721b2`. The new checks
+  detected failed staging rollback, early release of an unfenced target
+  allocation, sampling without initialized mips, incorrect fallback after a
+  full GPU copy, lost promotion pins, and failure to repair a native cache
+  payload rejected by the driver.
+- COPY slots retain all targets and fallback staging before execution. A
+  pre-execute failure rolls back the provisional ring slice without advancing
+  the fence sequence. An executed batch with a failed signal poisons the
+  queue and retains its references and heap allocation until a teardown fence
+  or device removal. The regression injects both failures on WARP and RTX.
+- Whole-mip writes propagate readiness. Partial copies preserve initialization
+  only when the untouched bytes were already defined. An uninitialized
+  streaming chain rejects blit or readback when no suitable mip is ready.
+- The pipeline library releases before its borrowed bytes. A driver-rejected
+  payload in a valid envelope rebuilt once, repaired the file, and gave the
+  next device a cache hit. Pinning during head eviction survives promotion
+  and prevents trim until the texture is unpinned.
+- Fresh x64 MSVC 19.44.35229 Release with `/W4 /WX /EHsc /GR` passed 23/23
+  CTests. Under the shared GPU lock, correctness, memory manager, and transfer
+  passed with GPU validation on PCI `10de:25a2` (RTX 3050 Laptop).
+
 The goal is a standalone compatibility layer that runs the target Xbox renderer
 on a Windows PC. Completion requires gameplay on the verified title build,
 correct rendering, stable sessions, and measured performance on the target

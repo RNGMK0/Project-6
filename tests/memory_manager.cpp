@@ -1,6 +1,7 @@
 #include "project6/memory_contracts.hpp"
 #include "project6/rhi.hpp"
 #include "project6/vram_manager.hpp"
+#include "../src/d3d12_copy_test_hooks.hpp"
 
 #include <windows.h>
 
@@ -874,6 +875,61 @@ void test_descriptor_pool_paging(Adapter adapter) {
     require(dev.readback(target, 0U) == pixel, "Paged descriptor draws must still render correctly");
 }
 
+void test_review_regressions(Adapter adapter) {
+    DeviceOptions opts;
+    opts.staging_ring_bytes = 512;
+    opts.heap_chunk_bytes = 1024ULL * 1024ULL;
+    Device dev(adapter, opts);
+    auto source = dev.create_rgba8_texture(8, 8, TextureUsage::Sampled);
+    auto streamed = dev.create_streaming_texture2d(8, 8, TextureFormat::Rgba8Unorm, 1, 4);
+    auto output = dev.create_rgba8_texture(8, 8, TextureUsage::RenderTarget);
+    const std::vector<std::byte> pixels(8 * 8 * 4, std::byte{0xa7});
+    dev.upload(source, pixels);
+    require_throws("A chain with no initialized fallback was sampled", [&] { dev.blit(streamed, output); });
+    dev.copy_texture_region(source, {0, 0, 4, 4}, streamed, 0, 0);
+    require_throws("A partial copy made an uninitialized mip sampleable", [&] { dev.blit(streamed, output); });
+    require_throws("A partial copy exposed uninitialized bytes to full-mip readback",
+                   [&] { (void)dev.readback(streamed, 0); });
+    dev.copy_texture_region(source, {0, 0, 8, 8}, streamed, 0, 0);
+    dev.blit(streamed, output);
+    require(dev.readback(output) == pixels, "Full GPU copy did not make a streaming mip sampleable");
+    dev.copy_texture_region(source, {0, 0, 4, 4}, streamed, 0, 0);
+    dev.blit(streamed, output);
+    require(dev.readback(output) == pixels, "Partial copy invalidated a previously initialized mip");
+
+    (void)dev.evict_texture_mips(streamed);
+    dev.set_texture_pinned(streamed, true);
+    (void)dev.promote_texture_mips(streamed);
+    (void)dev.trim_vram_to_budget(1);
+    require(streamed.high_mips_resident(), "Promotion lost the pin set while the head was absent");
+    dev.set_texture_pinned(streamed, false);
+    (void)dev.trim_vram_to_budget(1);
+    require(!streamed.high_mips_resident(), "Unpinned promoted head remained protected from trim");
+
+    const auto before = dev.memory_stats();
+    const auto buffer = dev.create_buffer(512);
+    detail::copy_test_failure = detail::CopyTestFailure::BeforeExecute;
+    require_throws("Pre-execute copy failure was not returned", [&] { dev.enqueue_upload(buffer, 0, pixels); });
+    const auto failed = dev.memory_stats();
+    require(failed.staging_ring_used_bytes == before.staging_ring_used_bytes &&
+                failed.copy_queue_submissions == before.copy_queue_submissions,
+            "Failed copy left a staging reservation or counted an unsubmitted fence");
+    dev.enqueue_upload(buffer, 0, pixels);
+    require(dev.readback(buffer, 0, pixels.size()) == pixels, "Copy retry did not recover the staging ring");
+
+    // An upload larger than the ring uses a dedicated staging object. The real
+    // execute succeeds, then the injected signal failure leaves it in flight.
+    Device doomed(adapter, opts);
+    const std::vector<std::byte> large(1024, std::byte{0x3c});
+    {
+        auto target = doomed.create_buffer(large.size());
+        detail::copy_test_failure = detail::CopyTestFailure::Signal;
+        require_throws("Signal failure was not returned", [&] { doomed.enqueue_upload(target, 0, large); });
+        require_throws("Poisoned copy queue accepted work", [&] { doomed.enqueue_upload(target, 0, large); });
+    }
+    require(doomed.memory_stats().heap_allocated_bytes != 0, "An unfenced copy released the target allocation");
+}
+
 void test_budget_driven_mip_eviction(Adapter adapter) {
     DeviceOptions opts;
     opts.staging_ring_bytes = 256ULL * 1024ULL;
@@ -1326,6 +1382,7 @@ int main(int argc, char** argv) {
         test_streaming_preflight(adapter);
         test_descriptor_pool_paging(adapter);
         test_budget_driven_mip_eviction(adapter);
+        test_review_regressions(adapter);
         test_performance_monitoring(adapter);
         test_descriptor_pool_rebinding(adapter);
         test_mapped_memory_contract(adapter);

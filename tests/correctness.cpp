@@ -288,10 +288,12 @@ void test_depth_twin_reinterpret_and_pso_cache(const Device& device, Adapter ada
         };
 
         std::vector<std::byte> fresh_pixels;
+        project6::rhi::PipelineCacheKey cache_key;
         {
             Device first(adapter, cache_options);
             fresh_pixels = render_with(first);
             const auto stats = first.pipeline_cache_stats();
+            cache_key.hash = stats.key;
             require(stats.status == project6::rhi::PipelineCacheStatus::Missing && stats.hits == 0 &&
                         stats.misses == 1 && stats.rebuilds == 0,
                     "A first run must compile fresh from a missing cache file");
@@ -364,6 +366,24 @@ void test_depth_twin_reinterpret_and_pso_cache(const Device& device, Adapter ada
             if (validate) {
                 fifth.check_gpu_validation();
             }
+        }
+        {
+            const std::array invalid_native{std::byte{0xff}, std::byte{0x16}, std::byte{0x12}, std::byte{0x34}};
+            require(project6::rhi::store_pipeline_cache_file(cache_file, cache_key, invalid_native),
+                    "Could not write the invalid native cache payload");
+            require(project6::rhi::load_pipeline_cache_file(cache_file, cache_key).status ==
+                        project6::rhi::PipelineCacheStatus::Loaded,
+                    "The invalid native payload must pass envelope validation");
+            Device rejected(adapter, cache_options);
+            require(render_with(rejected) == fresh_pixels, "Native cache rejection changed the pixels");
+            const auto stats = rejected.pipeline_cache_stats();
+            require(stats.status == project6::rhi::PipelineCacheStatus::Corrupt && stats.rebuilds == 1 &&
+                        stats.hits == 0 && stats.stored,
+                    "Native cache rejection must rebuild and repair the disk entry once");
+            Device repaired(adapter, cache_options);
+            require(render_with(repaired) == fresh_pixels && repaired.pipeline_cache_stats().hits == 1 &&
+                        repaired.pipeline_cache_stats().rebuilds == 0,
+                    "The next device must hit the repaired native cache");
         }
         fs::remove_all(cache_dir, ec);
     }

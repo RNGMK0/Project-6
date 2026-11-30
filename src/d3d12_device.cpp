@@ -1,4 +1,5 @@
 #include "project6/rhi.hpp"
+#include "d3d12_copy_test_hooks.hpp"
 
 #include <chrono>
 #include "project6/constant_ring.hpp"
@@ -311,8 +312,9 @@ struct BlitPipeline {
     std::byte* mapped_constants = nullptr;
     UINT rtv_stride;
     bool loaded_from_library = false;
-    ComPtr<ID3D12PipelineLibrary> library;
+    // The driver borrows these bytes until the library is released.
     std::vector<std::byte> library_storage;
+    ComPtr<ID3D12PipelineLibrary> library;
     std::filesystem::path cache_path;
     PipelineCacheKey cache_key{};
     PipelineCacheStatus cache_status = PipelineCacheStatus::Disabled;
@@ -518,9 +520,22 @@ private:
                 ComPtr<ID3D12Device1> device1;
                 if (SUCCEEDED(device.QueryInterface(IID_PPV_ARGS(device1.GetAddressOf())))) {
                     library_storage = std::move(candidate);
-                    if (FAILED(device1->CreatePipelineLibrary(
-                            library_storage.data(), library_storage.size(),
-                            IID_PPV_ARGS(library.GetAddressOf())))) {
+                    // A stale driver blob is an expected cache miss. Keep all other validation messages.
+                    static std::mutex library_validation_mutex;
+                    const std::lock_guard validation_lock(library_validation_mutex);
+                    ComPtr<ID3D12InfoQueue> info;
+                    auto invalid_blob = D3D12_MESSAGE_ID_CREATEPIPELINELIBRARY_INVALIDLIBRARYBLOB;
+                    D3D12_INFO_QUEUE_FILTER filter{};
+                    filter.DenyList.NumIDs = 1;
+                    filter.DenyList.pIDList = &invalid_blob;
+                    const bool filtered = SUCCEEDED(device.QueryInterface(IID_PPV_ARGS(info.GetAddressOf()))) &&
+                                          SUCCEEDED(info->PushStorageFilter(&filter));
+                    const HRESULT created = device1->CreatePipelineLibrary(
+                        library_storage.data(), library_storage.size(), IID_PPV_ARGS(library.GetAddressOf()));
+                    if (filtered) {
+                        info->PopStorageFilter();
+                    }
+                    if (FAILED(created)) {
                         library.Reset();
                         library_storage.clear();
                         cache_status = PipelineCacheStatus::Corrupt;
@@ -548,6 +563,15 @@ private:
             ++cache_hits;
         }
         if (!pipeline) {
+            if (library_from_blob) {
+                library.Reset();
+                library_storage.clear();
+                ComPtr<ID3D12Device1> device1;
+                if (SUCCEEDED(device.QueryInterface(IID_PPV_ARGS(device1.GetAddressOf())))) {
+                    (void)device1->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(library.GetAddressOf()));
+                }
+                cache_status = PipelineCacheStatus::Corrupt;
+            }
             check(device.CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(pipeline.GetAddressOf())),
                   "Create blit pipeline state");
             if (had_rejected_blob || library_from_blob) {
@@ -566,7 +590,7 @@ public:
     // Export after creation: the freshly stored pipeline is serialized through the envelope so the
     // next process can load it, and an in-memory seed is persisted when a path is configured.
     void store_cache() {
-        if (!library || cache_path.empty() || cache_stored || loaded_from_disk) {
+        if (!library || cache_path.empty() || cache_stored || (loaded_from_disk && loaded_from_library)) {
             return;
         }
         const SIZE_T bytes = library->GetSerializedSize();
@@ -663,7 +687,7 @@ struct Device::State {
     FenceEvent retire_copy_event;
     mutable std::mutex copy_mutex;
     std::atomic<UINT64> copy_sequence{0};
-    HRESULT copy_error = S_OK;
+    std::atomic<HRESULT> copy_error{S_OK};
     std::array<CopySlot, kCopySlots> copy_slots;
     std::size_t copy_slot_cursor = 0;
     ComPtr<ID3D12Resource> staging_ring_resource;
@@ -826,9 +850,21 @@ struct Device::State {
         if (!FAILED(device->GetDeviceRemovedReason())) {
             if (copy_sequence > 0 && copy_queue_fence && copy_queue_fence->GetCompletedValue() < copy_sequence) {
                 if (FAILED(copy_error)) {
-                    (void)copy_queue->Signal(copy_queue_fence.Get(), copy_sequence);
+                    if (FAILED(copy_queue->Signal(copy_queue_fence.Get(), copy_sequence)) &&
+                        SUCCEEDED(device->GetDeviceRemovedReason())) {
+                        ComPtr<ID3D12Device5> removable;
+                        if (SUCCEEDED(device.As(&removable))) {
+                            removable->RemoveDevice();
+                        } else {
+                            std::terminate(); // No fence or device removal can prove the resources safe to release.
+                        }
+                    }
                 }
-                (void)copy_queue_fence->SetEventOnCompletion(copy_sequence, nullptr);
+                if (FAILED(copy_queue_fence->SetEventOnCompletion(copy_sequence, nullptr)) &&
+                    copy_queue_fence->GetCompletedValue() < copy_sequence &&
+                    SUCCEEDED(device->GetDeviceRemovedReason())) {
+                    std::terminate();
+                }
             }
             if (sequence > 0 && fence && fence->GetCompletedValue() < sequence) {
                 if (FAILED(queue_error)) {
@@ -1101,6 +1137,9 @@ struct Device::State {
             return;
         }
         const std::lock_guard vlock(vram_mutex);
+        if (FAILED(copy_error)) {
+            copy_dep_fence = std::max(copy_dep_fence, copy_sequence.load());
+        }
         residency.unregister_resource(vram_id);
         standalone_pageables.erase(vram_id);
         if (block.is_valid()) {
@@ -1268,6 +1307,7 @@ struct Device::State {
     }
 
     void wait_for_copy_dependencies_locked(std::span<const UINT64> copy_fences) {
+        check(copy_error, "D3D12 copy queue submission");
         UINT64 max_needed = 0ULL;
         const UINT64 completed_cp = copy_queue_fence->GetCompletedValue();
         for (const UINT64 cf : copy_fences) {
@@ -1310,67 +1350,97 @@ struct Device::State {
         UINT64 completed = copy_queue_fence->GetCompletedValue();
         staging_ring->retire(completed);
 
+        std::vector<ComPtr<ID3D12Resource>> retained(targets.begin(), targets.end());
         ComPtr<ID3D12Resource> fallback_staging;
         ID3D12Resource* staging_res = nullptr;
         std::size_t staging_offset = 0;
 
-        if (staging_bytes <= staging_ring->capacity()) {
-            std::optional<StagingAllocation> slice;
-            while (true) {
-                slice = staging_ring->try_reserve(staging_bytes, alignment, complete, completed);
-                if (slice.has_value()) {
-                    break;
-                }
-                const auto oldest = staging_ring->oldest_fence();
-                if (!oldest.has_value()) {
-                    break;
-                }
-                wait_copy_for_locked(*oldest);
-                completed = copy_queue_fence->GetCompletedValue();
-            }
-            if (slice.has_value()) {
-                write_fn(staging_ring_mapped + slice->offset);
-                staging_res = staging_ring_resource.Get();
-                staging_offset = slice->offset;
-            }
-        }
-
-        if (!staging_res) {
-            fallback_staging = allocate_buffer(staging_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-            ++staging_fallback_allocations;
-            const D3D12_RANGE no_reads{0, 0};
-            void* mapped = nullptr;
-            check(fallback_staging->Map(0, &no_reads, &mapped), "Map fallback upload buffer");
-            write_fn(static_cast<std::byte*>(mapped));
-            const D3D12_RANGE written{0, staging_bytes};
-            fallback_staging->Unmap(0, &written);
-            staging_res = fallback_staging.Get();
-            staging_offset = 0;
-        }
-
-        auto& slot = copy_slots[copy_slot_cursor++ % kCopySlots];
+        auto& slot = copy_slots[copy_slot_cursor % kCopySlots];
         if (slot.fence_value > copy_queue_fence->GetCompletedValue()) {
             wait_copy_for_locked(slot.fence_value);
         }
-        check(slot.allocator->Reset(), "Reset copy command allocator");
-        check(slot.commands->Reset(slot.allocator.Get(), nullptr), "Reset copy command list");
-        record_fn(slot.commands.Get(), staging_res, staging_offset);
-        check(slot.commands->Close(), "Close copy command list");
+        const auto failure = detail::take_copy_test_failure();
+        try {
+            if (staging_bytes <= staging_ring->capacity()) {
+                std::optional<StagingAllocation> slice;
+                while (true) {
+                    slice = staging_ring->try_reserve(staging_bytes, alignment, complete, completed);
+                    if (slice.has_value()) {
+                        break;
+                    }
+                    const auto oldest = staging_ring->oldest_fence();
+                    if (!oldest.has_value()) {
+                        break;
+                    }
+                    wait_copy_for_locked(*oldest);
+                    completed = copy_queue_fence->GetCompletedValue();
+                }
+                if (slice.has_value()) {
+                    write_fn(staging_ring_mapped + slice->offset);
+                    staging_res = staging_ring_resource.Get();
+                    staging_offset = slice->offset;
+                }
+            }
 
-        if (direct_dep_fence > fence->GetCompletedValue()) {
-            check(copy_queue->Wait(fence.Get(), direct_dep_fence), "Copy queue Wait on Direct fence");
-            ++copy_queue_wait_on_direct_count;
+            if (!staging_res) {
+                fallback_staging = allocate_buffer(staging_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                ++staging_fallback_allocations;
+                const D3D12_RANGE no_reads{0, 0};
+                void* mapped = nullptr;
+                check(fallback_staging->Map(0, &no_reads, &mapped), "Map fallback upload buffer");
+                const D3D12_RANGE written{0, staging_bytes};
+                try {
+                    write_fn(static_cast<std::byte*>(mapped));
+                } catch (...) {
+                    fallback_staging->Unmap(0, &written);
+                    throw;
+                }
+                fallback_staging->Unmap(0, &written);
+                staging_res = fallback_staging.Get();
+                staging_offset = 0;
+            }
+
+            check(slot.allocator->Reset(), "Reset copy command allocator");
+            if (slot.commands) {
+                check(slot.commands->Reset(slot.allocator.Get(), nullptr), "Reset copy command list");
+            } else {
+                check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, slot.allocator.Get(), nullptr,
+                                                IID_PPV_ARGS(slot.commands.GetAddressOf())),
+                      "Recreate copy command list");
+            }
+            try {
+                record_fn(slot.commands.Get(), staging_res, staging_offset);
+            } catch (...) {
+                if (FAILED(slot.commands->Close())) slot.commands.Reset();
+                throw;
+            }
+            const HRESULT closed = slot.commands->Close();
+            if (FAILED(closed)) slot.commands.Reset();
+            check(closed, "Close copy command list");
+
+            if (failure == detail::CopyTestFailure::BeforeExecute) {
+                check(E_FAIL, "Injected copy submission failure");
+            }
+            if (direct_dep_fence > fence->GetCompletedValue()) {
+                check(copy_queue->Wait(fence.Get(), direct_dep_fence), "Copy queue Wait on Direct fence");
+                ++copy_queue_wait_on_direct_count;
+            }
+        } catch (...) {
+            staging_ring->cancel_last(complete);
+            throw;
         }
+        slot.targets = std::move(retained);
+        slot.fallback_staging = std::move(fallback_staging);
+        slot.fence_value = complete;
+        ++copy_slot_cursor;
         ID3D12CommandList* cmd_lists[] = {slot.commands.Get()};
         copy_queue->ExecuteCommandLists(1, cmd_lists);
         copy_sequence = complete;
-        copy_error = copy_queue->Signal(copy_queue_fence.Get(), complete);
+        copy_error = failure == detail::CopyTestFailure::Signal ? E_FAIL :
+            copy_queue->Signal(copy_queue_fence.Get(), complete);
         check(copy_error, "Signal D3D12 copy fence");
         ++copy_queue_submissions;
         uploaded_bytes.fetch_add(staging_bytes);
-        slot.fence_value = complete;
-        slot.targets.assign(targets.begin(), targets.end());
-        slot.fallback_staging = std::move(fallback_staging);
         if (synchronous) {
             wait_copy_for_locked(complete);
         }
@@ -1756,8 +1826,7 @@ struct Device::Texture2D::Resource {
     ComPtr<ID3D12Resource> texture;  // mips [0, head_mips)
     ComPtr<ID3D12Resource> tail;     // mips [head_mips, total_mips), always resident
     mutable std::vector<TextureSubresource> mips;
-    // 1 when the mip's contents were provided by an upload/stream, cleared when its backing
-    // resource is evicted or reallocated. Sampling never silently selects a mip without content.
+    // 1 once a write defines the whole mip. Eviction or reallocation clears it.
     mutable std::vector<std::uint8_t> mip_valid;
     TextureUsage usage{};
     TextureFormat format{};
@@ -1771,6 +1840,7 @@ struct Device::Texture2D::Resource {
     UINT head_mips = 0;
     UINT total_mips = 0;
     bool head_resident = true;
+    bool pinned = false;
     mutable UINT64 pending_copy_fence = 0;
     mutable UINT64 last_direct_fence = 0;
     // Bumped whenever the bytes behind mip 0 change (evict/promote), so a cached descriptor is
@@ -2536,6 +2606,9 @@ std::uint64_t Device::upload_texture_rows(const Texture2D::Resource& texture, co
 std::vector<std::byte> Device::readback(const Texture2D& source, std::uint32_t mip) const {
     const auto& texture = check_texture(source);
     texture.require_resident_mip(mip);
+    if (texture.streams_mips() && !texture.mip_valid[mip]) {
+        throw std::logic_error("Readback requires an initialized streaming mip");
+    }
     const auto target = texture.target_for(mip);
     state_->ensure_resident(target.vram_id, *target.block);
     auto& layout = texture.mips.at(mip);
@@ -2577,6 +2650,9 @@ void Device::copy_texture_region(const Texture2D& source, TextureRegion2D region
     const auto& output = check_texture(destination);
     input.require_resident_mip(source_mip);
     output.require_resident_mip(destination_mip);
+    if (input.streams_mips() && !input.mip_valid[source_mip]) {
+        throw std::logic_error("Texture copy requires an initialized streaming source mip");
+    }
     const auto input_target = input.target_for(source_mip);
     const auto output_target = output.target_for(destination_mip);
     state_->ensure_resident(input_target.vram_id, *input_target.block);
@@ -2623,6 +2699,13 @@ void Device::copy_texture_region(const Texture2D& source, TextureRegion2D region
     output.pending_copy_fence = 0;
     input.last_direct_fence = df;
     output.last_direct_fence = df;
+    if (destination_x == 0 && destination_y == 0 &&
+        region.width == blocks_for(to.width, block) * block &&
+        region.height == blocks_for(to.height, block) * block) {
+        output.mip_valid[destination_mip] = input.mip_valid[source_mip];
+    } else if (!input.mip_valid[source_mip]) {
+        output.mip_valid[destination_mip] = 0;
+    }
 }
 
 void Device::copy_reinterpret(const Texture2D& source, const Texture2D& destination,
@@ -2631,6 +2714,9 @@ void Device::copy_reinterpret(const Texture2D& source, const Texture2D& destinat
     const auto& output = check_texture(destination);
     input.require_resident_mip(source_mip);
     output.require_resident_mip(destination_mip);
+    if (input.streams_mips() && !input.mip_valid[source_mip]) {
+        throw std::logic_error("Reinterpret copy requires an initialized streaming source mip");
+    }
     const auto input_target = input.target_for(source_mip);
     const auto output_target = output.target_for(destination_mip);
     state_->ensure_resident(input_target.vram_id, *input_target.block);
@@ -2676,6 +2762,7 @@ void Device::copy_reinterpret(const Texture2D& source, const Texture2D& destinat
     output.pending_copy_fence = 0;
     input.last_direct_fence = df;
     output.last_direct_fence = df;
+    output.mip_valid[destination_mip] = input.mip_valid[source_mip];
 }
 
 void Device::clear_depth(const Texture2D& depth_target, float depth) const {
@@ -2696,6 +2783,7 @@ void Device::clear_depth(const Texture2D& depth_target, float depth) const {
     }
     UINT64 df = 0;
     state_->clear_depth(target_location.resource, depth, {target.pending_copy_fence}, &df);
+    target.mip_valid[0] = 1;
     target.pending_copy_fence = 0;
     target.last_direct_fence = df;
 }
@@ -2732,10 +2820,11 @@ void Device::blit(const Texture2D& source, const Texture2D& destination, const B
         while (next < input.mip_valid.size() && input.mip_valid[next] == 0U) {
             ++next;
         }
-        if (next < input.mip_valid.size()) {
-            source_mip = next;
-            ++state_->mip_clamped_blit_count;
+        if (next == input.mip_valid.size()) {
+            throw std::logic_error("Blit has no initialized streaming source mip");
         }
+        source_mip = next;
+        ++state_->mip_clamped_blit_count;
     }
     auto& from = input.mips[source_mip];
     auto& to = output.mips.front();
@@ -2759,6 +2848,7 @@ void Device::blit(const Texture2D& source, const Texture2D& destination, const B
     output.pending_copy_fence = 0;
     input.last_direct_fence = df;
     output.last_direct_fence = df;
+    output.mip_valid[0] = input.mip_valid[source_mip];
     from.current_state = D3D12_RESOURCE_STATE_COMMON;
     to.current_state = D3D12_RESOURCE_STATE_COMMON;
 }
@@ -2807,6 +2897,9 @@ PresentStatus Device::present(const WindowSurface& surface, const Texture2D& sou
     }
     const auto& input = check_texture(source);
     auto& base = input.mips.front();
+    if (input.streams_mips() && !input.mip_valid[0]) {
+        throw std::logic_error("Present requires an initialized streaming base mip");
+    }
     if (input.format != TextureFormat::Rgba8Unorm || base.width != output.width || base.height != output.height) {
         throw std::invalid_argument("Present requires an RGBA8 UNORM source matching the window surface");
     }
@@ -3233,6 +3326,7 @@ std::uint64_t Device::promote_texture_mips(const Texture2D& texture) const {
     tex.texture = state_->allocate_managed(
         head_desc, HeapKind::NonRtDsTextures, D3D12_RESOURCE_STATE_COMMON, nullptr, tex.head_mips,
         tex.block, tex.vram_id, bytes);
+    state_->residency.set_pinned(tex.vram_id, tex.pinned);
     tex.head_bytes = bytes;
     tex.head_resident = true;
     ++tex.descriptor_epoch;
@@ -3261,7 +3355,8 @@ void Device::touch_resource(const Buffer& buffer) const {
 }
 
 void Device::set_texture_pinned(const Texture2D& texture, bool pinned) const {
-    const auto& tex = check_texture(texture);
+    auto& tex = check_texture_mutable(texture);
+    tex.pinned = pinned;
     state_->residency.set_pinned(tex.vram_id, pinned);
     if (tex.tail_vram_id != 0ULL) {
         state_->residency.set_pinned(tex.tail_vram_id, pinned);

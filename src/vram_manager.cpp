@@ -105,6 +105,18 @@ void BoundedStagingRing::update_last_fence(std::uint64_t old_fence, std::uint64_
     }
 }
 
+void BoundedStagingRing::cancel_last(std::uint64_t fence_value) {
+    const std::lock_guard lock(mutex_);
+    if (live_.empty() || live_.back().fence_value != fence_value) {
+        return;
+    }
+    used_bytes_ -= live_.back().size;
+    live_.pop_back();
+    --allocations_;
+    head_ = live_.empty() ? 0 : live_.back().offset + live_.back().size;
+    tail_ = live_.empty() ? 0 : live_.front().offset;
+}
+
 std::size_t BoundedStagingRing::retire(std::uint64_t completed_fence) {
     std::lock_guard lock(mutex_);
     const std::size_t before = live_.size();

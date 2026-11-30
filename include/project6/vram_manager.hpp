@@ -32,6 +32,7 @@ public:
         std::size_t size_bytes, std::size_t alignment, std::uint64_t fence_value, std::uint64_t completed_fence);
 
     void update_last_fence(std::uint64_t old_fence, std::uint64_t new_fence);
+    void cancel_last(std::uint64_t fence_value);
     std::size_t retire(std::uint64_t completed_fence);
     [[nodiscard]] std::optional<std::uint64_t> oldest_fence() const noexcept;
 
