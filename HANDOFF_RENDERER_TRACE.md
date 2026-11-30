@@ -103,10 +103,23 @@ the shortest working example.
 These fields are not available in the current observation structs:
 
 - `session_id`; capture-local `buffer_id` and `generation`; `seq`.
-- Upload queue, queue kind, upload submission, and upload fence.
+- Upload queue, queue kind, upload submission, and the **actual queue
+  fence** (`Device::copy_fence_observation().submitted`). The bridge's
+  `TransferRecord.fence_value` is a transfer-log sequence number, not a fence,
+  and must not be recorded in `fence`.
 - The binding event itself, plus its queue and command list.
 - Last-use queue and fence; release must be separated from actual reclamation,
   and reclamation must be recorded after the fence is observed.
+- `buffer_wait_observed` (`wait_kind`, `queue_id`, `fence`) when the host
+  performs a CPU wait. A CPU wait that observed the queue fence complete is
+  completion evidence for that queue; it is kept separate from the upload
+  submission. Use it instead of an additional `buffer_fence_completed` only
+  for the wait that actually happened.
+- `buffer_resolve` (`gpu_address`) for a guest GPU address lookup that
+  resolved to the native buffer. Resolution is not a native bind: emit
+  `buffer_bind` only when a Project 6 bind is observed.
+- `buffer_readback` (`queue_id`, `queue_kind`, `fence`, `bytes`) for a GPU
+  readback. It is a GPU read use, but it is not a bind.
 - `buffer_fence_completed` for every queue that uploaded or used the buffer:
   `queue_id` (optional, defaults to the fence queue) and `fence`. Record it
   when the host actually observes the queue fence value complete, once per
@@ -194,6 +207,43 @@ queue fence regression, cross-queue fence timelines, mismatched submission and
 frame IDs, adjacent draw/present without a submission, failed and occluded
 presents, missing fields, numeric callback identities, live/reference
 provenance, malformed JSON, and unsupported schema.
+
+## Recorder schema additions (branch `codex/one-buffer-recorder`)
+
+The recorder branch adds three buffer events without changing the required
+lifecycle stages:
+
+- `buffer_wait_observed`: `wait_kind` (`cpu` today), `queue_id`, `fence`.
+  `wait_kind: "cpu"` contributes completion evidence for that fence queue.
+- `buffer_resolve`: `gpu_address`, optional `queue_id`. Proof of address
+  resolution only; it never satisfies `buffer_bind`.
+- `buffer_readback`: `queue_id`, `queue_kind`, `fence`, optional `bytes` and
+  `direction`. A GPU read use; it never satisfies `buffer_bind`.
+
+On the recorder branch the validator tests total 32 and the authored WARP
+recorder trace validates as `incomplete` with the single buffer missing
+`buffer_bind` and no frame events, which is what that fixture actually
+observed.
+
+### Verified recorder tip (2026-11-30)
+
+- Branch `codex/one-buffer-recorder`, PR #9 (draft, base
+  `codex/windows-compat-host`).
+- Verified code tip: `ae80d700851d95be411b68dc7f94f91c8103502e`; the handoff
+  edit carrying this paragraph is documentation-only.
+- Commands actually run: `python -m unittest discover -s tools/tests` ->
+  **32 tests OK**; strict x64 MSVC Release `/W4 /WX /EHsc /GR` build; full
+  CTest -> **29/29 passed**; validator on `renderer-trace-warp.jsonl` ->
+  `verdict: INCOMPLETE`, buffer `INCOMPLETE` missing only `buffer_bind`, frame
+  `INCOMPLETE (0 frames)`, exit `1`.
+- CI on the verified tip: [run 46402474949](https://github.com/RNGMK0/Project-6/actions/runs/46402474949)
+  and [run 46402464479](https://github.com/RNGMK0/Project-6/actions/runs/46402464479),
+  both `warp` completed successfully. The live branch tip is
+  `git rev-parse codex/one-buffer-recorder` and its runs are listed at
+  https://github.com/RNGMK0/Project-6/actions?query=branch%3Acodex%2Fone-buffer-recorder.
+- Next action: review/merge after PR #7; a complete live buffer lifecycle needs
+  the authorized cooperative host to map the pinned image and expose a real
+  Project 6 bind (then a draw and present for the frame path).
 
 ## Next integration action
 

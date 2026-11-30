@@ -182,6 +182,15 @@ struct TextureRegion2D {
 
 enum class PresentStatus { Submitted, Occluded };
 
+// The COPY queue's fence timeline as the host observed it. `submitted` is the
+// value signalled by the most recent COPY submission; `completed` is the value
+// the COPY fence had reached when this was read. They are separate pieces of
+// evidence: a submission is not proof of completion.
+struct CopyFenceObservation {
+    std::uint64_t submitted = 0;
+    std::uint64_t completed = 0;
+};
+
 struct BlitOptions {
     std::array<float, 4> color_multiplier{1.0f, 1.0f, 1.0f, 1.0f};
     std::uint32_t source_mip = 0;
@@ -403,6 +412,7 @@ public:
                                        std::uint32_t sync_interval = 1) const;
     [[nodiscard]] std::uint64_t current_fence() const noexcept;
     [[nodiscard]] std::uint64_t completed_fence() const;
+    [[nodiscard]] CopyFenceObservation copy_fence_observation() const noexcept;
     void wait_fence(std::uint64_t value) const;
 
     static constexpr std::uint32_t kAllMips = 0xFFFFFFFFU;
