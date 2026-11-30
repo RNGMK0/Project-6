@@ -701,6 +701,16 @@ class Validator:
                 needs_sync = uq != bq or (ukind == "copy" and bkind == "direct")
                 if not needs_sync:
                     continue
+                covered_by_cpu_wait = any(
+                    completion["event"].kind == "buffer_wait_observed"
+                    and completion["event"].seq is not None
+                    and useq < completion["event"].seq < bseq
+                    and completion["queue"] == uq
+                    and completion["fence"]["value"] >= upload["fence"]["value"]
+                    for completion in completions
+                ) if upload["fence"] is not None else False
+                if covered_by_cpu_wait:
+                    continue
                 candidates = [
                     sync
                     for sync in syncs

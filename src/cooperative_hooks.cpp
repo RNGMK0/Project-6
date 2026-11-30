@@ -19,7 +19,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -111,6 +113,7 @@ struct HostState {
 };
 
 std::unique_ptr<HostState> g_state;
+std::mutex g_callbacks;
 std::ostream* g_log = nullptr;
 
 void log_line(const std::string& text) {
@@ -133,6 +136,13 @@ bool install_hook(std::uint32_t rva, void* stub, std::size_t length) {
         return false;
     }
     auto* site = const_cast<std::uint8_t*>(g_state->base + rva);
+    const auto displacement64 = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(stub)) -
+        static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(site + 5));
+    if (displacement64 < (std::numeric_limits<std::int32_t>::min)() ||
+        displacement64 > (std::numeric_limits<std::int32_t>::max)()) {
+        log_line("hook site " + std::to_string(rva) + ": DLL stub outside rel32 range");
+        return false;
+    }
     InstalledHook hook;
     hook.site = site;
     hook.length = length;
@@ -142,8 +152,7 @@ bool install_hook(std::uint32_t rva, void* stub, std::size_t length) {
         return false;
     }
     site[0] = 0xE9;
-    const auto displacement = static_cast<std::int32_t>(
-        reinterpret_cast<std::uint8_t*>(stub) - (site + 5));
+    const auto displacement = static_cast<std::int32_t>(displacement64);
     std::memcpy(site + 1, &displacement, sizeof(displacement));
     for (std::size_t i = 5; i < length; ++i) {
         site[i] = 0x90;
@@ -177,6 +186,7 @@ thread_local PendingCreate tls_create;
 struct PendingRelease {
     std::uint64_t invocation = 0;
     const void* object = nullptr;
+    std::optional<HostResourceId> expected;
     std::uint32_t site = 0;
 };
 thread_local PendingRelease tls_release;
@@ -195,6 +205,7 @@ extern "C" {
 static std::uint64_t g_create_calls = 0;
 
 void p6_hook_create_pre(HookContext* context) {
+    const std::lock_guard lock(g_callbacks);
     if (g_state == nullptr || context == nullptr || tls_create.invocation != 0) {
         return;
     }
@@ -214,6 +225,7 @@ void p6_hook_create_pre(HookContext* context) {
 }
 
 void p6_hook_create_post(HookContext* context) {
+    const std::lock_guard lock(g_callbacks);
     if (g_state == nullptr || tls_create.invocation == 0) {
         return;
     }
@@ -221,6 +233,7 @@ void p6_hook_create_post(HookContext* context) {
     const auto* object = tls_create.object;
     tls_create = {};
     if (g_state->host.has_selection() || g_state->candidates >= kMaxCandidates) {
+        (void)p6_rage_cancel_buffer_v1(g_state->session, invocation);
         return;
     }
     BufferObservation observation{};
@@ -264,6 +277,7 @@ void p6_hook_create_post(HookContext* context) {
 }
 
 void p6_hook_release_pre(HookContext* context, std::uint32_t site) {
+    const std::lock_guard lock(g_callbacks);
     if (g_state == nullptr || context == nullptr || site >= kReleaseCalls.size() ||
         tls_release.invocation != 0) {
         return;
@@ -275,17 +289,20 @@ void p6_hook_release_pre(HookContext* context, std::uint32_t site) {
     if (status == BufferProbeStatus::Accepted) {
         tls_release.invocation = invocation;
         tls_release.object = reinterpret_cast<const void*>(context->rcx);
+        tls_release.expected = g_state->bridge.find_observed_buffer(context->rcx);
         tls_release.site = site;
     }
 }
 
 void p6_hook_release_post(HookContext*) {
+    const std::lock_guard lock(g_callbacks);
     if (g_state == nullptr || tls_release.invocation == 0) {
         return;
     }
     const auto invocation = tls_release.invocation;
     const auto* object = tls_release.object;
     const auto site = tls_release.site;
+    const auto expected = tls_release.expected;
     tls_release = {};
     BufferRetirement retirement{};
     const auto status = p6_rage_finish_buffer_retirement_v1(g_state->session,
@@ -294,9 +311,10 @@ void p6_hook_release_post(HookContext*) {
         return;
     }
     try {
-        const auto id = g_state->bridge.find_observed_buffer(reinterpret_cast<std::uintptr_t>(object));
-        if (id) {
-            g_state->host.released(*id, "0x" + std::to_string(kReleaseCalls[site]), 0);
+        if (expected) {
+            constexpr std::array<std::string_view, 4> return_rvas{
+                "0x4fafd84", "0x1b4da3c", "0x24736ed", "0x2496d47"};
+            g_state->host.released(*expected, return_rvas[site], 0, &retirement);
         }
     } catch (const std::exception& error) {
         log_line(std::string("release routing failed: ") + error.what());
@@ -304,7 +322,7 @@ void p6_hook_release_post(HookContext*) {
 }
 
 void p6_hook_root_pre(HookContext* context) {
-    if (g_state == nullptr || context == nullptr) {
+    if (context == nullptr) {
         return;
     }
     tls_root.context = context->rsi;
@@ -313,6 +331,7 @@ void p6_hook_root_pre(HookContext* context) {
 }
 
 void p6_hook_root_post(HookContext*) {
+    const std::lock_guard lock(g_callbacks);
     if (g_state == nullptr || g_state->host.has_selection()) {
         return;
     }
@@ -332,7 +351,7 @@ void p6_hook_root_post(HookContext*) {
     }
     ++g_state->root_observations;
     try {
-        if (g_state->host.bind(observation.guest_gpu_address, "game-direct")) {
+        if (g_state->host.bind(observation.guest_gpu_address)) {
             log_line("native bind selected gpu=" + std::to_string(observation.guest_gpu_address));
             g_state->recorder.flush();
         }
@@ -343,11 +362,18 @@ void p6_hook_root_post(HookContext*) {
 
 __declspec(dllexport) int p6_cooperative_attach_v1(const wchar_t* title_path, const void* title_base,
                                                    const wchar_t* trace_path) {
+    const std::lock_guard lock(g_callbacks);
     if (g_state || title_path == nullptr || title_base == nullptr || trace_path == nullptr) {
         return 1;
     }
+    PassiveSession* session = nullptr;
+    const auto rollback = [&] {
+        remove_hooks();
+        if (session) p6_rage_close_passive_session_v1(session);
+        g_state.reset();
+        g_log = nullptr;
+    };
     try {
-        PassiveSession* session = nullptr;
         ProbeReport report{};
         const auto status = p6_rage_open_passive_session_v1(title_path, title_base, &session, &report);
         if (status != ProbeStatus::Verified || session == nullptr) {
@@ -375,6 +401,7 @@ __declspec(dllexport) int p6_cooperative_attach_v1(const wchar_t* title_path, co
             g_log = &log_file;
         }
         g_state = std::move(state);
+        g_hooks.reserve(kReleaseCalls.size() + 2);
 
         const auto base = reinterpret_cast<std::uintptr_t>(title_base);
         if (std::getenv("P6_COOPERATIVE_NO_HOOKS") != nullptr) {
@@ -396,11 +423,11 @@ __declspec(dllexport) int p6_cooperative_attach_v1(const wchar_t* title_path, co
         const bool want_root = mode == "all" || mode.find("root") != std::string::npos;
         const bool want_release = mode == "all" || mode.find("release") != std::string::npos;
         if (want_create && !install_hook(kBufferCreateCall, reinterpret_cast<void*>(&p6_hook_create_stub), 5)) {
-            remove_hooks();
+            rollback();
             return 3;
         }
         if (want_root && !install_hook(kGraphicsRootSrvCall, reinterpret_cast<void*>(&p6_hook_root_stub), 6)) {
-            remove_hooks();
+            rollback();
             return 3;
         }
         const std::array<void*, 4> release_stubs{reinterpret_cast<void*>(&p6_hook_release_stub_0),
@@ -416,11 +443,11 @@ __declspec(dllexport) int p6_cooperative_attach_v1(const wchar_t* title_path, co
                 if (only_site >= 0 && static_cast<int>(i) != only_site) {
                     continue;
                 }
-                if (only_site < 0 && i == 1) {
+                if (i == 1) {
                     continue;
                 }
                 if (!install_hook(kReleaseCalls[i], release_stubs[i], 5)) {
-                    remove_hooks();
+                    rollback();
                     return 3;
                 }
             }
@@ -429,15 +456,13 @@ __declspec(dllexport) int p6_cooperative_attach_v1(const wchar_t* title_path, co
                  (adapter == project6::rhi::Adapter::Hardware ? "hardware" : "warp"));
         return 0;
     } catch (const std::exception& error) {
-        if (g_state && g_state->session) {
-            p6_rage_close_passive_session_v1(const_cast<PassiveSession*>(g_state->session));
-        }
-        g_state.reset();
+        rollback();
         return 90 + (error.what()[0] % 10);
     }
 }
 
 __declspec(dllexport) void p6_cooperative_shutdown_v1() {
+    const std::lock_guard lock(g_callbacks);
     if (!g_state) {
         return;
     }

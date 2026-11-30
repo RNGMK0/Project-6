@@ -65,9 +65,15 @@ int main(int argc, char** argv) {
 
         if (check_non_common) {
             auto buffer = device.create_buffer(4096);
+            const std::array<std::byte, 4096> bytes{std::byte{0x37}};
+            device.enqueue_upload(buffer, 0, bytes);
+            auto fence = device.bind_buffer_srv(buffer);
+            device.wait_fence(fence);
+            require(device.readback(buffer, 0, bytes.size()) == std::vector<std::byte>(bytes.begin(), bytes.end()),
+                    "Async COPY followed by native bind changed the bytes");
             device.transition_buffer(buffer, project6::rhi::ResourceState::CopySource);
             device.wait_idle();
-            const auto fence = device.bind_buffer_srv(buffer);
+            fence = device.bind_buffer_srv(buffer);
             device.wait_fence(fence);
             device.check_gpu_validation();
             return 0;
@@ -111,27 +117,50 @@ int main(int argc, char** argv) {
         require(created.has_value(), "The authored grcBuffer was not routed");
 
         if (check_release_before_bind) {
+            BufferRetirement wrong{};
+            wrong.resource = original_resource + 1;
+            wrong.backing = reinterpret_cast<std::uintptr_t>(backing.data());
+            host.released(*created, "0x2496d47", 0, &wrong);
+            require(bridge.find_by_guest_gpu(guest_gpu) == created,
+                    "A different original lifetime detached the routed buffer");
             host.released(*created, "0x2496d47", 0);
             host.flush();
             require(!bridge.find_by_guest_gpu(guest_gpu).has_value(),
                     "An unselected destroyed buffer kept its guest GPU registration");
+            const auto reuse = host.created(
+                ObservedBufferBinding{object_identity, original_resource,
+                    GuestCpuAddress{reinterpret_cast<std::uintptr_t>(backing.data())}, guest_gpu},
+                backing, "0x4ec5496");
+            require(reuse && *reuse != *created, "A retired address could not be registered as a new identity");
+            host.released(*created, "0x2496d47", 0);
+            require(bridge.find_by_guest_gpu(guest_gpu) == reuse, "Old release detached the newer registration");
+            host.released(*reuse, "0x2496d47", 0);
             return 0;
         }
 
-        require(!host.bind(guest_gpu.value + 0x80, "game-direct"),
+        require(!host.bind(guest_gpu.value + 0x80),
                 "Bound an address that does not belong to a routed buffer");
-        require(host.bind(guest_gpu.value, "game-direct"), "The native root-SRV bind failed");
+        require(host.bind(guest_gpu.value), "The native root-SRV bind failed");
         require(host.has_selection() && host.selected_resource() == created->value,
                 "The selection did not carry the same resource identity");
         require(host.last_bound_fence() != 0, "The native bind signalled no DIRECT fence");
-        require(device.completed_fence() <= host.last_bound_fence(),
-                "The bind fence completed before it was submitted");
+        require(device.completed_fence() >= host.last_bound_fence(),
+                "The submitted bind fence was never observed complete");
 
         const auto readback = bridge.readback_buffer(*created, 0, backing.size());
         require(readback == std::vector<std::byte>(backing.begin(), backing.end()),
                 "The native bind or readback changed the routed bytes");
 
-        host.released(*created, "0x2496d47", 0);
+        host.flush();
+        require(bridge.find_by_guest_gpu(guest_gpu) == created,
+                "Flush synthesized a release across a still-live resource");
+        const auto pending_gate = device.current_fence() + 1;
+        host.released(*created, "0x2496d47", pending_gate);
+        host.flush();
+        require(bridge.pending_retirement_count() == 1, "Future retirement fence was ignored");
+        const auto reap_fence = device.bind_buffer_srv(scratch);
+        require(reap_fence == pending_gate, "Fixture did not advance the exact retirement gate");
+        device.wait_fence(reap_fence);
         host.flush();
         require(bridge.pending_retirement_count() == 0, "Reclamation did not follow the observed fence");
         require(!bridge.find_by_guest_gpu(guest_gpu).has_value(),

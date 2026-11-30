@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)][string]$EvidenceDir,
-    [int]$Seconds = 30,
+    [ValidateRange(0, 86400)][int]$Seconds = 0,
     [string]$Xcl = 'D:\Project 6\xcl-upstream-d52ff48\target\release\xcl.exe',
     [string]$Title = 'D:\XBOX DUMP PROJECT 6\XBOX DUMP PROJECT 6\game_scarlett_master.exe',
     [string]$HostDll = 'D:\Project 6\rhi-cooperative-host\build-cooperative\Release\project6_cooperative_host.dll'
@@ -17,7 +17,11 @@ $trace = Join-Path $EvidenceDir 'renderer-trace-live.jsonl'
 $log = Join-Path $EvidenceDir 'p6-cooperative-host.log'
 $env:XCL_NETWORK = '0'
 $env:XCL_PREPARE = '0'
-$env:XCL_RUN_SECONDS = "$Seconds"
+if ($Seconds -gt 0) {
+    $env:XCL_RUN_SECONDS = "$Seconds"
+} else {
+    Remove-Item Env:XCL_RUN_SECONDS -ErrorAction SilentlyContinue
+}
 $env:XCL_DATA_ROOT = Join-Path $EvidenceDir 'xcl-data'
 $env:XCL_P6_COOPERATIVE_HOST = $HostDll
 $env:P6_COOPERATIVE_TRACE = $trace

@@ -143,6 +143,12 @@ if(WIN32)
     target_link_libraries(p6_cooperative_host_test PRIVATE project6_cooperative_host_core)
     add_test(NAME rhi.cooperative.one_buffer_native_bind COMMAND p6_cooperative_host_test
              ${CMAKE_CURRENT_BINARY_DIR}/renderer-trace-cooperative.jsonl)
+    add_test(NAME rhi.cooperative.reject_foreign_device COMMAND p6_cooperative_host_test
+             ${CMAKE_CURRENT_BINARY_DIR}/cooperative-foreign.jsonl --validate --check-foreign)
+    add_test(NAME rhi.cooperative.release_before_bind COMMAND p6_cooperative_host_test
+             ${CMAKE_CURRENT_BINARY_DIR}/cooperative-early-release.jsonl --check-release-before-bind)
+    add_test(NAME rhi.cooperative.bind_pending_copy COMMAND p6_cooperative_host_test
+             ${CMAKE_CURRENT_BINARY_DIR}/cooperative-pending-copy.jsonl --validate --check-non-common)
 
     add_executable(p6_rage_probe tools/rage_probe.cpp)
     target_link_libraries(p6_rage_probe PRIVATE project6_rage_runtime)
@@ -210,6 +216,11 @@ if(WIN32)
                  ${CMAKE_CURRENT_BINARY_DIR}/renderer-trace-warp.jsonl)
         find_package(Python3 QUIET COMPONENTS Interpreter)
         if(Python3_Interpreter_FOUND)
+            set_tests_properties(rhi.cooperative.one_buffer_native_bind PROPERTIES FIXTURES_SETUP cooperative_trace)
+            add_test(NAME rhi.cooperative.validate_output COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/check_cooperative_recorder.py
+                     ${CMAKE_CURRENT_BINARY_DIR}/renderer-trace-cooperative.jsonl)
+            set_tests_properties(rhi.cooperative.validate_output PROPERTIES FIXTURES_REQUIRED cooperative_trace)
             set_tests_properties(rhi.recorder.one_buffer_trace PROPERTIES FIXTURES_SETUP warp_trace)
             add_test(NAME rhi.recorder.validate_output COMMAND ${Python3_EXECUTABLE}
                      ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/check_warp_recorder.py

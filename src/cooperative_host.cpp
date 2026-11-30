@@ -1,6 +1,6 @@
 #include "project6/cooperative_host.hpp"
 
-#include <stdexcept>
+#include <limits>
 #include <utility>
 
 namespace project6::cooperative {
@@ -24,37 +24,26 @@ std::optional<scarlett_abi::HostResourceId> CooperativeHost::created(
     if (initial_bytes.empty() || initial_bytes.size() > (64ULL << 20)) {
         return std::nullopt;
     }
-    // One routed generation per original object/address. A later recycled
-    // object with the same identities is a new generation and is ignored once
-    // the first candidate has been selected.
-    if (selected_.has_value() && selected_->binding.object == binding.object) {
-        return std::nullopt;
-    }
-    const auto id = bridge_.create_observed_buffer(binding, initial_bytes);
-    if (!id) {
-        return std::nullopt;
-    }
-    const auto fences = device_.copy_fence_observation();
-    if (fences.submitted == 0) {
+    const std::lock_guard lock(mutex_);
+    observe_retirements();
+    if (selected_) {
         return std::nullopt;
     }
     Candidate candidate;
     candidate.id = next_buffer_id();
-    candidate.resource = *id;
     candidate.binding = binding;
-    candidate.upload_submitted = fences.submitted;
-    candidate.upload_completed = fences.completed;
     candidate.call_rva = std::string(call_rva);
-    // Emit the first routed game buffer immediately and flush. XCL ends the
-    // process from its run timer without returning from the title entry point,
-    // so a shutdown-only flush would lose the evidence. A later root-SRV bind
-    // appends to this record; a missing bind is reported at `buffer_bind`.
+    const auto id = bridge_.create_observed_buffer(binding, initial_bytes, &candidate.upload_submitted);
+    if (!id) {
+        return std::nullopt;
+    }
+    candidate.resource = *id;
+    auto& recorded = candidates_.emplace(id->value, std::move(candidate)).first->second;
     if (!any_emitted_) {
         any_emitted_ = true;
-        emit_creation(candidate);
+        emit_creation(recorded);
         recorder_.flush();
     }
-    candidates_.emplace(id->value, candidate);
     return id;
 }
 
@@ -72,14 +61,12 @@ void CooperativeHost::emit_creation(Candidate& candidate) {
     // The bridge upload is synchronous: the observed COPY completion is the
     // CPU wait, recorded separately from the submission.
     recorder_.buffer_wait_observed(candidate.id, candidate.generation, "cpu",
-                                   {"copy-q", candidate.upload_completed});
-    // The DIRECT consumer is ordered after the observed COPY completion. The
-    // wait value is the DIRECT timeline value the bind submission starts from.
-    recorder_.buffer_synchronize(candidate.id, candidate.generation, "copy-q", "direct-q",
-                                 {"copy-q", candidate.upload_submitted}, {"direct-q", 0});
+                                   {"copy-q", candidate.upload_submitted});
 }
 
-bool CooperativeHost::bind(std::uint64_t guest_gpu_address, std::string_view command_list_id) {
+bool CooperativeHost::bind(std::uint64_t guest_gpu_address) {
+    const std::lock_guard lock(mutex_);
+    observe_retirements();
     if (selected_.has_value()) {
         return false;
     }
@@ -100,65 +87,85 @@ bool CooperativeHost::bind(std::uint64_t guest_gpu_address, std::string_view com
     recorder_.buffer_address_resolved(it->second.id, it->second.generation, guest_gpu_address,
                                       "direct-q");
     recorder_.buffer_bind(it->second.id, it->second.generation, "direct-q", "direct",
-                          command_list_id, "frame-unobserved",
+                          "p6-native-srv-list-" + decimal(fence), "frame-unobserved",
                           "bind-sub-" + decimal(fence));
     recorder_.buffer_last_use(it->second.id, it->second.generation, "direct-q", {"direct-q", fence},
                               "bind-sub-" + decimal(fence));
+    selected_ = *id;
+    bound_fence_ = fence;
     device_.wait_fence(fence);
     const auto completed = device_.completed_fence();
-    recorder_.buffer_fence_completed(it->second.id, it->second.generation, {"direct-q", completed});
-    selected_ = it->second;
-    bound_fence_ = fence;
+    if (completed != std::numeric_limits<std::uint64_t>::max() && completed >= fence) {
+        recorder_.buffer_fence_completed(it->second.id, it->second.generation, {"direct-q", completed});
+    }
+    recorder_.flush();
     return true;
 }
 
 void CooperativeHost::released(scarlett_abi::HostResourceId id, std::string_view call_rva,
-                               std::uint64_t completion_fence) {
-    if (!selected_.has_value() || selected_->resource != id || released_) {
+                               std::uint64_t completion_fence,
+                               const rage_runtime::BufferRetirement* original) {
+    const std::lock_guard lock(mutex_);
+    const auto found = candidates_.find(id.value);
+    if (found == candidates_.end() || found->second.retirement_fence) {
         return;
     }
-    if (completion_fence == 0) {
-        completion_fence = device_.current_fence();
+    auto& candidate = found->second;
+    if (original) {
+        if (!bridge_.retire_observed_buffer(id, candidate.binding.object, original->resource,
+                                            scarlett_abi::GuestCpuAddress{original->backing},
+                                            completion_fence)) return;
+    } else {
+        bridge_.schedule_retire(id, completion_fence);
     }
-    released_ = true;
-    recorder_.buffer_release_requested(selected_->id, selected_->generation, call_rva, "destroy");
-    bridge_.schedule_retire(id, completion_fence);
-    device_.wait_idle();
+    candidate.retirement_fence = completion_fence;
+    if (candidate.emitted) {
+        recorder_.buffer_release_requested(candidate.id, candidate.generation, call_rva, "destroy");
+    }
+    observe_retirements();
+    recorder_.flush();
+}
+
+void CooperativeHost::observe_retirements() {
     const auto completed = device_.completed_fence();
-    const auto reclaimed = bridge_.retire_completed_fences(completed);
-    if (reclaimed == 0) {
-        // The bridge can keep a resource on its own host fence; observe it
-        // again rather than claiming a reclamation that did not happen.
-        device_.wait_idle();
+    if (completed == std::numeric_limits<std::uint64_t>::max()) return;
+    for (auto it = candidates_.begin(); it != candidates_.end();) {
+        auto& candidate = it->second;
+        if (!candidate.retirement_fence || !bridge_.retire_completed_resource(candidate.resource, completed)) {
+            ++it;
+            continue;
+        }
+        if (candidate.emitted) {
+            const bool direct = (selected_ && *selected_ == candidate.resource) || *candidate.retirement_fence != 0;
+            const rage_runtime::RendererTraceFence fence = direct
+                ? rage_runtime::RendererTraceFence{"direct-q", completed}
+                : rage_runtime::RendererTraceFence{"copy-q", candidate.upload_submitted};
+            if (direct) recorder_.buffer_fence_completed(candidate.id, candidate.generation, fence);
+            recorder_.buffer_reclaimed(candidate.id, candidate.generation, fence);
+        }
+        it = candidates_.erase(it);
     }
-    recorder_.buffer_reclaimed(selected_->id, selected_->generation, {"direct-q", completed});
 }
 
 void CooperativeHost::flush() {
-    if (!selected_.has_value()) {
-        // No routed root-SRV bind was observed. Still record the first routed
-        // game buffer's creation, upload and COPY completion so the trace shows
-        // exactly how far the live path reached (INCOMPLETE at buffer_bind).
-        if (!candidates_.empty()) {
-            emit_creation(candidates_.begin()->second);
-            recorder_.flush();
-        }
-        return;
-    }
-    if (!released_) {
-        // Keep the release observable even if the title exits before its
-        // destructor: the request is what the host saw, and reclamation is
-        // only emitted after an observed completion.
-        recorder_.buffer_release_requested(selected_->id, selected_->generation, "shutdown",
-                                           "process_exit");
-        bridge_.schedule_retire(selected_->resource, device_.current_fence());
-        device_.wait_idle();
-        const auto completed = device_.completed_fence();
-        bridge_.retire_completed_fences(completed);
-        recorder_.buffer_reclaimed(selected_->id, selected_->generation, {"direct-q", completed});
-        released_ = true;
-    }
+    const std::lock_guard lock(mutex_);
+    observe_retirements();
     recorder_.flush();
+}
+
+bool CooperativeHost::has_selection() const {
+    const std::lock_guard lock(mutex_);
+    return selected_.has_value();
+}
+
+std::uint64_t CooperativeHost::selected_resource() const {
+    const std::lock_guard lock(mutex_);
+    return selected_ ? selected_->value : 0ULL;
+}
+
+std::uint64_t CooperativeHost::last_bound_fence() const {
+    const std::lock_guard lock(mutex_);
+    return bound_fence_;
 }
 
 } // namespace project6::cooperative
