@@ -106,7 +106,23 @@ if(WIN32)
     add_executable(p6_rage_probe tools/rage_probe.cpp)
     target_link_libraries(p6_rage_probe PRIVATE project6_rage_runtime)
 
+    add_library(project6_windows_game_input STATIC src/windows_game_input.cpp)
+    target_include_directories(project6_windows_game_input PUBLIC include)
+    target_compile_features(project6_windows_game_input PUBLIC cxx_std_20)
+    target_compile_definitions(project6_windows_game_input PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+
+    add_executable(p6_windows_host tools/windows_host.cpp)
+    target_compile_definitions(p6_windows_host PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(p6_windows_host PRIVATE project6_rage_runtime project6_pe_imports project6_windows_game_input)
+
     if(BUILD_TESTING)
+        add_executable(p6_windows_input_test tests/windows_game_input.cpp)
+        target_link_libraries(p6_windows_input_test PRIVATE project6_windows_game_input)
+        add_test(NAME host.windows_game_input COMMAND p6_windows_input_test)
+        set_tests_properties(host.windows_game_input PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME host.preflight_rejects_unrelated_image COMMAND p6_windows_host --preflight
+                 $<TARGET_FILE:p6_windows_input_test>)
+        set_tests_properties(host.preflight_rejects_unrelated_image PROPERTIES WILL_FAIL TRUE)
         add_executable(p6_native_pixel_lowering_test tests/native_pixel_lowering.cpp)
         target_link_libraries(p6_native_pixel_lowering_test PRIVATE project6_native_shader_lowering)
         add_test(NAME rhi.native_pixel_lowering COMMAND p6_native_pixel_lowering_test)

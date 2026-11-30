@@ -94,3 +94,18 @@ The strict Windows build's read-only mapping matched 22 function prefixes
 and nine renderer storage locations. The authored WARP callback fixture
 passed routing, SRV lookup and same-address reuse. The live creation,
 upload, bind and fence-gated release remain unverified pending that host.
+
+## Windows compatibility host
+
+The stock Windows launch under the shared GPU lock created a process and
+then exited with `0xC0000135` (`STATUS_DLL_NOT_FOUND`). Preflight found seven
+absent regular imports. The status establishes the loader failure without
+identifying a first DLL. GameInput acquisition, query and cleanup passed in
+the owned Windows fixture. The exact mapped renderer routing fixture passed
+on WARP. Live buffer and draw callbacks remain open.
+
+The next title launch needs verified provider resolution and a host that
+preserves the executable's original entitlement. Establish the Xbox
+DirectStorage factory and queue contract before connecting a Windows
+storage adapter to the title. The stock launch method, exact hash and
+reviewable fixture commands are in [Windows host notes](docs/WINDOWS_HOST.md).

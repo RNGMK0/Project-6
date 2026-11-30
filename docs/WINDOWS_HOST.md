@@ -1,0 +1,74 @@
+# Windows compatibility host
+
+`p6_windows_host --preflight <image.exe>` uses the existing exact-image probe
+and PE import parser. The report lists the missing providers, regular or delay
+imports, static call-site evidence, and the corresponding Windows capability.
+File presence is checked beside the executable and in Windows System32 and
+SysWOW64. Export compatibility, DLL load order, and provider initialization
+require additional evidence. Exit 3 means the pinned image was recognized and
+launch remains blocked. Exit 1 means the preflight could not verify the image.
+
+The pinned title SHA-256 is
+`E95020B2FA4A721DB3DF59FDECF75621730AC559D8835252F6C3B658D5A08993`.
+The probe matched 22 function prefixes and nine renderer storage locations
+in a non-executing mapping. The seven absent DLLs are regular static imports.
+[Static dependency and call-site notes](RAGE_NON_RHI_DEPENDENCIES.md)
+
+| Provider | Windows capability | Remaining contract |
+| --- | --- | --- |
+| `d3d12_xs.dll` | [Desktop D3D12 device creation](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-d3d12createdevice) | Xbox device and queue ABI |
+| `xg_xs.dll` | [D3D12 texture footprints](https://learn.microsoft.com/en-us/windows/win32/direct3d12/upload-and-readback-of-texture-data) and Project 6 tiling conversion | Console swizzle and ABI |
+| `xmem.dll` | [VirtualAlloc](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc) and D3D12 placed resources | Console address and memory contracts |
+| `AcpHal.dll`, `xapu.dll`, `chad.dll` | [XAudio2](https://learn.microsoft.com/en-us/windows/win32/xaudio2/xaudio2-introduction) | Console DSP, address mapping and command queues |
+| `XCRDAPI.dll` | [DirectStorage factory and staging buffer](https://learn.microsoft.com/en-us/windows/win32/dstorage/dstorage/nn-dstorage-idstoragefactory) | Xbox factory interface, queue and file ABI |
+
+The first adapter opens the Windows SDK v0 GameInput factory by name from
+System32, retains the interface while polling, and releases it before
+unloading the module. `p6_windows_host --input-check` runs the Windows factory
+and gamepad query. The owned fixture covers argument rejection, missing
+provider and missing export, plus acquiring, releasing, and reopening the
+real provider. The RTX machine returned the documented no-reading result
+with no gamepad attached. The original ordinal and Xbox interface version
+remain unverified. The DirectStorage factory has a documented Windows
+counterpart, but the exact Xbox interface and queue contract need proof
+before it can satisfy the title's import.
+[GameInput factory](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/input/gameinput/functions/gameinputcreate)
+
+## Observed stock launch
+
+On the verified image, the shared GPU lock ran a foreground PowerShell
+helper that used `System.Diagnostics.Process.Start` with shell execution
+disabled and the executable's directory as its working directory. The
+helper inherited the normal Windows environment and waited on the returned
+process handle. The helper and its child used `SEM_FAILCRITICALERRORS` to
+return loader errors without modal dialogs. Windows returned PID 22396.
+The child exited after 447 ms with `0xC0000135` (`STATUS_DLL_NOT_FOUND`).
+The DLL name and load order were unavailable in this result. There was no
+evidence of entitlement code or renderer initialization. A previous direct
+PowerShell invocation returned only the wrapper's zero and supplied no child
+exit evidence. The blocking result above comes from the child process handle.
+The console host uses preflight for title checks and leaves launch to the
+explicit stock-load diagnostic.
+[Windows process initialization](https://learn.microsoft.com/en-gb/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessa) ·
+[NTSTATUS codes](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-erref/596a1078-e883-4972-9bbc-49e60bebca55)
+
+The WARP fixture matched the exact mapped image and verified the cooperative
+buffer route with authored inputs. Historical VIctory logs provide diagnostic
+draw and presentation evidence. They contain no live run through this host.
+
+## Reproduce the build and preflight
+
+```powershell
+cmake -S . -B build-host -A x64 '-DCMAKE_CXX_FLAGS=/W4 /WX /EHsc /GR'
+cmake --build build-host --config Release --parallel
+ctest --test-dir build-host -C Release --output-on-failure
+.\build-host\Release\p6_pe_import_inventory.exe $title
+.\build-host\Release\p6_rage_probe.exe --map-image $title
+.\build-host\Release\p6_windows_host.exe --preflight $title
+.\build-host\Release\p6_windows_host.exe --input-check
+.\build-host\Release\p6_rage_observation_test.exe $title
+```
+
+Set `$title` to the local pinned executable. The title and raw local results
+stay outside the repository. The first strict MSVC 19.44.35229 run passed
+22/22 CTests.
