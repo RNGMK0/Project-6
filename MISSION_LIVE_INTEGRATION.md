@@ -6,7 +6,7 @@ Worktree `D:\Project 6\rhi-live-rage`, branch
 history.
 
 - [x] M1 Bring forward the host and verify strict CTest and Python suites.
-- [ ] M2 Identify live title buffer creation and queue entry points.
+- [x] M2 Identify live title buffer creation and queue entry points.
 - [ ] M3 Capture bounded observations and quantify the overhead.
 - [ ] M4 Verify the native device and queue identities with the production backend.
 - [ ] M5 Identify one original resource and its producer and backing lifetime.

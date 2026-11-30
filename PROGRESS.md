@@ -7,6 +7,11 @@ experimental host onto consolidated main `79a269e`. Follow the
 [live checklist](MISSION_LIVE_INTEGRATION.md) and
 [handoff](HANDOFF_LIVE_INTEGRATION.md) for the current evidence and gates.
 
+The live XCL source observer identified original slot 133 buffer creations
+at `0x1e8684c` and `0x006dd85`. It observed title-created DIRECT, COMPUTE,
+and COPY queues on the same XCL device. Project 6 resource substitution
+remains open.
+
 ## Consolidated main foundation
 
 - PRs #10, #7 and #9 landed in that order. The verified code baseline is
