@@ -1,0 +1,178 @@
+# Renderer trace validation handoff
+
+Status: offline validator ready for the first renderer capture.
+
+- Branch: `opencode/renderer-trace-validation`
+- Implementation commit: `c25d99abeb2b013d43448f5d6ce109968ae4d979`
+- Base: `88fc112` (`main`, last verified)
+- Changed: `tools/renderer_trace_validate.py`, `tools/tests/`, this handoff.
+- Not changed: live runtime, compatibility host, memory backend, XCL launch, existing PR branches.
+
+## Run it
+
+```powershell
+python tools/renderer_trace_validate.py tools/tests/fixtures/complete_authored_trace.jsonl
+```
+
+The default output is a short human verdict. For the machine result:
+
+```powershell
+python tools/renderer_trace_validate.py <trace.jsonl> --format json
+python tools/renderer_trace_validate.py <trace.jsonl> --json-out result.json
+```
+
+Exit codes: `0` complete, `1` incomplete, `2` invalid. The tool uses only the
+Python standard library and never opens the title image, a GPU, or a runtime
+session.
+
+## What is checked
+
+**Buffer lifecycle** joins `buffer_created`, `buffer_upload`, `buffer_bind`,
+`buffer_last_use`, `buffer_release_requested`, and `buffer_reclaimed` by
+`(session_id, buffer_id, generation)`. Generation reuse is a separate chain.
+A release request is not reclamation. If upload happens on a different queue
+from the binding, or on the COPY queue before a DIRECT binding, an explicit
+`buffer_synchronize` is required between the two events. Fence values are
+compared only when the fence queues match; values on different queues are
+separate timelines.
+
+**Frame lifecycle** joins `draw`, `command_list_submitted`, and `present` by
+`(session_id, submission_id)` and checks that `frame_id`, `queue_id`, and
+`command_list_id` agree. A successful present requires
+`present_status == "success"` and a non-negative `original_hresult`.
+A failed or occluded present is reported as such and leaves the path
+incomplete. Events that merely occur next to each other in the log never
+substitute for a missing identity or stage.
+
+The result distinguishes `complete`, `incomplete`, and `invalid`. Missing
+fields and missing stages are `incomplete` with the exact evidence path.
+Malformed JSON, unsupported schema, unknown event types, and duplicate `seq`
+are `invalid`.
+
+## Trace format
+
+The first non-blank line is a `trace_header`:
+
+```json
+{"type":"trace_header","schema":"project6.renderer_trace.v1","origin_kind":"live_session","origin_id":"run-0001","producer":"host-recorder","created_utc":"2026-11-30T00:00:00Z","capture_run_id":"capture-run-0001","build_id":"sha256:...","source":"offline-host"}
+```
+
+`origin_kind` is `authored_fixture`, `reference_capture`, or `live_session`.
+A live trace must include `capture_run_id`, `build_id`, and `source`; otherwise
+the result is incomplete and the origin is preserved but flagged. Reference
+captures must include `source`. Authored fixtures use `origin_id` as their
+fixture identity.
+
+Every following line is one event object with `type`, `seq`, `session_id`, and
+the event fields. `seq` is the explicit order. Identities may be strings or
+non-negative JSON integers, so the existing `uint64` callback values can be
+recorded directly. `frame_token` is accepted as an alias for `frame_id` on
+frame events. The full event list and field requirements are in the tool
+docstring and `_validate_buffers` / `_validate_frames`; the owned fixture is
+the shortest working example.
+
+## What the current observer already provides
+
+| Observation | Available fields |
+| --- | --- |
+| `BufferObservation` | `call_rva`, `target_rva`, `element_count`, `backing_bytes`, `resource_width`, `element_stride`, `usage_flags`, `present_fields`, pool flags, `result`, `requests_cbv`, `owns_backing` |
+| `BufferBinding` | `backing`, `resource`, `gpu_address` |
+| `BufferRetirement` | `backing`, `resource`, `call_rva`, `target_rva`, `usage_flags`, `pool_flags`, `requests_cbv`, `owns_backing` |
+| `NonIndexedDrawObservation` | `call_rva`, `target_rva`, `dirty_mask`, topology/shading fields, `vertex_count`, `instance_count`, `first_vertex`, `first_instance` |
+| `GraphicsRootSrvObservation` | `guest_gpu_address`, `root_parameter` |
+| `PresentObservation` | `frame_token`, `call_rva`, `plane_count`, `resource_count`, `color_space`, `present_flags`, `original_hresult` |
+| `RendererLifecycleObservation` | `instruction_rva`, `present_slots`, `phase`, `device_result` |
+
+## What the recorder must supply
+
+These fields are not available in the current observation structs:
+
+- `session_id`; capture-local `buffer_id` and `generation`; `seq`.
+- Upload queue, queue kind, upload submission, and upload fence.
+- The binding event itself, plus its queue and command list.
+- Last-use queue and fence; release must be separated from actual reclamation,
+  and reclamation must be recorded after the fence is observed.
+- `draw` and `command_list_submitted` frame, queue, and submission identities.
+  The draw callback supplies the command-list pointer as an input but does not
+  report it in `NonIndexedDrawObservation`.
+- Present queue identity. `p6_rage_begin_present_v1` receives the queue pointer
+  but `PresentObservation` does not report it.
+- Present status classification. `original_hresult` alone does not distinguish
+  a successful present from `DXGI_STATUS_OCCLUDED`; record `present_status`.
+- The frame join from `PresentObservation.frame_token` to the draw and
+  submission events. The host must attach the same token to all three events.
+
+## Minimum first live run
+
+Record one header with live provenance and at least one complete buffer chain
+and one complete frame chain:
+
+- `buffer_created`: `session_id`, `buffer_id`, `generation`, `resource`.
+- `buffer_upload`: `queue_id`, `queue_kind`, `fence`.
+- `buffer_synchronize`: only when upload and bind differ (required for the
+  COPY-to-DIRECT case); `from_queue_id`, `to_queue_id`, `signal_fence`,
+  `wait_fence`.
+- `buffer_bind`: `queue_id`, `queue_kind`.
+- `buffer_last_use`: `queue_id`, `fence`.
+- `buffer_release_requested`: the retirement callback event.
+- `buffer_reclaimed`: `fence` observed after the release request.
+- `draw`: `frame_id` (or `frame_token`), `queue_id`, `command_list_id`,
+  `submission_id`.
+- `command_list_submitted`: `frame_id`, `queue_id`, `command_list_id`,
+  `submission_id`, `fence`.
+- `present`: `frame_id`/`frame_token`, `queue_id`, `submission_id`,
+  `present_status`, `original_hresult`.
+
+Use the existing callback values directly where possible: map
+`PresentObservation.frame_token` to `frame_id`, `BufferBinding.resource` to
+`resource`, `BufferBinding.backing` to `backing`, and
+`BufferBinding.gpu_address` to `gpu_address`. Map
+`p6_rage_finish_buffer_retirement_v1` to `buffer_release_requested`; do not
+emit `buffer_reclaimed` until the host has actually retired the native
+resource through its fence path.
+
+## Verification
+
+Run without the Xbox dump or a GPU:
+
+```powershell
+python -m unittest discover -s tools/tests
+```
+
+Result on Windows, Python 3.13.9:
+
+```text
+Ran 23 tests in 0.223s
+OK
+```
+
+The owned fixture also passes both paths:
+
+```text
+Project 6 renderer trace validation
+origin: authored_fixture (fixture-complete-renderer-trace-v1)
+verdict: COMPLETE
+buffer lifecycle: COMPLETE (2 resources)
+frame lifecycle: COMPLETE (1 frame)
+```
+
+Coverage includes resource ID reuse across generations, release without
+reclamation, early reclamation, missing COPY-to-DIRECT synchronization, same
+queue fence regression, cross-queue fence timelines, mismatched submission and
+frame IDs, adjacent draw/present without a submission, failed and occluded
+presents, missing fields, numeric callback identities, live/reference
+provenance, malformed JSON, and unsupported schema.
+
+## Next integration action
+
+Codex should emit the minimum fields above on the first capture, keep the
+trace under an ignored `local/` path (synthetic or authorized data only), and
+run:
+
+```powershell
+python tools/renderer_trace_validate.py local/renderer-trace.jsonl --json-out local/renderer-trace-result.json
+```
+
+Attach the JSON result and the exact missing-evidence paths to the integration
+handoff. The validator is complete for the offline contract; the remaining
+work is recorder provenance and live field population, not validator logic.
