@@ -648,6 +648,101 @@ void test_mip_eviction_reclaims_memory(Adapter adapter) {
             "Every eviction must be counted in mip_reclaimed_bytes");
 }
 
+// Eviction must not disturb work that was already submitted, and it must not
+// wait for unrelated queue work. A draw recorded before eviction samples the
+// old high-resolution backing; a draw submitted after eviction samples the
+// resident tail. The old allocation leaves heap accounting only after the
+// fences that reference it complete.
+void test_deferred_eviction_lifetime(Adapter adapter) {
+    DeviceOptions opts;
+    opts.staging_ring_bytes = 256ULL * 1024ULL;
+    opts.heap_chunk_bytes = 2ULL * 1024ULL * 1024ULL;
+    opts.enable_heap_suballocation = true;
+    Device dev(adapter, opts);
+
+    constexpr std::uint32_t dim = 256U;
+    constexpr std::uint32_t total_mips = 9U;
+    constexpr std::uint32_t head_mips = 3U;
+    auto texture = dev.create_streaming_texture2d(dim, dim, TextureFormat::Rgba8Unorm,
+                                                 head_mips, total_mips);
+    const auto make_mip = [](std::uint32_t value, std::uint32_t mip) {
+        const std::uint32_t mip_width = std::max(1U, 256U >> mip);
+        const std::uint32_t mip_height = std::max(1U, 256U >> mip);
+        std::vector<std::byte> pixels(static_cast<std::size_t>(mip_width) * mip_height * 4U);
+        for (std::size_t p = 0; p < pixels.size(); p += 4U) {
+            pixels[p + 0] = static_cast<std::byte>(value);
+            pixels[p + 1] = static_cast<std::byte>(value);
+            pixels[p + 2] = static_cast<std::byte>(value);
+            pixels[p + 3] = std::byte{255};
+        }
+        return pixels;
+    };
+    const auto require_value = [](const std::vector<std::byte>& pixels, std::uint32_t value,
+                                 const char* msg) {
+        const auto expected = static_cast<std::byte>(value);
+        require(!pixels.empty() && pixels.size() % 4U == 0U, msg);
+        for (std::size_t p = 0; p < pixels.size(); p += 4U) {
+            if (pixels[p] != expected || pixels[p + 1] != expected || pixels[p + 2] != expected ||
+                pixels[p + 3] != std::byte{255}) {
+                throw std::runtime_error(msg);
+            }
+        }
+    };
+
+    for (std::uint32_t mip = 0; mip < total_mips; ++mip) {
+        dev.upload(texture, make_mip(16U + mip, mip), mip);
+    }
+
+    // Submit a draw that samples the high-resolution head before eviction.
+    auto target_before = dev.create_rgba8_texture(dim, dim, TextureUsage::RenderTarget);
+    dev.blit(texture, target_before);
+
+    // Leave unrelated COPY work in flight. 512 KiB is larger than the 256 KiB
+    // staging ring, so it uses a dedicated staging object and stays pending.
+    std::vector<std::byte> unrelated(512U * 1024U, std::byte{0x5a});
+    auto unrelated_buffer = dev.create_buffer(unrelated.size());
+    const auto copies_before = dev.memory_stats().copy_queue_submissions;
+    dev.enqueue_upload(unrelated_buffer, 0, unrelated);
+    require(dev.memory_stats().copy_queue_submissions == copies_before + 1ULL,
+            "The unrelated upload did not submit COPY work");
+
+    const auto before = dev.memory_stats();
+    const std::uint64_t high_bytes = texture.high_mip_bytes();
+    // Eviction returns while the draw and unrelated COPY work are still pending.
+    const std::uint64_t reclaimed = dev.evict_texture_mips(texture);
+    require(reclaimed == high_bytes && !texture.high_mips_resident(),
+            "Eviction did not demote the high-resolution resource");
+    require(dev.memory_stats().mip_evicted_texture_count == 1U,
+            "Eviction was not recorded while its fences were pending");
+
+    // The pre-eviction draw must still read the old head backing.
+    require_value(dev.readback(target_before), 16U,
+                  "A draw submitted before eviction lost the old texture backing");
+
+    // The unrelated COPY work was not disturbed and still lands intact.
+    dev.wait_idle();
+    require(dev.readback(unrelated_buffer, 0, unrelated.size()) == unrelated,
+            "Eviction disturbed unrelated COPY work");
+
+    // Only after the fences complete does the old allocation leave accounting.
+    const auto after = dev.memory_stats();
+    require(after.heap_allocated_bytes + reclaimed == before.heap_allocated_bytes,
+            "Deferred eviction did not release the old allocation bytes after completion");
+    require(after.heap_allocated_bytes + after.heap_free_bytes == after.heap_capacity_bytes,
+            "Heap accounting must stay exact after deferred eviction");
+    require_value(dev.readback(texture, total_mips - 1U), 16U + total_mips - 1U,
+                  "The resident tail was disturbed by deferred eviction");
+
+    // A draw submitted after eviction samples the resident tail instead.
+    auto target_after = dev.create_rgba8_texture(dim >> head_mips, dim >> head_mips,
+                                                TextureUsage::RenderTarget);
+    dev.blit(texture, target_after);
+    require_value(dev.readback(target_after), 16U + head_mips,
+                  "A draw submitted after eviction did not sample the resident tail");
+    require(dev.memory_stats().mip_clamped_blit_count >= 1ULL,
+            "Tail sampling after eviction was not reported as a clamped blit");
+}
+
 void test_async_texture_streaming(Adapter adapter) {
     DeviceOptions opts;
     opts.staging_ring_bytes = 256ULL * 1024ULL;
@@ -1525,6 +1620,7 @@ int main(int argc, char** argv) {
         test_async_copy_ring_and_eviction(adapter);
         test_empty_chunk_reclamation_after_gpu_work(adapter);
         test_mip_eviction_reclaims_memory(adapter);
+        test_deferred_eviction_lifetime(adapter);
         test_async_texture_streaming(adapter);
         test_streaming_preflight(adapter);
         test_descriptor_pool_paging(adapter);
