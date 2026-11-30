@@ -565,8 +565,8 @@ void test_mip_eviction_reclaims_memory(Adapter adapter) {
     require(before.mip_streaming_texture_count == 1U && high_bytes > 0ULL,
             "Streaming texture must be reported in MemoryStats");
 
-    // Leave COPY work on a high-resolution mip in flight: eviction must drain it before returning
-    // the resource, so this cannot race the upload.
+    // Leave COPY work on a high-resolution mip in flight. Logical eviction must
+    // take effect while the original upload retains its target allocation.
     dev.enqueue_upload(texture, fill_mip(1U), 1U);
     const std::uint64_t reclaimed = dev.evict_texture_mips(texture);
     require(reclaimed == high_bytes,
@@ -579,6 +579,12 @@ void test_mip_eviction_reclaims_memory(Adapter adapter) {
     require(!dev.is_texture_resident(texture),
             "A texture whose high-resolution resource is evicted is not fully resident");
 
+    const auto scheduled = dev.memory_stats();
+    require(scheduled.mip_evicted_texture_count == 1U && scheduled.mip_reclaimed_bytes == reclaimed,
+            "Mip eviction statistics must record the bytes scheduled for retirement");
+    require(scheduled.heap_allocated_bytes + scheduled.heap_free_bytes == scheduled.heap_capacity_bytes,
+            "Heap accounting must stay exact while an eviction is pending");
+    dev.wait_idle();
     const auto after = dev.memory_stats();
     require(after.mip_evicted_texture_count == 1U && after.mip_reclaimed_bytes == reclaimed,
             "Mip eviction statistics must record the reclaimed bytes");

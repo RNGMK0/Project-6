@@ -357,10 +357,9 @@ public:
                                                        TextureFormat format,
                                                        std::uint32_t resident_mips,
                                                        std::uint32_t mip_levels = 0) const;
-    // Returns the high-resolution mip resource to the allocator, so its bytes leave
-    // `heap_allocated_bytes`, while the tail stays resident and sampleable. Drains this device's
-    // queues first, so no submission that could read those mips is still in flight. Throws for a
-    // non-streaming texture or when the high mips are already evicted. Returns the reclaimed bytes.
+    // Switches subsequent draws to the resident tail and returns the high-resolution bytes
+    // scheduled for release. The allocation remains in heap_allocated_bytes until both
+    // last-use fences complete. Throws for a non-streaming texture or an already evicted head.
     [[nodiscard]] std::uint64_t evict_texture_mips(const Texture2D& texture) const;
     // Reallocates the high-resolution resource with undefined contents; the caller re-uploads the
     // evicted mips (a streaming path does that as the high mips come back into view). Returns the
