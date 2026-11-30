@@ -142,7 +142,7 @@ python -m unittest discover -s tools/tests
 Result on Windows, Python 3.13.9:
 
 ```text
-Ran 23 tests in 0.223s
+Ran 23 tests in 0.247s
 OK
 ```
 

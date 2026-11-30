@@ -131,7 +131,7 @@ class RendererTraceValidatorTests(unittest.TestCase):
                     "session_id": "session-a",
                     "buffer_id": "mesh",
                     "generation": 2,
-                    "resource": "res-mesh-2",
+                    "resource": "res-mesh-1",  # Same resource identity, new generation.
                 },
                 {
                     "type": "buffer_upload",
