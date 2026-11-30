@@ -44,6 +44,14 @@ Use a fresh local evidence directory and stage the branch's
 `project6_rage_runtime.dll` beside the local patched XCL executable.
 Use the normal XCL window close to end this diagnostic.
 
+The combined code at `fa3b549` passed a fresh strict x64 MSVC Release build,
+35/35 CTests, and 33/33 Python validator tests. The RTX 3050 Laptop lease
+covered the full foundation hardware suite plus the cooperative bind,
+foreign-device rejection, early release and address reuse, and async COPY
+before bind. The generated RTX trace proved one authored buffer lifecycle
+with zero frames. The memory soak completed 1,460 cycles. The 12-round
+eviction benchmark had zero full drains and reclaimed 4,718,592 bytes.
+
 ## Original cooperative host checkpoint
 
 Branch `codex/cooperative-renderer-host`, based on recorder tip
