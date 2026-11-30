@@ -40,12 +40,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "D:\Project 6\rhi-antigravit
 
 - Added `LowMemoryProfile::rtx3050_4gb_16gb()` (`2,600 MiB` soft VRAM ceiling, `80%` high-water, `12,288 MiB` commit watermark, `8 MiB` heap chunks, `8 MiB` staging ring, `128×128` streaming mip tail), BC1/BC3/BC5/BC7 typeless+SRGB formats, `Texture2D::active_native_resource()` / `active_mip_offset()` / `active_mip_count()`, and `Device::capture_dred_diagnostics()`.
 - Wired live `CreatePlacedResourceX` BC1/BC3/BC5/BC7 sampled 2D textures into Project 6's native `HeapSuballocator` and streaming mip-tail manager (`p6_xcl_try_create_placed_texture`, `p6_xcl_on_texture_srv_create`, `p6_xcl_on_texture_released`) plus `XCL_DRED=1`, `XCL_ACTIVITY=1`, `XCL_TEXTURE_LEVEL_PAGES=1`, `XCL_SMALL_TEXTURES=1`, `XCL_SPARSE_LAZY=1`, and `XCL_PSO_PRESSURE_EVICT=1` in `Launch-Project6-Interactive.ps1`.
-- **Live RTX 3050 comparison (`live-interactive-1796062194757` vs baseline `live-interactive-1796060474397`):**
-  - **Frames survived:** `5,416` → **`12,528` frames (~7.5 min @ 29.9 FPS, 2.3× longer)**.
-  - **Crash mode:** `0x887A0007` TDR (baseline) → `0x887A0006` DRED page fault (fixed by pinning external textures) → `0x887A0001` (`DXGI_ERROR_INVALID_CALL`, 0 TDR, 0 page fault).
-  - **Peak process commit:** `32,854 MB` → **`17,819 MB`** (-15.0 GB).
-  - **Peak local VRAM:** `9,551 MB` → **`7,785 MB`** (`640` Project 6 native BC textures using only `129 MB` heap, `306` streaming tails with `148 MB` high-mip VRAM reclaimed, `293` SRV adjustments; `15,204` lazy sampled textures at `0 MB`).
-  - **Remaining #1 VRAM consumers:** `target pages = 3,751 MB` (`1,103` GPU-owned RTV/DSV/UAV textures), `other = 1,592 MB` VRAM / `5,879 MB` commit (`5,252` retained unused background graphics PSOs), `sparse tiles = 1,056 MB`.
+- **Live RTX 3050 comparison (`live-interactive-1796063356698` @ `d523c13` vs `live-interactive-1796062194757` @ `40b4d13` vs baseline `live-interactive-1796060474397`):**
+  - **Frames survived:** `5,416` (baseline) → `12,528` (`40b4d13`) → **`12,500+` frames (`468 s` / ~7.8 min @ 29.9 FPS, `d523c13`)**.
+  - **Crash mode progression:** `0x887A0007` TDR (baseline) → `0x887A0006` DRED page fault (fixed) → `0x887A0001` `DXGI_ERROR_INVALID_CALL` (fixed by consistent original-to-native subresource mapping across barriers, copies, SRVs, uploads, and `title_textures` state tracking) → `0x887A0005` (`DXGI_ERROR_DEVICE_REMOVED` under 7,746 / 3,367 MB local VRAM overcommit at loading→world transition; 0 DRED breadcrumbs, 0 page faults).
+  - **Retained background PSOs:** `5,260` (`5,252` unused 600+ frames) → **`22`** (`XCL_PSO_PRELOAD=0`, **99.6% reduction**, warm DXIL cache preserved).
+  - **Peak process commit:** `32,854 MB` (baseline) → `17,819 MB` (`40b4d13`) → **`17,595 MB` (`d523c13`, -15.3 GB)**.
+  - **Peak local VRAM:** `9,551 MB` (baseline) → `7,785 MB` (`40b4d13`) → **`7,746 MB` (`d523c13`)** (`640` Project 6 native BC textures using only `129 MB` heap, `306` streaming tails with `148 MB` high-mip VRAM reclaimed, `293` SRV adjustments; `15,215` lazy sampled textures at `0 MB`).
+  - **Remaining #1 VRAM consumers (next M11 target):** `target pages = 3,782 MB` (`1,107` GPU-owned RTV/DSV/UAV textures + `378 MB` fragmented free target pools), `other = 1,592 MB`, `sparse tiles = 1,018 MB`, `tracked committed sampled textures = 576 MB`, `arenas = 397 MB`.
 
 ## Next Actionable Steps (M11 Completion -> M10 -> M8)
 
