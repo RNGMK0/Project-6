@@ -1100,6 +1100,9 @@ void test_performance_monitoring(Adapter adapter) {
             "Monitoring must keep counting after a baseline reset");
     require(after_reset.heap_allocated_bytes >= static_cast<std::uint64_t>(pixels.size()),
             "Snapshots must carry the current heap allocation figure");
+    const auto footprint = dev.memory_stats();
+    require(footprint.process_private_bytes > 0ULL && footprint.process_working_set_bytes > 0ULL,
+            "MemoryStats must report the process footprint for the memory baseline");
 }
 
 void test_descriptor_pool_rebinding(Adapter adapter) {
@@ -1237,6 +1240,7 @@ int main(int argc, char** argv) {
     Adapter adapter = Adapter::Warp;
     bool validate = false;
     bool allocator_only = false;
+    bool stats_only = false;
     double soak_seconds = 0.0;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
@@ -1252,6 +1256,9 @@ int main(int argc, char** argv) {
                 std::cerr << "--soak takes seconds in (0, 3600]\n";
                 return 2;
             }
+        } else if (arg == "--stats") {
+            // One-shot footprint report (M17 baseline); no test work is run.
+            stats_only = true;
         } else if (arg == "--allocator-only") {
             // Portable allocator coverage (size classes, quiescence matrix, hardening): no device.
             allocator_only = true;
@@ -1263,6 +1270,38 @@ int main(int argc, char** argv) {
     try {
         if (validate) {
             Device::enable_gpu_validation();
+        }
+        if (stats_only) {
+            Device report(adapter);
+            auto source = report.create_texture2d(64U, 64U, TextureFormat::Rgba8Unorm,
+                                                  TextureUsage::Sampled, 1U);
+            auto destination = report.create_rgba8_texture(64U, 64U, TextureUsage::RenderTarget);
+            std::vector<std::byte> pixels(64U * 64U * 4U, std::byte{0x40});
+            report.upload(source, pixels);
+            report.blit(source, destination);
+            (void)report.readback(destination);
+            const auto s = report.memory_stats();
+            const auto& info = report.adapter_info();
+            std::cout << "{\"vendor\":" << info.vendor_id << ",\"device\":" << info.device_id
+                      << ",\"subsystem\":" << info.subsystem_id << ",\"luid\":" << info.luid
+                      << ",\"dedicated_video_memory\":" << info.dedicated_video_memory
+                      << ",\"local_budget_bytes\":" << s.local_budget_bytes
+                      << ",\"local_usage_bytes\":" << s.local_usage_bytes
+                      << ",\"nonlocal_budget_bytes\":" << s.nonlocal_budget_bytes
+                      << ",\"nonlocal_usage_bytes\":" << s.nonlocal_usage_bytes
+                      << ",\"process_private_bytes\":" << s.process_private_bytes
+                      << ",\"process_working_set_bytes\":" << s.process_working_set_bytes
+                      << ",\"heap_capacity_bytes\":" << s.heap_capacity_bytes
+                      << ",\"heap_allocated_bytes\":" << s.heap_allocated_bytes
+                      << ",\"heap_free_bytes\":" << s.heap_free_bytes
+                      << ",\"heap_largest_free_block_bytes\":" << s.heap_largest_free_block_bytes
+                      << ",\"heap_size_classes\":" << s.heap_size_classes.size()
+                      << ",\"staging_ring_capacity_bytes\":" << s.staging_ring_capacity_bytes
+                      << ",\"staging_fallback_allocations\":" << s.staging_fallback_allocations
+                      << ",\"descriptor_pool_live\":" << s.descriptor_pool_live
+                      << ",\"descriptor_pool_pages\":" << s.descriptor_pool_pages
+                      << ",\"descriptor_pool_capacity\":" << s.descriptor_pool_capacity << "}\n";
+            return 0;
         }
         if (allocator_only) {
             test_portable_vram_structures();

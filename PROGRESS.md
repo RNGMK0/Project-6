@@ -259,7 +259,10 @@ hardware.
   - **Verification**: from-scratch clean `/W4 /WX /EHsc /GR` Release build; `ctest -C Release`
     **18/18** on WARP with the new `rhi.heap_allocator`, `rhi.descriptor_allocator` and
     `rhi.pipeline_cache` cases and the extended memory-manager/correctness tests (streaming
-    preflight, descriptor paging, XMem and residency cases included);
+    preflight, descriptor paging, XMem and residency cases included); the branch is fully pushed to
+    `native-memory` (`02154f5`), the `main...native-memory` compare reports `Able to merge` (36
+    commits, 24 files); the GitHub PR itself is still pending because there is no `gh` CLI or token on
+    this machine;
     `rhi_memory_manager_test --hardware
     --validate` and `p6_scarlett_abi_test --hardware --validate` passed on the RTX 3050 Laptop with
     GPU-based validation. No new timing measurements were taken on this branch, so no speedup is

@@ -87,7 +87,7 @@ if(WIN32)
     target_compile_definitions(project6_rhi PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_link_libraries(project6_rhi PUBLIC project6_descriptors project6_linear_texture project6_vram
                           project6_pipeline_cache
-                          PRIVATE project6_constants d3d12 dxgi d3dcompiler user32)
+                          PRIVATE project6_constants d3d12 dxgi d3dcompiler user32 psapi)
 
     add_library(project6_scarlett_abi STATIC src/scarlett_rhi_adapter.cpp)
     target_include_directories(project6_scarlett_abi PUBLIC include)

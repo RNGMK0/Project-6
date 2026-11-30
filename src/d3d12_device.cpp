@@ -12,6 +12,7 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
+#include <psapi.h>
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
@@ -3386,6 +3387,23 @@ MemoryStats Device::memory_stats() const {
     stats.descriptor_updates = state_->descriptor_updates.load();
     stats.descriptor_reuses = state_->descriptor_reuses.load();
     stats.descriptor_releases = state_->descriptor_releases.load();
+    PROCESS_MEMORY_COUNTERS_EX process{};
+    process.cb = sizeof(process);
+    if (GetProcessMemoryInfo(GetCurrentProcess(),
+                             reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&process),
+                             sizeof(process))) {
+        stats.process_private_bytes = process.PrivateUsage;
+        stats.process_working_set_bytes = process.WorkingSetSize;
+    }
+    ComPtr<IDXGIAdapter3> adapter3;
+    if (SUCCEEDED(state_->dxgi_adapter.As(&adapter3))) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO nonlocal{};
+        if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+                                                    &nonlocal))) {
+            stats.nonlocal_budget_bytes = nonlocal.Budget;
+            stats.nonlocal_usage_bytes = nonlocal.CurrentUsage;
+        }
+    }
     return stats;
 }
 

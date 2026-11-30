@@ -396,9 +396,10 @@ Codex's worktree.
 | `f2a47b8` | M9 persistent pipeline cache + descriptor-pool visibility fix | ctest 18/18, WARP `--validate`, hardware correctness `--validate`, 2,543-cycle soak, blit stress |
 | `9949e5c` | M10/M11 slice: streaming preflight, batched copies, exact-extent leases, paged descriptors | ctest 18/18, WARP `--validate`, 2,309-cycle hardware soak `--validate`, hardware correctness + blit stress |
 
-**Next actionable milestone: M10/M11 remainder (targeted retirement instead of global drains; the
-resource-correctness matrix), then M17 measurements.** M12, M13 and the M15 tooling are independent
-and can be interleaved; M15's actual comparison stays blocked on reference data.
+**Next actionable milestone: finish the GitHub PR hand-off (branch is pushed and mergeable), then
+M10/M11 remainder (targeted retirement instead of global drains; the resource-correctness matrix),
+then M17 measurements.** M12, M13 and the M15 tooling are independent and can be interleaved; M15's
+actual comparison stays blocked on reference data.
 
 ## Conventions
 

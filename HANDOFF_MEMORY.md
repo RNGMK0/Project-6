@@ -112,6 +112,16 @@ Full contract table and ordering rules: `docs/MEMORY_ARCHITECTURE.md` §5.
 
 ## Last pushed state (native-memory)
 
+- Branch `native-memory`, worktree `D:\Project 6\rhi-memory`; local-only recovery location
+  `D:\Project 6\rhi-memory-recovery\20261130-091552`.
+- Verified and pushed head: `02154f5` (`docs(handoff): record the M9/M10/M11 pushed state and PR
+  blocker`). Remote `origin/native-memory` reports the same SHA; the compare view at
+  `https://github.com/RNGMK0/Project-6/compare/main...native-memory` reports `Able to merge` with 36
+  commits and 24 files changed on top of `main`.
+- `f2a47b8` is M9 (persistent blit PSO cache, versioned envelope, corrupt/truncate rebuild, reload).
+  `9949e5c` is the M10/M11 slice (streaming preflight, one-submission batched mip copies, exact-extent
+  descriptor leases, paged descriptor memory past 256 live sampled textures).
+
 - Branch `native-memory`, worktree `D:\Project 6\rhi-memory`; local-only work preserved at
   `D:\Project 6\rhi-memory-recovery\20261130-091552` (binary-capable patches, bundle, untracked
   copies and SHA-256 inventory).
@@ -125,10 +135,24 @@ Full contract table and ordering rules: `docs/MEMORY_ARCHITECTURE.md` §5.
   `rhi_memory_manager_test --hardware --validate --soak 10` (2,309 cycles),
   `rhi_correctness_test --hardware --validate`, `rhi_blit_stress --hardware 3 4` on the RTX 3050
   Laptop (PCI `10de:25a2`, subsystem `13b61462`).
-- Draft PR from `native-memory` to `main`: **blocked** — this machine has no `gh` CLI and no
-  `GH_TOKEN`/`GITHUB_TOKEN`, and no PR URL is recorded in the repository. Push is verified with
-  `git ls-remote`; PR #5 was not touched.
-- Next action: remove the global drains in `evict_streaming_head` and budget trimming in favour of
-  targeted last-use DIRECT/COPY fences with a test that unrelated queued work no longer blocks
-  retirement; then start the M17 measurement baseline (live bytes, heap capacity, fragmentation,
-  staging/fallback peaks, descriptor pressure, DXGI usage/budget, process footprint) on the RTX 3050.
+- Draft PR from `native-memory` to `main`: **blocked on GitHub tooling**. This machine has no `gh` CLI
+  and no `GH_TOKEN`/`GITHUB_TOKEN`, so the PR cannot be created programmatically here; the branch is
+  already pushed and the compare view reports `Able to merge`.
+- Actual PR creation walk-through (do this from a signed-in GitHub session or after adding the token):
+  1. open
+     `https://github.com/RNGMK0/Project-6/compare/main...native-memory`;
+  2. if GitHub shows `Checking mergeability...` instead of the confirmed mergeability badge, wait a
+     minute and refresh (repo-rate-limited background check);
+  3. from a signed-in account, click **Compare across forks** / **Create pull request** with base
+     `main` and compare `native-memory`;
+  4. set the PR title to `Native memory workstream: M8–M18 RHI / memory changes` (or keep the existing
+     PR #5 open and untouched — `native-memory` already contains its merge from `main`);
+  5. do **not** rebase/squash onto `main` by hand, and do **not** run `git push --force` onto
+     `native-memory`.
+- PR #5 (`Bring up the build-locked native RAGE integration`, open, not a draft) is untouched and must
+  stay separate from this branch.
+- Next action on this machine (after the PR is created, or for the next local pass): remove the global
+  drains in `evict_streaming_head` and budget trimming in favour of targeted last-use DIRECT/COPY
+  fences with a test that unrelated queued work no longer blocks retirement; then complete the M17
+  measurement baseline (live bytes, heap capacity, fragmentation, staging/fallback peaks, descriptor
+  pressure, DXGI usage/budget, process footprint) on the RTX 3050.

@@ -109,6 +109,12 @@ struct MemoryStats {
     std::uint64_t descriptor_updates = 0;
     std::uint64_t descriptor_reuses = 0;
     std::uint64_t descriptor_releases = 0;
+    // Footprint measurement for the memory-budget baseline: process private commit and working set,
+    // plus DXGI's non-local (shared system memory) budget and usage for this adapter.
+    std::uint64_t process_private_bytes = 0;
+    std::uint64_t process_working_set_bytes = 0;
+    std::uint64_t nonlocal_budget_bytes = 0;
+    std::uint64_t nonlocal_usage_bytes = 0;
 };
 
 /// Counters relative to the previous snapshot (or to the baseline set by
