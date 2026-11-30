@@ -55,6 +55,12 @@ std::optional<TextureFormat> map_bc_dxgi_format(std::uint32_t dxgi_format, bool&
     case 70U: is_bc7 = false; return TextureFormat::Bc1Typeless;
     case 71U: is_bc7 = false; return TextureFormat::Bc1Unorm;
     case 72U: is_bc7 = false; return TextureFormat::Bc1Srgb;
+    case 76U: is_bc7 = false; return TextureFormat::Bc3Typeless;
+    case 77U: is_bc7 = false; return TextureFormat::Bc3Unorm;
+    case 78U: is_bc7 = false; return TextureFormat::Bc3Srgb;
+    case 82U: is_bc7 = false; return TextureFormat::Bc5Typeless;
+    case 83U: is_bc7 = false; return TextureFormat::Bc5Unorm;
+    case 84U: is_bc7 = false; return TextureFormat::Bc5Snorm;
     case 97U: is_bc7 = true; return TextureFormat::Bc7Typeless;
     case 98U: is_bc7 = true; return TextureFormat::Bc7Unorm;
     case 99U: is_bc7 = true; return TextureFormat::Bc7Srgb;
@@ -720,10 +726,13 @@ int p6_xcl_try_create_placed_texture(
 
         bool pressure = is_under_pressure(ms);
         if (pressure) {
-            (void)state.device->reclaim_empty_heap_chunks();
-            const std::size_t trimmed = state.device->trim_vram_to_budget(effective_budget);
+            // Safely return truly empty heap chunks whose quiescence fences have completed.
+            // Do NOT call Device::trim_vram_to_budget() / ID3D12Device::Evict() on heaps holding
+            // live textures sampled by external XCL command lists, as external command lists do
+            // not call MakeResident before DrawIndexed (which would trigger a DRED GPU page fault).
+            const std::size_t reclaimed_chunks = state.device->reclaim_empty_heap_chunks();
             ++state.tex_stats.pressure_trims;
-            state.tex_stats.evicted_heads += trimmed;
+            state.tex_stats.evicted_heads += reclaimed_chunks;
             ms = state.device->memory_stats();
             state.refresh_memory_peaks_locked(ms);
             pressure = is_under_pressure(ms);
@@ -747,6 +756,9 @@ int p6_xcl_try_create_placed_texture(
         } else {
             ++state.tex_stats.full_res_created;
         }
+        // Pin the live externally-bound texture so residency trimming never Evict()s its heap
+        // out from under an external engine command list.
+        state.device->set_texture_pinned(tex, true);
 
         ID3D12Resource* raw_res = tex.active_native_resource();
         if (!raw_res) {

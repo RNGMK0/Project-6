@@ -115,7 +115,11 @@ FormatInfo describe_texture_format(TextureFormat format) {
     case TextureFormat::Bc1Srgb: return {DXGI_FORMAT_BC1_UNORM_SRGB, 8, 4};
     case TextureFormat::Bc1Typeless: return {DXGI_FORMAT_BC1_TYPELESS, 8, 4};
     case TextureFormat::Bc3Unorm: return {DXGI_FORMAT_BC3_UNORM, 16, 4};
+    case TextureFormat::Bc3Srgb: return {DXGI_FORMAT_BC3_UNORM_SRGB, 16, 4};
+    case TextureFormat::Bc3Typeless: return {DXGI_FORMAT_BC3_TYPELESS, 16, 4};
     case TextureFormat::Bc5Unorm: return {DXGI_FORMAT_BC5_UNORM, 16, 4};
+    case TextureFormat::Bc5Snorm: return {DXGI_FORMAT_BC5_SNORM, 16, 4};
+    case TextureFormat::Bc5Typeless: return {DXGI_FORMAT_BC5_TYPELESS, 16, 4};
     case TextureFormat::Bc7Unorm: return {DXGI_FORMAT_BC7_UNORM, 16, 4};
     case TextureFormat::Bc7Srgb: return {DXGI_FORMAT_BC7_UNORM_SRGB, 16, 4};
     case TextureFormat::Bc7Typeless: return {DXGI_FORMAT_BC7_TYPELESS, 16, 4};
@@ -135,11 +139,15 @@ bool is_blit_source_format(TextureFormat format) noexcept {
     case TextureFormat::Bc1Unorm:
     case TextureFormat::Bc1Srgb:
     case TextureFormat::Bc3Unorm:
+    case TextureFormat::Bc3Srgb:
     case TextureFormat::Bc5Unorm:
+    case TextureFormat::Bc5Snorm:
     case TextureFormat::Bc7Unorm:
     case TextureFormat::Bc7Srgb:
         return true;
     case TextureFormat::Bc1Typeless:
+    case TextureFormat::Bc3Typeless:
+    case TextureFormat::Bc5Typeless:
     case TextureFormat::Bc7Typeless:
     case TextureFormat::R32Float:
     case TextureFormat::R32Uint:
