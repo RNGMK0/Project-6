@@ -103,6 +103,27 @@ commit `9779987`. The `CMakeLists.txt` resolution keeps the
 registrations. A fresh strict x64 MSVC 19.44 Release build with
 `/W4 /WX /EHsc /GR` passed and all 28 CTests passed on the merged tree.
 
+### Verified tip (2026-11-30)
+
+- Branch `codex/windows-compat-host`, PR #7 (draft, base `main`).
+- Verified code tip: `421b9c22c43c9325ab933512cffa5389ec3855a0` (merge
+  `9779987` plus the merge-verification handoff commit).
+- This handoff edit itself is a documentation-only follow-up on that tip; CI
+  also runs on the follow-up branch head.
+- Commands actually run:
+  `cmake -S . -B build-pr7-merged -A x64 -DCMAKE_CXX_FLAGS="/W4 /WX /EHsc /GR"`,
+  `cmake --build build-pr7-merged --config Release --parallel`, then
+  `ctest --test-dir build-pr7-merged -C Release --output-on-failure` ->
+  **28/28 passed**.
+- CI on the verified tip: [run 46400764536](https://github.com/RNGMK0/Project-6/actions/runs/46400764536)
+  and [run 46400755670](https://github.com/RNGMK0/Project-6/actions/runs/46400755670),
+  both `warp` completed successfully.
+- Live branch tip and its CI: `git rev-parse codex/windows-compat-host` and
+  https://github.com/RNGMK0/Project-6/actions?query=branch%3Acodex%2Fwindows-compat-host
+  (stable, always resolves to the current head).
+- Next action: maintainer review and merge PR #7. PR #9 is stacked on this
+  branch; live buffer/frame tests still need the authorized cooperative host.
+
 The stock Windows launch under the shared GPU lock created a process and
 then exited with `0xC0000135` (`STATUS_DLL_NOT_FOUND`). Preflight found seven
 absent regular imports. The status establishes the loader failure without
