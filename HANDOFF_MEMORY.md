@@ -191,5 +191,29 @@ WARP benchmark                                  : 12 rounds, 0 full drains,
 
 The preserved baseline measured 12 full drains with median 0.0087 ms (WARP)
 and 0.0045 ms (RTX) before deferred retirement. The replayed branch keeps
-zero full drains and lower medians. Next action: maintainer review and merge;
-the branch stays separate from the compatibility host and recorder PRs.
+zero full drains and lower medians.
+
+### Verified tip (2026-11-30)
+
+- Branch `eviction/deferred-mip-retirement-final`.
+- Verified code tip: `a5f87125d7d75ba44bf0293d3d02d4ed56f0c1c0` (`ecd98bc` +
+  `b0e1fd3` + the deferred-lifetime regression).
+- This handoff edit itself is a documentation-only follow-up on that tip; CI
+  also runs on the follow-up branch head.
+- Commands actually run: strict x64 MSVC 19.44 Release build
+  `/W4 /WX /EHsc /GR`; `ctest --test-dir build-eviction-final -C Release
+  --output-on-failure` -> **23/23 passed**;
+  `rhi_memory_manager_test --warp --validate` -> passed;
+  `rhi_memory_manager_test --hardware --validate` -> passed on RTX 3050 Laptop;
+  `rhi_memory_manager_test --warp --bench-eviction` and
+  `--hardware --bench-eviction` -> 12 rounds, 0 full drains, 4,718,592 bytes
+  reclaimed.
+- CI on the verified tip: [run 46402407935](https://github.com/RNGMK0/Project-6/actions/runs/46402407935),
+  `warp` completed successfully.
+- Live branch tip and its CI: `git rev-parse
+  eviction/deferred-mip-retirement-final` and
+  https://github.com/RNGMK0/Project-6/actions?query=branch%3Aeviction%2Fdeferred-mip-retirement-final
+  (stable, always resolves to the current head).
+- Next action: maintainer review and merge. Keep this branch separate from the
+  compatibility host and recorder PRs. No live GPU prerequisite blocks this
+  slice.
