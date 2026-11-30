@@ -1,0 +1,45 @@
+diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
+index 50ef5302..0dcdad93 100644
+--- a/crates/xcl/src/host.rs
++++ b/crates/xcl/src/host.rs
+@@ -313,8 +313,40 @@ pub fn host_main(boot_path: &Path) -> i32 {
+         }
+     };
+     unsafe { crate::hle::kernelx::adopt_title_hooks(&main) };
++    // Cooperative Project 6 host: loaded after the title image is mapped and
++    // before entry, so its detours see the real renderer. Explicit opt-in only.
++    let p6_host = std::env::var("XCL_P6_COOPERATIVE_HOST").ok().and_then(|dll| unsafe {
++        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
++        let lib = LoadLibraryW(crate::util::wide(&dll).as_ptr());
++        if lib.is_null() {
++            crate::xlog_warn!("P6 cooperative host: LoadLibrary({dll}) failed");
++            return None;
++        }
++        let Some(raw) = GetProcAddress(lib, b"p6_cooperative_attach_v1\0".as_ptr()) else {
++            crate::xlog_warn!("P6 cooperative host: attach export missing");
++            return Some(lib);
++        };
++        type Attach = unsafe extern "system" fn(*const u16, *const core::ffi::c_void, *const u16) -> i32;
++        let attach: Attach = std::mem::transmute(raw);
++        let title = crate::util::wide(&boot.exe_path.to_string_lossy());
++        let trace = std::env::var("P6_COOPERATIVE_TRACE").unwrap_or_else(|_| "p6-cooperative-trace.jsonl".into());
++        let trace_wide = crate::util::wide(&trace);
++        let rc = attach(title.as_ptr(), main.base as *const core::ffi::c_void, trace_wide.as_ptr());
++        crate::xlog_info!("P6 cooperative host: attach rc={rc} trace={trace}");
++        Some(lib)
++    });
+     crate::report::write_final(None);
+     let code = crate::loader::run_main(&main);
++    if let Some(lib) = p6_host {
++        unsafe {
++            use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
++            if let Some(raw) = GetProcAddress(lib, b"p6_cooperative_shutdown_v1\0".as_ptr()) {
++                type Shutdown = unsafe extern "system" fn();
++                let shutdown: Shutdown = std::mem::transmute(raw);
++                shutdown();
++            }
++        }
++    }
+     crate::xlog_info!("game entry point returned code {code}");
+     crate::report::write_final(None);
+     crate::log::flush();

@@ -531,6 +531,19 @@ class RendererTraceValidatorTests(unittest.TestCase):
         result = self.validate_records(records)
         self.assertEqual(result["verdict"], "complete", result["summary"])
 
+    def test_cpu_wait_can_order_copy_before_direct_without_claiming_a_queue_wait(self) -> None:
+        records = self.base_records()
+        sync = self.find(records, "buffer_synchronize", buffer_id="mesh", generation=1)
+        sync["type"] = "buffer_wait_observed"
+        sync["queue_id"] = "copy-q"
+        sync["wait_kind"] = "cpu"
+        sync["fence"] = sync.pop("signal_fence")
+        for key in ("from_queue_id", "to_queue_id", "wait_fence"):
+            del sync[key]
+        self.assertEqual(self.validate_records(records)["verdict"], "complete")
+        sync["fence"]["value"] -= 1
+        self.assertEqual(self.validate_records(records)["verdict"], "incomplete")
+
     def test_sync_fence_regression_on_same_queue_is_incomplete(self) -> None:
         records = self.base_records()
         sync = self.find(records, "buffer_synchronize", buffer_id="mesh", generation=1)
