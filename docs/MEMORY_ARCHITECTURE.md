@@ -137,3 +137,264 @@ a guest address space: tools memory requires `xmem_tools_working_set_bytes` and 
 require `xmem_arena_base`/`xmem_arena_span`. Unconfigured calls raise explicit `std::logic_error`s
 instead of fabricating addresses, zeroed statistics or fake success. See
 [RAGE_NON_RHI_DEPENDENCIES.md](RAGE_NON_RHI_DEPENDENCIES.md) §2.
+
+---
+
+## 5. Native memory contracts and the interfaces Codex should use (Milestone 1/2)
+
+The bridge and the device now classify every engine allocation before it reaches D3D12. The
+classification is deliberately small, and each entry is backed by exactly one mechanism:
+
+| Contract | Engine requirement | Interface | Backing |
+| --- | --- | --- | --- |
+| `MemoryContract::CpuOwned` | The engine dereferences the pointer directly; the GPU never reads it (CRT pools, engine metadata, devkit tools working set). | `project6::memory::CpuOwnedMemory` | One `VirtualAlloc` reservation with a committed window on the requested alignment (page granularity, 64 KiB default, arbitrary power-of-two up to the reservation), optional trailing `PAGE_GUARD` page. Real host addresses only; no GPU virtual address is invented. |
+| `MemoryContract::GpuLocal` | GPU-only storage: render targets, depth, sampled textures, vertex/index/constant data that is uploaded rather than written in place. | `Device::create_buffer`, `Device::create_texture2d`, `Device::create_rgba8_texture` | `D3D12_HEAP_TYPE_DEFAULT`, placed in budget-tracked 64 KiB-aligned heap chunks through the single `HeapSuballocator`. |
+| `MemoryContract::Upload` | Transient CPU-to-GPU bytes with a known size and lifetime. | `Device::upload`, `Device::enqueue_upload` | The one bounded persistent `UPLOAD` staging ring on the dedicated COPY queue; oversized single transfers fall back to one committed upload buffer and are counted in `MemoryStats::staging_fallback_allocations`. |
+| `MemoryContract::Readback` | GPU-to-CPU bytes that are only valid after an explicit wait. | `Device::readback`, `Device::wait_fence`, `Device::wait_idle` | Transient `READBACK` heap buffers, or a persistent `create_mapped_readback_buffer` mapping read in place after a drain. |
+| `MemoryContract::PersistentMapped` | A bounded GPU-visible buffer the engine rewrites across frames. | `Device::create_mapped_upload_buffer` -> `MappedBuffer` | One committed `UPLOAD` heap resource with one persistent map. `mark_dirty`/`flush` record which bytes changed; nothing is copied and no GPU-local shadow exists. |
+
+There is intentionally **no** contract for a permanent CPU mirror of GPU-local memory. Nothing
+verified in the title requires one, and providing it would double VRAM use on a 4 GB budget.
+
+### Rules for the runtime integration module
+
+1. **Guest CPU pointers must point at host pages.** A `GuestCpuAddress` handed back to the engine may
+   only be derived from `CpuOwnedMemory::data()`, or from the guest VA arena whose bytes are committed
+   through the suballocator (`xmem_*` in `ScarlettRhiBridge`). Never return a D3D12 resource GPU
+   virtual address as a CPU pointer.
+2. **Never write through a `DEFAULT` resource.** Dynamic constants, transient vertex/index data and
+   streamed texture payloads go through `upload`/`enqueue_upload` or a `MappedBuffer`.
+3. **Order writes before submissions.** For `MappedBuffer`: write through `data()`, call `mark_dirty`
+   for the written range, `flush()` (which observes and clears the ranges and returns a new
+   generation), then submit the queue work that reads it. The GPU sees upload-heap bytes directly;
+   the flush is bookkeeping, not a copy, so the submission is what makes the ordering true.
+4. **Read only after a fence.** `MappedBuffer` readback mappings and `Device::readback` are valid only
+   after `wait_fence(value)`/`wait_idle()` observed the producing copy. `readback(MappedBuffer)`
+   performs that wait for you.
+5. **Keep mapped lifetime explicit.** `MappedBuffer` is move-only and unmaps in its destructor. Do not
+   cache a `data()` pointer past the object's lifetime, and do not keep a persistent mapping for a
+   one-shot upload when the ring already has a slice.
+6. **Threading.** `Device` entry points and resource state fields are not internally locked against
+   concurrent callers; `ScarlettRhiBridge` serializes its own use under one mutex. The atomics in
+   `MemoryStats` are the only concurrently readable device state.
+7. **Budget and heap capacity.** Call `trim_vram_to_budget` (or `xmem_trim_to_budget`) on the same
+   thread that submits work. Pinned resources (`set_texture_pinned`/`set_buffer_pinned`,
+   `xmem_lock_pages`) stay resident. Heap capacity follows a size-class ladder derived from
+   `DeviceOptions::heap_chunk_bytes` (§6), so a small resource reserves a small chunk and a request
+   larger than the largest class gets a dedicated chunk; `heap_chunk_bytes` no longer means "every
+   chunk is this big". An empty chunk is returned to the driver only after both queues complete past
+   the moment it emptied, so a heap does **not** shrink the instant a resource dies: call
+   `reclaim_empty_heap_chunks()` after a drain when VRAM must actually be released, read
+   `heap_reclaimed_bytes`/`heap_pending_reclaim_chunk_count` instead of assuming immediate shrinkage,
+   and do not keep a `Texture2D`/`Buffer` alive past the point where its chunk should be recoverable.
+
+### Correctness fixes landed with these interfaces (Milestone 1)
+
+Confirmed and fixed in this branch:
+
+- **Fence-event sharing across the destruction path.** A resource destructor waited on the same
+  auto-reset `HANDLE` that a submitting thread was blocked on, so one signal woke only one waiter and
+  the other could block forever. Retirement now uses dedicated events and a bounded wait that gives up
+  when the device is removed.
+- **Partial allocation failure leaked heap space.** `CreatePlacedResource` failing after a successful
+  suballocation left the range marked live forever. The range is now returned before the error
+  propagates.
+- **Heap chunk geometry.** Chunk size is rounded to `D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`
+  (64 KiB) instead of passing a user-specified, possibly unaligned `heap_chunk_bytes` straight to
+  `CreateHeap`, and an allocation larger than the default chunk now gets a dedicated chunk sized to it
+  instead of escaping the pool.
+- **Double free / overlapping free corrupted the free list.** `HeapSuballocator::free` now rejects a
+  bogus chunk index, a range outside its chunk, accounting that does not cover the block, and a range
+  that overlaps an already-free range. Previously a double free inserted a duplicate range and the
+  next two allocations could receive the same bytes.
+- **Chunk index overflow.** `add_chunk` throws instead of wrapping the 32-bit `heap_index`.
+- **Unbounded deferred-free list.** Completed deferred heap frees are reclaimed on release and when
+  statistics are read, not only on the next allocation.
+- **Budget under-reporting.** `MemoryStats::local_usage_bytes` now covers the persistent staging ring,
+  so a device whose DXGI counters have not caught up cannot report less local memory than it holds.
+- **Mip-tail clamp underflow.** `set_first_resident_mip` no longer wraps `mip_levels - 1` for
+  single-subresource entries.
+
+Audited and found already correct, so unchanged: copy-queue to direct-queue fence ordering
+(`Queue::Wait` on the exact copy value, only when the consuming resource needs it), copy-slot and
+descriptor-slot resource retention, the bounded shader LRU and transfer log, placed RT/DS
+initialization before first use, and the XMem G3 arena rollback. No performance claim is made here:
+the allocator change is a placement policy, and this branch records no new timing measurements.
+
+## 6. GPU heap allocator: size classes and empty-chunk reclamation (Milestone 3)
+
+`HeapSuballocator` is an address-ordered **best-fit** allocator over 64 KiB-aligned `ID3D12Heap`
+chunks, one chunk set per `HeapKind`:
+
+- placement chooses the free range with the least leftover, breaking ties by lowest address, so a
+  multi-megabyte texture does not split the only range large enough for a later streaming allocation;
+- free coalesces with both neighbours and rejects anything that is not a live allocation (double free,
+  overlap, out-of-chunk range, missing accounting);
+- chunk capacity, allocated, free and largest-free-block bytes are reported per chunk and in aggregate.
+
+### Chunk size classes
+
+A new chunk is sized by `HeapSuballocator::suggest_chunk_bytes(request, alignment)`:
+
+- the ladder is derived from `DeviceOptions::heap_chunk_bytes` (`B`): `max(64 KiB, B/16)`, `B/4`, `B`,
+  `4B`, each rounded up to the 64 KiB placement alignment and forced strictly increasing;
+- the selected class is the smallest one that can hold `max(request, alignment)`, so a 64 KiB texture
+  with the default 16 MiB chunk size reserves a 1 MiB chunk instead of 16 MiB;
+- a request (or required alignment) larger than the largest class gets a dedicated chunk rounded up to
+  the placement alignment, so oversized and over-aligned resources still work;
+- `MemoryStats::heap_size_classes` reports chunk count, capacity, allocated and free bytes per class,
+  plus a `class_bytes == 0` entry for dedicated chunks. Every entry satisfies
+  `allocated_bytes + free_bytes == capacity_bytes`.
+
+`heap_chunk_bytes` is therefore a *scale*, not a fixed chunk size: a small allocation no longer drags
+an entire chunk reservation with it.
+
+### Empty-chunk reclamation and the quiescence proof
+
+A chunk is only returned to the driver with proof that no submission can still reference it:
+
+1. `HeapSuballocator::free` reports `chunk_became_empty`, the only moment a chunk can acquire a proof.
+   A new allocation into the chunk, or a later free that empties it again, invalidates any old proof.
+2. The device snapshots the **last submitted sequence of both queues** (`DIRECT` and `COPY`) at that
+   moment and attaches it with `set_chunk_quiescence`. This covers every submission made before the
+   chunk emptied, not merely the last resource that lived in it: a chunk whose last resource was
+   destroyed while an unrelated upload was still in flight stays reserved.
+3. `reclaimable_chunks(completed_direct, completed_copy)` returns only chunks whose proof both queues
+   have completed past.
+4. `retire_chunk` drops the capacity to zero, keeps the index slot so live blocks never shift, records
+   the capacity as reclaimed, and the device releases the `ID3D12Heap` and clears its backing entry.
+
+`Device::reclaim_empty_heap_chunks()` performs steps 3–4 and also runs before each new chunk
+allocation, after `trim_vram_to_budget`, and when deferred frees complete, so capacity is reused
+without the caller polling.
+
+Reclamation is deliberately conservative: a chunk that no submission ever touched is still held until
+both queues drain past the snapshot. A queue-wide sequence is the only proof that does not depend on
+trusting per-resource bookkeeping, and being late is the only safe error when the alternative is
+releasing a heap the GPU still reads.
+
+`MemoryStats` exposes `heap_reclaimed_bytes`, `heap_reclaimed_chunk_count`,
+`heap_pending_reclaim_chunk_count` (empty chunks still waiting for their proof) and
+`empty_heap_chunk_count`, alongside `heap_capacity_bytes`, `heap_allocated_bytes`, `heap_free_bytes`
+and `heap_largest_free_block_bytes`. `heap_allocated_bytes + heap_free_bytes == heap_capacity_bytes`
+still holds — retired chunks have zero capacity and are counted in `heap_reclaimed_bytes` — and the
+device test asserts it.
+
+### What remains open
+
+- No compaction or defragmentation: best fit plus coalescing only, and a dedicated oversized chunk is
+  not split into smaller classes.
+- Reclamation is whole-chunk only. A chunk that keeps one long-lived resource is never released even
+  when the rest of it is idle.
+- `Device` exposes the direct-queue fence publicly but not the COPY-queue fence; reclamation observes
+  both internally, and callers that need copy completion use `wait_idle`.
+- No performance claim: this branch records no new timing measurements for the allocator changes.
+
+## 7. Mip streaming and memory-reclaiming eviction (Milestone 4)
+
+Whole-texture residency (`Evict`) never released VRAM: it unpins the resource. Mip demotion was also
+bookkeeping only — the SRV was clamped and `mip_clamped_texture_count` incremented while the
+high-resolution mips stayed allocated. Milestone 4 makes dropping mips actually return memory.
+
+### The split
+
+`Device::create_streaming_texture2d(width, height, format, resident_mips[, mip_levels])` creates a
+sampled texture as two placed resources in the same suballocator:
+
+- **high-resolution resource**: mips `[0, resident_mips)`, i.e. the bulk of the bytes;
+- **mip tail**: the remaining (small) mips, created as its own resource with the reduced base extent
+  and `MipLevels = mip_levels - resident_mips`. The tail is pinned in the residency table, because it
+  is what keeps the texture sampleable when the high mips are gone.
+
+In-memory layouts are still computed from the full chain, so `Texture2D::mip_levels()`,
+`upload(..., mip)`, `readback(..., mip)` and `copy_texture_region` keep addressing global mip
+indices; the device maps each mip to its resource and local subresource index.
+
+### Eviction and promotion
+
+- `evict_texture_mips(texture)` waits for both queues (the proof that nothing can read the
+  high-resolution resource), releases it through the normal fence-guarded block release, and zeroes
+  its capacity. `MemoryStats::heap_allocated_bytes` drops by the resource's `SizeInBytes`, and the
+  emptied chunk becomes reclaimable through the Milestone 3 quiescence path. Returns the reclaimed
+  bytes.
+- `promote_texture_mips(texture)` reallocates the high-resolution resource from the same head
+  descriptor with **undefined contents** and returns the bytes allocated. The caller re-uploads the
+  mips; a streaming path does that as they come back into view. There is no hidden CPU mirror.
+- `set_texture_first_resident_mip` on a streaming texture performs a real eviction when the new
+  first resident mip is in the tail, and records the tail-relative clamp. Lowering it again without
+  a promotion raises `std::logic_error`, because the data is gone.
+
+### Semantics the caller can rely on
+
+- Reading, uploading, copying or barrier-transitioning a mip in an evicted high-resolution resource
+  throws `std::logic_error`; it never touches a released resource.
+- A blit (and `present`) of a streaming texture whose high mips are evicted clamps to the first
+  resident mip and counts a `mip_clamped_blit_count`. For a texture created with plain
+  `create_texture2d`, the residency clamp stays advisory and the data is still intact, so blits keep
+  the requested mip.
+- `texture_first_resident_mip` returns the first globally resident mip (tail base plus any recorded
+  tail-relative clamp); `is_texture_resident` reports whether the high-resolution resource is present.
+
+### What remains open
+
+- Budget trimming does not yet pick streaming textures for automatic eviction; `trim_vram_to_budget`
+  still only demotes bookkeeping and evicts whole heaps. M7 owns the policy.
+- Promotion does not re-supply contents; M5 owns asynchronous streaming of the promoted mips.
+- Eviction drains both queues, so it is a frame-boundary operation, not a per-draw one.
+- Eviction granularity is the split point chosen at creation; there is no arbitrary per-mip sliding
+  window. No performance claim is made: this branch records no new timing measurements.
+
+## 8. Asynchronous mip streaming (Milestone 5)
+
+`Device::stream_texture_mips(texture, span<TextureMipUpload>)` is the streaming entry point. It is a
+batch API, not a per-mip one:
+
+1. an evicted streaming texture is promoted first, because the high-resolution resource must exist
+   before any copy can target its mips;
+2. each mip's tightly packed payload is validated against that mip's dimensions and format, then
+   copied into the staging ring (the caller's buffer is not retained);
+3. the copies are submitted on the dedicated COPY queue and the call returns the COPY-queue fence
+   covering the batch, or `0` for an empty batch.
+
+Ordering is the same contract as `enqueue_upload`: a blit or readback that touches the texture waits
+on its pending copy fence, so a draw submitted right after a batch observes the streamed bytes.
+`Device::wait_copy_fence(value)` observes the returned fence without draining the direct queue, which
+keeps streaming completion off the render thread's critical path.
+
+`MemoryStats::streamed_mip_count` and `streamed_bytes` count what was submitted (not what completed).
+The batch is still a sequence of per-mip `CopyTextureRegion` submissions sharing the staging ring, so
+a batch larger than the ring falls back exactly like any other upload and is counted in
+`staging_fallback_allocations`.
+
+What this does not do: it does not decide which mips a texture needs. That policy (view-driven, budget
+aware) belongs to M7, and the caller remains responsible for choosing the resident split at creation
+and for promoting before sampling an evicted mip.
+
+## 9. Budget-driven residency (Milestone 7)
+
+`Device::trim_vram_to_budget` is now two-stage:
+
+1. **Mip eviction** (`evict_streaming_mips_for_budget`). Live streaming textures are registered with
+the device at creation. Candidates are unpinned textures whose high-resolution resource is resident,
+sorted by the residency table's last-used frame; they are evicted in that order until live usage is
+at or below 85% of the effective budget (an explicit target, else `budget_override_bytes`, else the
+DXGI budget).
+2. **Heap/resource trim**. The residency controller's existing LRU plan (whole heaps and standalone
+resources) runs afterwards for whatever the mip pass could not recover.
+
+Live usage for the mip pass is suballocator allocated bytes + the staging ring + resident standalone
+resources. It deliberately excludes reserved chunk capacity: releasing a high-resolution resource
+returns its block to the suballocator immediately, while the chunk owning it stays until the
+Milestone 3 quiescence proof allows retirement. Using capacity as the metric would make a mip
+eviction look like it recovered nothing and evict every streaming texture in the list.
+
+Consequences the caller should know:
+
+- Pinning a streaming texture (`set_texture_pinned`) protects its high-resolution resource from both
+  passes.
+- The policy has no visibility input. It uses LRU only, so the renderer must `touch_resource` a
+  texture it is actually drawing when it wants it to stay hot.
+- Eviction drains both queues (correctness over latency). Budget trims are a frame-boundary cost.
+- Nothing restores the mips automatically: promotion and `stream_texture_mips` are the caller's
+  streaming policy, and sampling an evicted texture clamps to the tail in the meantime.
+- No performance claim: the trim path records no new timing measurements.

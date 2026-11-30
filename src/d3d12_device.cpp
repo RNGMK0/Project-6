@@ -1,12 +1,19 @@
 #include "project6/rhi.hpp"
+#include "d3d12_copy_test_hooks.hpp"
+
+#include <chrono>
 #include "project6/constant_ring.hpp"
 #include "project6/d3d12_root_signature.hpp"
+#include "project6/pipeline_cache.hpp"
+#include "project6/memory_contracts.hpp"
 #include "project6/vram_manager.hpp"
+#include "d3d12_descriptor_pool.hpp"
 #include "d3d12_descriptor_slots.hpp"
 
 #include <windows.h>
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
+#include <psapi.h>
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
@@ -14,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <filesystem>
 #include <bit>
 #include <cstdint>
 #include <cstring>
@@ -297,24 +305,41 @@ struct BlitPipeline {
 
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pipeline;
-    ComPtr<ID3D12DescriptorHeap> cpu_views;
     detail::D3D12DescriptorSlots descriptors;
     ComPtr<ID3D12DescriptorHeap> rtvs;
     ComPtr<ID3D12Resource> upload;
     ConstantRing constants{upload_capacity};
     std::byte* mapped_constants = nullptr;
-    UINT view_stride;
     UINT rtv_stride;
     bool loaded_from_library = false;
+    // The driver borrows these bytes until the library is released.
+    std::vector<std::byte> library_storage;
+    ComPtr<ID3D12PipelineLibrary> library;
+    std::filesystem::path cache_path;
+    PipelineCacheKey cache_key{};
+    PipelineCacheStatus cache_status = PipelineCacheStatus::Disabled;
+    std::uint64_t cache_hits = 0;
+    std::uint64_t cache_misses = 0;
+    std::uint64_t cache_rebuilds = 0;
+    std::size_t cache_blob_bytes = 0;
+    bool cache_stored = false;
+    bool loaded_from_disk = false;
     std::array<Slot, slot_count> slots;
 
+    struct CacheConfig {
+        std::filesystem::path path;
+        std::span<const std::byte> initial_blob;
+        std::uint32_t adapter_vendor_id = 0;
+        std::uint32_t adapter_device_id = 0;
+        std::uint32_t adapter_subsystem_id = 0;
+        bool enabled = true;
+    };
+
     BlitPipeline(ID3D12Device& device, ComPtr<ID3D12Resource> constant_upload,
-                 ID3D12PipelineLibrary* library, bool has_initial_library)
+                 const CacheConfig& cache)
         : descriptors(device, slot_count, views_per_slot, 0), upload(std::move(constant_upload)),
-          view_stride(device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)),
           rtv_stride(device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)) {
-        create_pipeline(device, library, has_initial_library);
-        cpu_views = create_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, views_per_slot);
+        create_pipeline(device, cache);
         rtvs = create_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, slot_count);
         for (auto& slot : slots) {
             check(device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -333,27 +358,22 @@ struct BlitPipeline {
         upload->Unmap(0, nullptr);
     }
 
-    void record(ID3D12Device& device, UINT index, ID3D12Resource* source, ID3D12Resource* target,
-                UINT width, UINT height, DXGI_FORMAT source_format, const BlitOptions& options,
-                const ConstantAllocation& allocation, const BlitTimestamps* timestamps,
+    void record(ID3D12Device& device, UINT index, D3D12_CPU_DESCRIPTOR_HANDLE srv,
+                ID3D12Resource* source, ID3D12Resource* target, UINT width, UINT height,
+                const BlitOptions& options, const ConstantAllocation& allocation,
+                const BlitTimestamps* timestamps,
                 D3D12_RESOURCE_STATES source_before = D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATES target_before = D3D12_RESOURCE_STATE_COMMON) const {
-        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
-        view.Format = source_format;
-        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        view.Texture2D.MostDetailedMip = options.source_mip;
-        view.Texture2D.MipLevels = 1;
-        const auto cpu_srv = cpu_views->GetCPUDescriptorHandleForHeapStart();
-        device.CreateShaderResourceView(source, &view, cpu_srv);
+        // The SRV is owned and versioned by the device descriptor pool; this ring slot only borrows
+        // it for one submission and the pool recycles it after that submission's fence completes.
+        device.CopyDescriptorsSimple(1U, descriptors.resource_cpu(index, 0), srv,
+                                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         std::memcpy(mapped_constants + allocation.offset, options.color_multiplier.data(),
                     sizeof(options.color_multiplier));
         const D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{
             upload->GetGPUVirtualAddress() + allocation.offset, static_cast<UINT>(allocation.size)
         };
-        device.CreateConstantBufferView(&cbv, {cpu_srv.ptr + view_stride});
-        device.CopyDescriptorsSimple(views_per_slot, descriptors.resource_cpu(index), cpu_srv,
-                                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        device.CreateConstantBufferView(&cbv, descriptors.resource_cpu(index, 1));
         auto rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
         rtv.ptr += index * rtv_stride;
         device.CreateRenderTargetView(target, nullptr, rtv);
@@ -411,7 +431,7 @@ private:
         return heap;
     }
 
-    void create_pipeline(ID3D12Device& device, ID3D12PipelineLibrary* library, bool has_initial_library) {
+    void create_pipeline(ID3D12Device& device, const CacheConfig& cache) {
         constexpr std::array ranges{
             DescriptorTableRange{DescriptorKind::ShaderResource, 1, 0, 0},
             DescriptorTableRange{DescriptorKind::ConstantBuffer, 1, 0, 0},
@@ -448,16 +468,169 @@ private:
         desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
         desc.SampleDesc.Count = 1;
         static constexpr wchar_t kBlitPsoName[] = L"project6_blit_rgba8";
-        if (library && has_initial_library &&
-            SUCCEEDED(library->LoadGraphicsPipeline(kBlitPsoName, &desc, IID_PPV_ARGS(pipeline.GetAddressOf())))) {
+        PipelineCacheParts key_parts;
+        key_parts.root_signature = {
+            reinterpret_cast<const std::byte*>(serialized.data()), serialized.size()};
+        key_parts.vertex_shader = {static_cast<const std::byte*>(vertex->GetBufferPointer()),
+                                   vertex->GetBufferSize()};
+        key_parts.pixel_shader = {static_cast<const std::byte*>(pixel->GetBufferPointer()),
+                                  pixel->GetBufferSize()};
+        key_parts.render_target_format = static_cast<std::uint32_t>(DXGI_FORMAT_R8G8B8A8_UNORM);
+        key_parts.sample_count = 1U;
+        key_parts.adapter_vendor_id = cache.adapter_vendor_id;
+        key_parts.adapter_device_id = cache.adapter_device_id;
+        key_parts.adapter_subsystem_id = cache.adapter_subsystem_id;
+        key_parts.name = "project6_blit_rgba8";
+        cache_key = compute_pipeline_cache_key(key_parts);
+        cache_path = cache.path;
+
+        bool library_from_blob = false;
+        if (!cache.enabled) {
+            cache_status = PipelineCacheStatus::Disabled;
+        } else {
+            std::vector<std::byte> candidate;
+            bool have_candidate = false;
+            // An explicitly supplied cache is authoritative: if it is rejected the device compiles
+            // fresh instead of silently loading unrelated on-disk state.
+            const bool has_seed = !cache.initial_blob.empty();
+            if (has_seed) {
+                auto decoded = decode_pipeline_cache(cache.initial_blob, cache_key);
+                cache_status = decoded.status;
+                if (decoded.status == PipelineCacheStatus::Loaded) {
+                    candidate = std::move(decoded.blob);
+                    have_candidate = true;
+                }
+            }
+            if (!have_candidate && !has_seed && !cache.path.empty()) {
+                auto loaded = load_pipeline_cache_file(cache.path, cache_key);
+                if (loaded.status == PipelineCacheStatus::Loaded) {
+                    candidate = std::move(loaded.blob);
+                    have_candidate = true;
+                    loaded_from_disk = true;
+                    cache_status = PipelineCacheStatus::Loaded;
+                } else if (cache_status != PipelineCacheStatus::Corrupt &&
+                           cache_status != PipelineCacheStatus::VersionMismatch &&
+                           cache_status != PipelineCacheStatus::KeyMismatch) {
+                    cache_status = loaded.status;
+                }
+            } else if (!have_candidate && cache_status == PipelineCacheStatus::Disabled) {
+                cache_status = PipelineCacheStatus::Missing;
+            }
+            if (have_candidate) {
+                ComPtr<ID3D12Device1> device1;
+                if (SUCCEEDED(device.QueryInterface(IID_PPV_ARGS(device1.GetAddressOf())))) {
+                    library_storage = std::move(candidate);
+                    // A stale driver blob is an expected cache miss. Keep all other validation messages.
+                    static std::mutex library_validation_mutex;
+                    const std::lock_guard validation_lock(library_validation_mutex);
+                    ComPtr<ID3D12InfoQueue> info;
+                    auto invalid_blob = D3D12_MESSAGE_ID_CREATEPIPELINELIBRARY_INVALIDLIBRARYBLOB;
+                    D3D12_INFO_QUEUE_FILTER filter{};
+                    filter.DenyList.NumIDs = 1;
+                    filter.DenyList.pIDList = &invalid_blob;
+                    const bool filtered = SUCCEEDED(device.QueryInterface(IID_PPV_ARGS(info.GetAddressOf()))) &&
+                                          SUCCEEDED(info->PushStorageFilter(&filter));
+                    const HRESULT created = device1->CreatePipelineLibrary(
+                        library_storage.data(), library_storage.size(), IID_PPV_ARGS(library.GetAddressOf()));
+                    if (filtered) {
+                        info->PopStorageFilter();
+                    }
+                    if (FAILED(created)) {
+                        library.Reset();
+                        library_storage.clear();
+                        cache_status = PipelineCacheStatus::Corrupt;
+                    } else {
+                        library_from_blob = true;
+                    }
+                } else {
+                    cache_status = PipelineCacheStatus::Corrupt;
+                }
+            }
+            if (!library) {
+                ComPtr<ID3D12Device1> device1;
+                if (SUCCEEDED(device.QueryInterface(IID_PPV_ARGS(device1.GetAddressOf())))) {
+                    (void)device1->CreatePipelineLibrary(nullptr, 0,
+                                                         IID_PPV_ARGS(library.GetAddressOf()));
+                }
+            }
+        }
+        const bool had_rejected_blob = cache_status == PipelineCacheStatus::Corrupt ||
+                                       cache_status == PipelineCacheStatus::VersionMismatch ||
+                                       cache_status == PipelineCacheStatus::KeyMismatch;
+        if (library_from_blob && SUCCEEDED(library->LoadGraphicsPipeline(
+                                    kBlitPsoName, &desc, IID_PPV_ARGS(pipeline.GetAddressOf())))) {
             loaded_from_library = true;
+            ++cache_hits;
+        }
+        if (!pipeline) {
+            if (library_from_blob) {
+                library.Reset();
+                library_storage.clear();
+                ComPtr<ID3D12Device1> device1;
+                if (SUCCEEDED(device.QueryInterface(IID_PPV_ARGS(device1.GetAddressOf())))) {
+                    (void)device1->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(library.GetAddressOf()));
+                }
+                cache_status = PipelineCacheStatus::Corrupt;
+            }
+            check(device.CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(pipeline.GetAddressOf())),
+                  "Create blit pipeline state");
+            if (had_rejected_blob || library_from_blob) {
+                ++cache_rebuilds;
+            } else {
+                ++cache_misses;
+            }
+            if (library) {
+                (void)library->StorePipeline(kBlitPsoName, pipeline.Get());
+            }
+            store_cache();
+        }
+    }
+
+public:
+    // Export after creation: the freshly stored pipeline is serialized through the envelope so the
+    // next process can load it, and an in-memory seed is persisted when a path is configured.
+    void store_cache() {
+        if (!library || cache_path.empty() || cache_stored || (loaded_from_disk && loaded_from_library)) {
             return;
         }
-        check(device.CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(pipeline.GetAddressOf())),
-              "Create blit pipeline state");
-        if (library) {
-            (void)library->StorePipeline(kBlitPsoName, pipeline.Get());
+        const SIZE_T bytes = library->GetSerializedSize();
+        if (bytes == 0) {
+            return;
         }
+        std::vector<std::byte> blob(bytes);
+        if (FAILED(library->Serialize(blob.data(), blob.size()))) {
+            return;
+        }
+        cache_blob_bytes = blob.size();
+        cache_stored = store_pipeline_cache_file(cache_path, cache_key, blob);
+    }
+
+    [[nodiscard]] std::vector<std::byte> export_cache() const {
+        if (!library) {
+            return {};
+        }
+        const SIZE_T bytes = library->GetSerializedSize();
+        if (bytes == 0) {
+            return {};
+        }
+        std::vector<std::byte> out(bytes);
+        check(library->Serialize(out.data(), out.size()), "Serialize ID3D12PipelineLibrary");
+        // Exports carry the same versioned envelope the on-disk path uses, so a blob handed to
+        // another Device is validated against this pipeline's key before it can be loaded.
+        return encode_pipeline_cache(cache_key, out);
+    }
+
+    [[nodiscard]] PipelineCacheStats cache_stats() const {
+        PipelineCacheStats stats;
+        stats.status = cache_status;
+        stats.key = cache_key.hash;
+        stats.hits = cache_hits;
+        stats.misses = cache_misses;
+        stats.rebuilds = cache_rebuilds;
+        stats.blob_bytes = cache_blob_bytes;
+        stats.stored = cache_stored;
+        stats.path = cache_path.string();
+        return stats;
     }
 };
 
@@ -471,7 +644,7 @@ struct Device::State {
         ComPtr<ID3D12GraphicsCommandList> commands;
         UINT64 fence_value = 0;
         ComPtr<ID3D12Resource> fallback_staging;
-        ComPtr<ID3D12Resource> target;
+        std::vector<ComPtr<ID3D12Resource>> targets;
     };
 
     struct BackingHeap {
@@ -499,15 +672,22 @@ struct Device::State {
     ComPtr<ID3D12Fence> fence;
     FenceEvent event;
     mutable std::mutex queue_mutex;
-    UINT64 sequence = 0;
+    // Atomic so the destruction path can snapshot "everything submitted so far" for a chunk
+    // quiescence proof without racing a submitting thread.
+    std::atomic<UINT64> sequence{0};
     HRESULT queue_error = S_OK;
 
     ComPtr<ID3D12CommandQueue> copy_queue;
     ComPtr<ID3D12Fence> copy_queue_fence;
     FenceEvent copy_event;
+    // The destruction path runs outside queue_mutex. It must never share the auto-reset event that a
+    // submitting thread is blocked on, otherwise one signal wakes only one of the two waiters and
+    // the other waits forever.
+    FenceEvent retire_event;
+    FenceEvent retire_copy_event;
     mutable std::mutex copy_mutex;
-    UINT64 copy_sequence = 0;
-    HRESULT copy_error = S_OK;
+    std::atomic<UINT64> copy_sequence{0};
+    std::atomic<HRESULT> copy_error{S_OK};
     std::array<CopySlot, kCopySlots> copy_slots;
     std::size_t copy_slot_cursor = 0;
     ComPtr<ID3D12Resource> staging_ring_resource;
@@ -516,11 +696,46 @@ struct Device::State {
 
     std::atomic<std::uint64_t> staging_fallback_allocations{0};
     std::atomic<std::uint64_t> copy_queue_submissions{0};
+    std::atomic<std::uint64_t> uploaded_bytes{0};
+    struct PerformanceBaseline {
+        bool valid = false;
+        std::uint64_t frame_index = 0;
+        std::uint64_t copy_submissions = 0;
+        std::uint64_t uploaded_bytes = 0;
+        std::uint64_t streamed_bytes = 0;
+        std::uint64_t evictions = 0;
+        std::uint64_t promotions = 0;
+        std::chrono::steady_clock::time_point time{};
+    };
+    mutable PerformanceBaseline perf_baseline{};
+    mutable std::mutex perf_mutex;
     std::atomic<std::uint64_t> direct_queue_wait_on_copy_count{0};
     std::atomic<std::uint64_t> copy_queue_wait_on_direct_count{0};
     std::atomic<std::uint64_t> direct_committed_allocations{0};
     std::atomic<std::uint64_t> eviction_count{0};
     std::atomic<std::uint64_t> promotion_count{0};
+    std::atomic<std::size_t> streaming_texture_count{0};
+    std::atomic<std::size_t> streaming_evicted_count{0};
+    std::atomic<std::uint64_t> mip_reclaimed_bytes{0};
+    std::atomic<std::uint64_t> mip_promotion_count{0};
+    std::atomic<std::uint64_t> mip_clamped_blit_count{0};
+    std::atomic<std::uint64_t> streamed_mip_count{0};
+    std::atomic<std::uint64_t> streamed_bytes{0};
+    // Live mip-streaming textures, for budget-driven mip eviction. Device is externally serialized,
+    // so the pointers are stable for the duration of a trim call.
+    std::vector<Device::Texture2D::Resource*> streaming_resources;
+
+    void register_streaming_texture(Device::Texture2D::Resource* resource) {
+        const std::lock_guard lock(vram_mutex);
+        streaming_resources.push_back(resource);
+    }
+
+    void unregister_streaming_texture(Device::Texture2D::Resource* resource) {
+        const std::lock_guard lock(vram_mutex);
+        streaming_resources.erase(
+            std::remove(streaming_resources.begin(), streaming_resources.end(), resource),
+            streaming_resources.end());
+    }
 
     mutable std::mutex vram_mutex;
     HeapSuballocator suballocator;
@@ -532,13 +747,24 @@ struct Device::State {
     std::atomic<std::uint64_t> frame_index{1};
     std::atomic<std::uint64_t> budget_override{0};
 
-    std::vector<std::byte> pipeline_cache_storage;
-    ComPtr<ID3D12PipelineLibrary> pipeline_library;
-    bool has_initial_pipeline_library = false;
+    std::vector<std::byte> pipeline_cache_seed;
     bool blit_loaded_from_cache = false;
     ComPtr<ID3D12DescriptorHeap> clear_dsv_heap;
     std::unique_ptr<BlitPipeline> blits;
     std::unique_ptr<BlitTimestamps> blit_timestamps;
+    // Descriptor memory this backend owns and recycles. Texture SRVs are versioned per texture, so
+    // an unchanged binding is not rewritten and a changed resource is rebound before the draw.
+    std::unique_ptr<detail::DescriptorPool> descriptor_pool;
+    std::atomic<std::uint64_t> descriptor_updates{0};
+    std::atomic<std::uint64_t> descriptor_reuses{0};
+    std::atomic<std::uint64_t> descriptor_releases{0};
+    static constexpr std::uint32_t kInvalidDescriptor = 0xFFFFFFFFU;
+
+    [[nodiscard]] detail::DescriptorPool::Lease acquire_source_descriptor();
+    [[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE source_srv(Device::Texture2D::Resource& texture,
+                                                         ID3D12Resource* resource, UINT mip,
+                                                         DXGI_FORMAT format);
+    void release_texture_srv(Device::Texture2D::Resource& texture);
     // Keep both resources alive until completion, including on a failed wait.
     ComPtr<ID3D12Resource> pending_resource;
     ComPtr<ID3D12Resource> pending_copy_peer;
@@ -613,31 +839,32 @@ struct Device::State {
         check(staging_ring_resource->Map(0, &no_reads, &mapped), "Map persistent upload staging ring");
         staging_ring_mapped = static_cast<std::byte*>(mapped);
 
-        ComPtr<ID3D12Device1> device1;
-        if (SUCCEEDED(device.As(&device1))) {
-            if (initial_pipeline_cache.size() >= 64) {
-                pipeline_cache_storage.assign(initial_pipeline_cache.begin(), initial_pipeline_cache.end());
-                if (SUCCEEDED(device1->CreatePipelineLibrary(
-                        pipeline_cache_storage.data(), pipeline_cache_storage.size(),
-                        IID_PPV_ARGS(pipeline_library.GetAddressOf())))) {
-                    has_initial_pipeline_library = true;
-                } else {
-                    pipeline_cache_storage.clear();
-                }
-            }
-            if (!pipeline_library) {
-                (void)device1->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(pipeline_library.GetAddressOf()));
-            }
+        pipeline_cache_seed.assign(initial_pipeline_cache.begin(), initial_pipeline_cache.end());
+        if (device_options.enable_pipeline_cache && device_options.pipeline_cache_path.empty()) {
+            device_options.pipeline_cache_path = default_pipeline_cache_path("blit").string();
         }
+        descriptor_pool = std::make_unique<detail::DescriptorPool>(*device.Get(), 256U, 16U);
     }
 
     ~State() {
         if (!FAILED(device->GetDeviceRemovedReason())) {
             if (copy_sequence > 0 && copy_queue_fence && copy_queue_fence->GetCompletedValue() < copy_sequence) {
                 if (FAILED(copy_error)) {
-                    (void)copy_queue->Signal(copy_queue_fence.Get(), copy_sequence);
+                    if (FAILED(copy_queue->Signal(copy_queue_fence.Get(), copy_sequence)) &&
+                        SUCCEEDED(device->GetDeviceRemovedReason())) {
+                        ComPtr<ID3D12Device5> removable;
+                        if (SUCCEEDED(device.As(&removable))) {
+                            removable->RemoveDevice();
+                        } else {
+                            std::terminate(); // No fence or device removal can prove the resources safe to release.
+                        }
+                    }
                 }
-                (void)copy_queue_fence->SetEventOnCompletion(copy_sequence, nullptr);
+                if (FAILED(copy_queue_fence->SetEventOnCompletion(copy_sequence, nullptr)) &&
+                    copy_queue_fence->GetCompletedValue() < copy_sequence &&
+                    SUCCEEDED(device->GetDeviceRemovedReason())) {
+                    std::terminate();
+                }
             }
             if (sequence > 0 && fence && fence->GetCompletedValue() < sequence) {
                 if (FAILED(queue_error)) {
@@ -706,7 +933,11 @@ struct Device::State {
             std::remove_if(deferred_block_frees.begin(), deferred_block_frees.end(),
                            [&](const DeferredBlockFree& item) {
                                if (item.direct_fence <= dc && item.copy_fence <= cc) {
-                                   suballocator.free(item.block);
+                                   const auto freed = suballocator.free(item.block);
+                                   if (freed.chunk_became_empty) {
+                                       suballocator.set_chunk_quiescence(
+                                           freed.heap_index, sequence.load(), copy_sequence.load());
+                                   }
                                    return true;
                                }
                                return false;
@@ -714,21 +945,65 @@ struct Device::State {
             deferred_block_frees.end());
     }
 
+    // Returns empty chunks whose quiescence proof both queues have completed past. The proof is the
+    // last submitted sequence of each queue at the moment the chunk emptied, so it covers every
+    // submission that could reference the chunk rather than only the last resource placed in it.
+    std::size_t reclaim_empty_chunks_locked() {
+        if (!fence || !copy_queue_fence) {
+            return 0U;
+        }
+        const auto reclaimable = suballocator.reclaimable_chunks(
+            fence->GetCompletedValue(), copy_queue_fence->GetCompletedValue());
+        std::size_t released = 0U;
+        for (const auto heap_index : reclaimable) {
+            const auto bytes = suballocator.retire_chunk(heap_index);
+            if (bytes == 0ULL) {
+                continue;
+            }
+            if (heap_index < backing_heaps.size()) {
+                backing_heaps[heap_index].heap.Reset();
+                backing_heaps[heap_index].capacity = 0ULL;
+                backing_heaps[heap_index].resident = false;
+            }
+            residency.mark_heap_resident(heap_index, false);
+            ++released;
+        }
+        return released;
+    }
+
     // Destructor path: the submitting queue may still reference this resource, and an evicted
     // resource has to be resident again before the last reference is released.
+    // Bounded wait that also gives up when the device is removed, so a destructor can never block
+    // forever on a fence that will never be signalled.
+    bool wait_for_retirement(ID3D12Fence& retire_fence, UINT64 value, HANDLE event_handle) noexcept {
+        if (FAILED(retire_fence.SetEventOnCompletion(value, event_handle))) {
+            return false;
+        }
+        for (;;) {
+            const auto status = WaitForSingleObject(event_handle, 1000);
+            if (status == WAIT_OBJECT_0) {
+                return true;
+            }
+            if (status != WAIT_TIMEOUT || retire_fence.GetCompletedValue() >= value) {
+                return status == WAIT_TIMEOUT;
+            }
+            if (FAILED(device->GetDeviceRemovedReason())) {
+                return false;
+            }
+        }
+    }
+
     void retire_resource(std::uint64_t vram_id, UINT64 direct_fence, UINT64 copy_fence) noexcept {
         if (!device || FAILED(device->GetDeviceRemovedReason())) {
             return;
         }
         if (copy_fence != 0ULL && copy_queue_fence && copy_queue_fence->GetCompletedValue() < copy_fence &&
-            SUCCEEDED(copy_error) && copy_event.handle) {
-            (void)copy_queue_fence->SetEventOnCompletion(copy_fence, copy_event.handle);
-            (void)WaitForSingleObject(copy_event.handle, INFINITE);
+            SUCCEEDED(copy_error) && retire_copy_event.handle) {
+            (void)wait_for_retirement(*copy_queue_fence.Get(), copy_fence, retire_copy_event.handle);
         }
         if (direct_fence != 0ULL && fence && fence->GetCompletedValue() < direct_fence &&
-            SUCCEEDED(queue_error) && event.handle) {
-            (void)fence->SetEventOnCompletion(direct_fence, event.handle);
-            (void)WaitForSingleObject(event.handle, INFINITE);
+            SUCCEEDED(queue_error) && retire_event.handle) {
+            (void)wait_for_retirement(*fence.Get(), direct_fence, retire_event.handle);
         }
         if (vram_id == 0ULL) {
             return;
@@ -792,17 +1067,27 @@ struct Device::State {
         const std::lock_guard vlock(vram_mutex);
         out_vram_id = next_vram_id++;
         reclaim_deferred_blocks_locked();
+        (void)reclaim_empty_chunks_locked();
 
-        if (device_options.enable_heap_suballocation && alloc_info.SizeInBytes <= suballocator.default_chunk_bytes()) {
+        if (device_options.enable_heap_suballocation) {
             auto block = suballocator.try_allocate(kind, alloc_info.SizeInBytes, alignment);
             if (!block.has_value()) {
-                const UINT64 chunk_size = suballocator.default_chunk_bytes();
+                // Size-class ladder: a small allocation reserves a small chunk instead of a whole
+                // default chunk, while a request larger than the largest class gets a dedicated
+                // chunk rounded to the placement alignment. SizeInBytes must stay a multiple of
+                // that alignment, which suggest_chunk_bytes guarantees.
+                constexpr std::uint64_t placement_alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+                const std::uint64_t chunk_size =
+                    suballocator.suggest_chunk_bytes(alloc_info.SizeInBytes, alignment);
+                if (chunk_size == 0ULL) {
+                    throw std::overflow_error("VRAM heap chunk size overflows the 64-bit heap range");
+                }
                 D3D12_HEAP_DESC hd{};
                 hd.SizeInBytes = chunk_size;
                 hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
                 hd.Properties.CreationNodeMask = 1;
                 hd.Properties.VisibleNodeMask = 1;
-                hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+                hd.Alignment = placement_alignment;
                 hd.Flags = heap_flags_for(kind, heap_tier);
                 ComPtr<ID3D12Heap> heap;
                 check(device->CreateHeap(&hd, IID_PPV_ARGS(heap.GetAddressOf())), "CreateHeap for VRAM suballocation");
@@ -813,10 +1098,22 @@ struct Device::State {
             if (block.has_value()) {
                 out_block = *block;
                 ComPtr<ID3D12Resource> resource;
-                check(device->CreatePlacedResource(
-                          backing_heaps[block->heap_index].heap.Get(), block->offset, &desc,
-                          initial_state, clear_value, IID_PPV_ARGS(resource.GetAddressOf())),
-                      "CreatePlacedResource");
+                const auto placed = device->CreatePlacedResource(
+                    backing_heaps[block->heap_index].heap.Get(), block->offset, &desc,
+                    initial_state, clear_value, IID_PPV_ARGS(resource.GetAddressOf()));
+                if (FAILED(placed)) {
+                    // Partial allocation: return the range before reporting the failure, so a failed
+                    // placement cannot permanently consume heap space or leak the chunk. A chunk
+                    // that empties here has never been referenced by GPU work, and the snapshot
+                    // still covers everything submitted so far.
+                    const auto freed = suballocator.free(*block);
+                    if (freed.chunk_became_empty) {
+                        suballocator.set_chunk_quiescence(
+                            freed.heap_index, sequence.load(), copy_sequence.load());
+                    }
+                    out_block = {};
+                    check(placed, "CreatePlacedResource");
+                }
                 residency.register_resource(ResidencyEntry{
                     out_vram_id, block->heap_index, kind, alloc_info.SizeInBytes,
                     frame_index.load(), mip_levels, 0U, (kind == HeapKind::RtDsTextures), true});
@@ -840,16 +1137,25 @@ struct Device::State {
             return;
         }
         const std::lock_guard vlock(vram_mutex);
+        if (FAILED(copy_error)) {
+            copy_dep_fence = std::max(copy_dep_fence, copy_sequence.load());
+        }
         residency.unregister_resource(vram_id);
         standalone_pageables.erase(vram_id);
         if (block.is_valid()) {
             const auto dc = fence ? fence->GetCompletedValue() : 0ULL;
             const auto cc = copy_queue_fence ? copy_queue_fence->GetCompletedValue() : 0ULL;
             if (direct_dep_fence <= dc && copy_dep_fence <= cc) {
-                suballocator.free(block);
+                const auto freed = suballocator.free(block);
+                if (freed.chunk_became_empty) {
+                    suballocator.set_chunk_quiescence(
+                        freed.heap_index, sequence.load(), copy_sequence.load());
+                }
             } else {
                 deferred_block_frees.push_back(DeferredBlockFree{block, direct_dep_fence, copy_dep_fence});
             }
+            // Bound the deferred-free list: anything already complete goes back immediately.
+            reclaim_deferred_blocks_locked();
         }
     }
 
@@ -860,8 +1166,9 @@ struct Device::State {
         const std::lock_guard vlock(vram_mutex);
         residency.touch(vram_id, frame_index.load());
         if (block.is_valid()) {
-            if (!backing_heaps[block.heap_index].resident) {
-                ID3D12Pageable* pageables[] = {backing_heaps[block.heap_index].heap.Get()};
+            auto& backing = backing_heaps[block.heap_index];
+            if (!backing.resident && backing.heap) {
+                ID3D12Pageable* pageables[] = {backing.heap.Get()};
                 check(device->MakeResident(1, pageables), "MakeResident heap chunk");
                 backing_heaps[block.heap_index].resident = true;
                 suballocator.set_chunk_resident(block.heap_index, true);
@@ -939,6 +1246,7 @@ struct Device::State {
             }
         }
         if (pageables.empty()) {
+            (void)reclaim_empty_chunks_locked();
             return 0U;
         }
         check(device->Evict(static_cast<UINT>(pageables.size()), pageables.data()), "Evict cold VRAM");
@@ -953,6 +1261,7 @@ struct Device::State {
             residency.mark_resident(res_handle, false);
         }
         eviction_count += pageables.size();
+        (void)reclaim_empty_chunks_locked();
         return pageables.size();
     }
 
@@ -976,7 +1285,7 @@ struct Device::State {
         for (auto& slot : copy_slots) {
             if (slot.fence_value != 0 && slot.fence_value <= completed) {
                 slot.fallback_staging.Reset();
-                slot.target.Reset();
+                slot.targets.clear();
                 slot.fence_value = 0;
             }
         }
@@ -988,7 +1297,17 @@ struct Device::State {
         wait_copy_for_locked(copy_sequence);
     }
 
+    void wait_copy_fence(UINT64 value) {
+        if (value == 0ULL) {
+            return;
+        }
+        const std::lock_guard lock(copy_mutex);
+        check(copy_error, "D3D12 copy queue submission");
+        wait_copy_for_locked(value);
+    }
+
     void wait_for_copy_dependencies_locked(std::span<const UINT64> copy_fences) {
+        check(copy_error, "D3D12 copy queue submission");
         UINT64 max_needed = 0ULL;
         const UINT64 completed_cp = copy_queue_fence->GetCompletedValue();
         for (const UINT64 cf : copy_fences) {
@@ -1006,6 +1325,22 @@ struct Device::State {
     UINT64 submit_async_copy(const ComPtr<ID3D12Resource>& target, UINT64 direct_dep_fence,
                              std::size_t staging_bytes, std::size_t alignment, bool synchronous,
                              WriteFn write_fn, RecordFn record_fn) {
+        const std::array<ComPtr<ID3D12Resource>, 1> targets{target};
+        return submit_async_copy_batch(std::span<const ComPtr<ID3D12Resource>>(targets),
+                                       direct_dep_fence, staging_bytes, alignment, synchronous,
+                                       write_fn, record_fn);
+    }
+
+    /// One staging slice, one command list and one fence for a whole batch of copies. Every target
+    /// stays alive in the slot until the returned fence completes.
+    template <typename WriteFn, typename RecordFn>
+    UINT64 submit_async_copy_batch(std::span<const ComPtr<ID3D12Resource>> targets,
+                                   UINT64 direct_dep_fence, std::size_t staging_bytes,
+                                   std::size_t alignment, bool synchronous, WriteFn write_fn,
+                                   RecordFn record_fn) {
+        if (targets.empty()) {
+            throw std::invalid_argument("A copy batch needs at least one target resource");
+        }
         const std::lock_guard lock(copy_mutex);
         check(copy_error, "D3D12 copy queue submission");
         if (copy_sequence == std::numeric_limits<UINT64>::max() - 1) {
@@ -1015,66 +1350,97 @@ struct Device::State {
         UINT64 completed = copy_queue_fence->GetCompletedValue();
         staging_ring->retire(completed);
 
+        std::vector<ComPtr<ID3D12Resource>> retained(targets.begin(), targets.end());
         ComPtr<ID3D12Resource> fallback_staging;
         ID3D12Resource* staging_res = nullptr;
         std::size_t staging_offset = 0;
 
-        if (staging_bytes <= staging_ring->capacity()) {
-            std::optional<StagingAllocation> slice;
-            while (true) {
-                slice = staging_ring->try_reserve(staging_bytes, alignment, complete, completed);
-                if (slice.has_value()) {
-                    break;
-                }
-                const auto oldest = staging_ring->oldest_fence();
-                if (!oldest.has_value()) {
-                    break;
-                }
-                wait_copy_for_locked(*oldest);
-                completed = copy_queue_fence->GetCompletedValue();
-            }
-            if (slice.has_value()) {
-                write_fn(staging_ring_mapped + slice->offset);
-                staging_res = staging_ring_resource.Get();
-                staging_offset = slice->offset;
-            }
-        }
-
-        if (!staging_res) {
-            fallback_staging = allocate_buffer(staging_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-            ++staging_fallback_allocations;
-            const D3D12_RANGE no_reads{0, 0};
-            void* mapped = nullptr;
-            check(fallback_staging->Map(0, &no_reads, &mapped), "Map fallback upload buffer");
-            write_fn(static_cast<std::byte*>(mapped));
-            const D3D12_RANGE written{0, staging_bytes};
-            fallback_staging->Unmap(0, &written);
-            staging_res = fallback_staging.Get();
-            staging_offset = 0;
-        }
-
-        auto& slot = copy_slots[copy_slot_cursor++ % kCopySlots];
+        auto& slot = copy_slots[copy_slot_cursor % kCopySlots];
         if (slot.fence_value > copy_queue_fence->GetCompletedValue()) {
             wait_copy_for_locked(slot.fence_value);
         }
-        check(slot.allocator->Reset(), "Reset copy command allocator");
-        check(slot.commands->Reset(slot.allocator.Get(), nullptr), "Reset copy command list");
-        record_fn(slot.commands.Get(), staging_res, staging_offset);
-        check(slot.commands->Close(), "Close copy command list");
+        const auto failure = detail::take_copy_test_failure();
+        try {
+            if (staging_bytes <= staging_ring->capacity()) {
+                std::optional<StagingAllocation> slice;
+                while (true) {
+                    slice = staging_ring->try_reserve(staging_bytes, alignment, complete, completed);
+                    if (slice.has_value()) {
+                        break;
+                    }
+                    const auto oldest = staging_ring->oldest_fence();
+                    if (!oldest.has_value()) {
+                        break;
+                    }
+                    wait_copy_for_locked(*oldest);
+                    completed = copy_queue_fence->GetCompletedValue();
+                }
+                if (slice.has_value()) {
+                    write_fn(staging_ring_mapped + slice->offset);
+                    staging_res = staging_ring_resource.Get();
+                    staging_offset = slice->offset;
+                }
+            }
 
-        if (direct_dep_fence > fence->GetCompletedValue()) {
-            check(copy_queue->Wait(fence.Get(), direct_dep_fence), "Copy queue Wait on Direct fence");
-            ++copy_queue_wait_on_direct_count;
+            if (!staging_res) {
+                fallback_staging = allocate_buffer(staging_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                ++staging_fallback_allocations;
+                const D3D12_RANGE no_reads{0, 0};
+                void* mapped = nullptr;
+                check(fallback_staging->Map(0, &no_reads, &mapped), "Map fallback upload buffer");
+                const D3D12_RANGE written{0, staging_bytes};
+                try {
+                    write_fn(static_cast<std::byte*>(mapped));
+                } catch (...) {
+                    fallback_staging->Unmap(0, &written);
+                    throw;
+                }
+                fallback_staging->Unmap(0, &written);
+                staging_res = fallback_staging.Get();
+                staging_offset = 0;
+            }
+
+            check(slot.allocator->Reset(), "Reset copy command allocator");
+            if (slot.commands) {
+                check(slot.commands->Reset(slot.allocator.Get(), nullptr), "Reset copy command list");
+            } else {
+                check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, slot.allocator.Get(), nullptr,
+                                                IID_PPV_ARGS(slot.commands.GetAddressOf())),
+                      "Recreate copy command list");
+            }
+            try {
+                record_fn(slot.commands.Get(), staging_res, staging_offset);
+            } catch (...) {
+                if (FAILED(slot.commands->Close())) slot.commands.Reset();
+                throw;
+            }
+            const HRESULT closed = slot.commands->Close();
+            if (FAILED(closed)) slot.commands.Reset();
+            check(closed, "Close copy command list");
+
+            if (failure == detail::CopyTestFailure::BeforeExecute) {
+                check(E_FAIL, "Injected copy submission failure");
+            }
+            if (direct_dep_fence > fence->GetCompletedValue()) {
+                check(copy_queue->Wait(fence.Get(), direct_dep_fence), "Copy queue Wait on Direct fence");
+                ++copy_queue_wait_on_direct_count;
+            }
+        } catch (...) {
+            staging_ring->cancel_last(complete);
+            throw;
         }
+        slot.targets = std::move(retained);
+        slot.fallback_staging = std::move(fallback_staging);
+        slot.fence_value = complete;
+        ++copy_slot_cursor;
         ID3D12CommandList* cmd_lists[] = {slot.commands.Get()};
         copy_queue->ExecuteCommandLists(1, cmd_lists);
         copy_sequence = complete;
-        copy_error = copy_queue->Signal(copy_queue_fence.Get(), complete);
+        copy_error = failure == detail::CopyTestFailure::Signal ? E_FAIL :
+            copy_queue->Signal(copy_queue_fence.Get(), complete);
         check(copy_error, "Signal D3D12 copy fence");
         ++copy_queue_submissions;
-        slot.fence_value = complete;
-        slot.target = target;
-        slot.fallback_staging = std::move(fallback_staging);
+        uploaded_bytes.fetch_add(staging_bytes);
         if (synchronous) {
             wait_copy_for_locked(complete);
         }
@@ -1162,12 +1528,18 @@ struct Device::State {
 
     void ensure_blits_locked() {
         if (!blits) {
+            BlitPipeline::CacheConfig cache;
+            cache.path = device_options.pipeline_cache_path;
+            cache.initial_blob = {pipeline_cache_seed.data(), pipeline_cache_seed.size()};
+            cache.adapter_vendor_id = adapter_info.vendor_id;
+            cache.adapter_device_id = adapter_info.device_id;
+            cache.adapter_subsystem_id = adapter_info.subsystem_id;
+            cache.enabled = device_options.enable_pipeline_cache;
             blits = std::make_unique<BlitPipeline>(
                 *device.Get(),
                 allocate_buffer(BlitPipeline::upload_capacity, D3D12_HEAP_TYPE_UPLOAD,
                                 D3D12_RESOURCE_STATE_GENERIC_READ),
-                pipeline_library.Get(),
-                has_initial_pipeline_library);
+                cache);
             blit_loaded_from_cache = blits->loaded_from_library;
         }
     }
@@ -1175,21 +1547,24 @@ struct Device::State {
     std::vector<std::byte> export_blit_pipeline_cache() {
         const std::lock_guard lock(queue_mutex);
         ensure_blits_locked();
-        if (!pipeline_library) {
-            return {};
-        }
-        const SIZE_T bytes = pipeline_library->GetSerializedSize();
-        if (bytes == 0) {
-            return {};
-        }
-        std::vector<std::byte> out(bytes);
-        check(pipeline_library->Serialize(out.data(), out.size()), "Serialize ID3D12PipelineLibrary");
-        return out;
+        return blits->export_cache();
     }
 
-    HRESULT blit(const ComPtr<ID3D12Resource>& source, const ComPtr<ID3D12Resource>& target, UINT width, UINT height,
-                 DXGI_FORMAT source_format, const BlitOptions& options, IDXGISwapChain3* swap_chain = nullptr,
-                 UINT sync_interval = 0,
+    PipelineCacheStats pipeline_cache_stats() {
+        const std::lock_guard lock(queue_mutex);
+        if (!blits) {
+            PipelineCacheStats stats;
+            stats.status = device_options.enable_pipeline_cache ? PipelineCacheStatus::Empty
+                                                                : PipelineCacheStatus::Disabled;
+            stats.path = device_options.pipeline_cache_path;
+            return stats;
+        }
+        return blits->cache_stats();
+    }
+
+    HRESULT blit(const ComPtr<ID3D12Resource>& source, const ComPtr<ID3D12Resource>& target,
+                 D3D12_CPU_DESCRIPTOR_HANDLE srv, UINT width, UINT height, const BlitOptions& options,
+                 IDXGISwapChain3* swap_chain = nullptr, UINT sync_interval = 0,
                  D3D12_RESOURCE_STATES source_before = D3D12_RESOURCE_STATE_COMMON,
                  D3D12_RESOURCE_STATES target_before = D3D12_RESOURCE_STATE_COMMON,
                  std::initializer_list<UINT64> copy_deps = {},
@@ -1205,7 +1580,7 @@ struct Device::State {
             throw std::logic_error("Blit constant ring still full after a descriptor slot retired");
         }
         try {
-            blits->record(*device.Get(), index, source.Get(), target.Get(), width, height, source_format, options,
+            blits->record(*device.Get(), index, srv, source.Get(), target.Get(), width, height, options,
                           *allocation, blit_timestamps.get(), source_before, target_before);
             const std::array resources{source.Get(), target.Get()};
             blits->descriptors.commit(complete, resources);
@@ -1225,7 +1600,7 @@ struct Device::State {
 
     std::uint64_t current_fence() const {
         const std::lock_guard lock(queue_mutex);
-        return sequence;
+        return sequence.load();
     }
 
     std::uint64_t completed_fence() const {
@@ -1236,7 +1611,7 @@ struct Device::State {
     void wait_fence(std::uint64_t value) {
         const std::lock_guard lock(queue_mutex);
         check(queue_error, "D3D12 queue submission");
-        wait_for(std::min(value, sequence));
+        wait_for(std::min(value, sequence.load()));
     }
 
     void submit_barriers(const std::vector<D3D12_RESOURCE_BARRIER>& barriers,
@@ -1263,7 +1638,7 @@ struct Device::State {
         wait_copy_idle();
         const std::lock_guard lock(queue_mutex);
         check(queue_error, "D3D12 queue submission");
-        wait_for(sequence);
+        wait_for(sequence.load());
     }
 
     void enable_blit_gpu_timing() {
@@ -1440,26 +1815,167 @@ struct Device::Buffer::Resource {
 };
 
 struct Device::Texture2D::Resource {
+    struct MipTarget {
+        ID3D12Resource* resource = nullptr;
+        UINT subresource = 0;
+        std::uint64_t vram_id = 0;
+        const SuballocationBlock* block = nullptr;
+    };
+
     std::shared_ptr<State> owner;
-    ComPtr<ID3D12Resource> texture;
+    ComPtr<ID3D12Resource> texture;  // mips [0, head_mips)
+    ComPtr<ID3D12Resource> tail;     // mips [head_mips, total_mips), always resident
     mutable std::vector<TextureSubresource> mips;
+    // 1 once a write defines the whole mip. Eviction or reallocation clears it.
+    mutable std::vector<std::uint8_t> mip_valid;
     TextureUsage usage{};
     TextureFormat format{};
+    D3D12_RESOURCE_DESC desc{};
     SuballocationBlock block{};
+    SuballocationBlock tail_block{};
     std::uint64_t vram_id = 0;
+    std::uint64_t tail_vram_id = 0;
+    std::uint64_t head_bytes = 0;
+    std::uint64_t tail_bytes = 0;
+    UINT head_mips = 0;
+    UINT total_mips = 0;
+    bool head_resident = true;
+    bool pinned = false;
     mutable UINT64 pending_copy_fence = 0;
     mutable UINT64 last_direct_fence = 0;
+    // Bumped whenever the bytes behind mip 0 change (evict/promote), so a cached descriptor is
+    // rewritten instead of sampling a freed or recycled resource.
+    std::uint64_t descriptor_epoch = 1ULL;
+    mutable std::uint32_t srv_page = 0;
+    mutable std::uint32_t srv_index = 0xFFFFFFFFU;
+    mutable std::uint32_t srv_generation = 0;
+    mutable std::uint64_t srv_epoch = 0ULL;
+    mutable UINT srv_mip = 0xFFFFFFFFU;
+    mutable DXGI_FORMAT srv_format = DXGI_FORMAT_UNKNOWN;
+    mutable ID3D12Resource* srv_resource = nullptr;
+
+    [[nodiscard]] bool streams_mips() const noexcept { return tail != nullptr; }
+
+    [[nodiscard]] bool mip_in_tail(UINT mip) const noexcept { return streams_mips() && mip >= head_mips; }
+
+    [[nodiscard]] bool mip_evicted(UINT mip) const noexcept {
+        return streams_mips() && !head_resident && mip < head_mips;
+    }
+
+    [[nodiscard]] MipTarget target_for(UINT mip) const noexcept {
+        if (mip_in_tail(mip)) {
+            return {tail.Get(), static_cast<UINT>(mip - head_mips), tail_vram_id, &tail_block};
+        }
+        return {texture.Get(), mip, vram_id, &block};
+    }
+
+    void require_resident_mip(UINT mip) const;
 
     ~Resource() {
         if (owner) {
+            owner->release_texture_srv(*this);
+        }
+        const bool split = streams_mips();
+        if (owner && vram_id != 0ULL) {
             owner->retire_resource(vram_id, last_direct_fence, pending_copy_fence);
         }
+        if (owner && tail_vram_id != 0ULL) {
+            owner->retire_resource(tail_vram_id, last_direct_fence, pending_copy_fence);
+        }
         texture.Reset();
+        tail.Reset();
         if (owner) {
-            owner->release_vram_allocation(vram_id, block, last_direct_fence, pending_copy_fence);
+            if (vram_id != 0ULL) {
+                owner->release_vram_allocation(vram_id, block, last_direct_fence, pending_copy_fence);
+            }
+            if (tail_vram_id != 0ULL) {
+                owner->release_vram_allocation(tail_vram_id, tail_block, last_direct_fence,
+                                               pending_copy_fence);
+            }
+        }
+        if (owner && split) {
+            owner->unregister_streaming_texture(this);
+            owner->streaming_texture_count.fetch_sub(1ULL);
+            if (!head_resident) {
+                owner->streaming_evicted_count.fetch_sub(1ULL);
+            }
         }
     }
 };
+
+void Device::Texture2D::Resource::require_resident_mip(UINT mip) const {
+    if (mip >= mips.size()) {
+        throw std::out_of_range("Texture mip index exceeds the texture mip chain");
+    }
+    if (mip_evicted(mip)) {
+        throw std::logic_error(
+            "Texture mip is evicted: call promote_texture_mips and re-upload the high-resolution mips");
+    }
+}
+
+detail::DescriptorPool::Lease Device::State::acquire_source_descriptor() {
+    const UINT64 completed = fence ? fence->GetCompletedValue() : 0ULL;
+    if (const auto lease = descriptor_pool->try_acquire(1U, completed)) {
+        return *lease;
+    }
+    // Nothing was recyclable: drain the direct queue, which also proves no recorded draw still
+    // reads a released descriptor, then retry once before reporting exhaustion.
+    wait_idle();
+    if (const auto lease = descriptor_pool->try_acquire(1U, fence->GetCompletedValue())) {
+        return *lease;
+    }
+    throw std::logic_error(
+        "Descriptor pool exhausted after draining the queue; raise the pool capacity or release textures");
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE Device::State::source_srv(Device::Texture2D::Resource& texture,
+                                                     ID3D12Resource* resource, UINT mip,
+                                                     DXGI_FORMAT format) {
+    if (!resource) {
+        throw std::logic_error("Descriptor source resource is null");
+    }
+    const detail::DescriptorPool::Lease cached{texture.srv_page, texture.srv_index, 1U,
+                                               texture.srv_generation};
+    if (texture.srv_index != kInvalidDescriptor && texture.srv_epoch == texture.descriptor_epoch &&
+        texture.srv_mip == mip && texture.srv_format == format && texture.srv_resource == resource) {
+        descriptor_reuses.fetch_add(1ULL);
+        return descriptor_pool->cpu(cached);
+    }
+    if (texture.srv_index == kInvalidDescriptor) {
+        const auto lease = acquire_source_descriptor();
+        texture.srv_page = lease.page;
+        texture.srv_index = lease.index;
+        texture.srv_generation = lease.generation;
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+    view.Format = format;
+    view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    view.Texture2D.MostDetailedMip = mip;
+    view.Texture2D.MipLevels = 1;
+    const detail::DescriptorPool::Lease lease{texture.srv_page, texture.srv_index, 1U,
+                                              texture.srv_generation};
+    device->CreateShaderResourceView(resource, &view, descriptor_pool->cpu(lease));
+    texture.srv_epoch = texture.descriptor_epoch;
+    texture.srv_mip = mip;
+    texture.srv_format = format;
+    texture.srv_resource = resource;
+    descriptor_updates.fetch_add(1ULL);
+    return descriptor_pool->cpu(lease);
+}
+
+void Device::State::release_texture_srv(Device::Texture2D::Resource& texture) {
+    if (!descriptor_pool || texture.srv_index == kInvalidDescriptor) {
+        return;
+    }
+    descriptor_pool->release(
+        {texture.srv_page, texture.srv_index, 1U, texture.srv_generation},
+        texture.last_direct_fence);
+    texture.srv_index = kInvalidDescriptor;
+    texture.srv_generation = 0U;
+    texture.srv_resource = nullptr;
+    descriptor_releases.fetch_add(1ULL);
+}
 
 struct Device::WindowSurface::Resource {
     std::shared_ptr<State> owner;
@@ -1468,6 +1984,33 @@ struct Device::WindowSurface::Resource {
     DWORD thread;
     std::uint32_t width;
     std::uint32_t height;
+};
+
+struct Device::MappedBuffer::Resource {
+    std::shared_ptr<State> owner;
+    ComPtr<ID3D12Resource> resource;
+    std::size_t size = 0;
+    bool upload = true;
+    std::byte* mapped = nullptr;
+    mutable std::mutex mutex;
+    mutable project6::memory::DirtyRegionTracker dirty;
+    mutable std::uint64_t flush_generation = 0;
+
+    ~Resource() {
+        if (!resource) {
+            return;
+        }
+        // A persistent map must be released before the resource; UPLOAD mappings declare that the
+        // CPU wrote the whole buffer, READBACK mappings declare that the CPU wrote nothing.
+        if (!upload) {
+            const D3D12_RANGE no_writes{0, 0};
+            (void)resource->Unmap(0, &no_writes);
+        } else {
+            (void)resource->Unmap(0, nullptr);
+        }
+        mapped = nullptr;
+        resource.Reset();
+    }
 };
 
 Device::Buffer::Buffer(std::unique_ptr<Resource> resource) : resource_(std::move(resource)) {}
@@ -1484,10 +2027,113 @@ Device::Texture2D::Texture2D(Texture2D&&) noexcept = default;
 Device::Texture2D& Device::Texture2D::operator=(Texture2D&&) noexcept = default;
 Device::Texture2D::~Texture2D() = default;
 
+std::uint32_t Device::Texture2D::mip_levels() const noexcept {
+    return resource_ ? resource_->total_mips : 0U;
+}
+
+std::uint32_t Device::Texture2D::resident_mip_count() const noexcept {
+    return resource_ && resource_->head_resident ? resource_->head_mips : 0U;
+}
+
+bool Device::Texture2D::high_mips_resident() const noexcept {
+    return resource_ ? resource_->head_resident : false;
+}
+
+std::uint64_t Device::Texture2D::high_mip_bytes() const noexcept {
+    return resource_ && resource_->head_resident ? resource_->head_bytes : 0ULL;
+}
+
 Device::WindowSurface::WindowSurface(std::unique_ptr<Resource> resource) : resource_(std::move(resource)) {}
 Device::WindowSurface::WindowSurface(WindowSurface&&) noexcept = default;
 Device::WindowSurface& Device::WindowSurface::operator=(WindowSurface&&) noexcept = default;
 Device::WindowSurface::~WindowSurface() = default;
+
+Device::MappedBuffer::MappedBuffer(std::unique_ptr<Resource> resource) : resource_(std::move(resource)) {}
+Device::MappedBuffer::MappedBuffer(MappedBuffer&&) noexcept = default;
+Device::MappedBuffer& Device::MappedBuffer::operator=(MappedBuffer&&) noexcept = default;
+Device::MappedBuffer::~MappedBuffer() = default;
+
+std::size_t Device::MappedBuffer::size() const noexcept {
+    return resource_ ? resource_->size : 0U;
+}
+
+std::byte* Device::MappedBuffer::data() const noexcept {
+    return resource_ ? resource_->mapped : nullptr;
+}
+
+std::span<std::byte> Device::MappedBuffer::bytes() const noexcept {
+    return {data(), size()};
+}
+
+bool Device::MappedBuffer::persistent_upload() const noexcept {
+    return resource_ != nullptr && resource_->upload;
+}
+
+void Device::MappedBuffer::mark_dirty(std::size_t offset, std::size_t bytes) const {
+    if (!resource_) {
+        throw std::logic_error("MappedBuffer is empty");
+    }
+    if (!resource_->upload) {
+        throw std::logic_error("A readback mapping has no CPU writes to track");
+    }
+    const std::lock_guard lock(resource_->mutex);
+    resource_->dirty.mark(offset, bytes, resource_->size);
+}
+
+void Device::MappedBuffer::mark_all_dirty() const {
+    if (!resource_) {
+        throw std::logic_error("MappedBuffer is empty");
+    }
+    if (!resource_->upload) {
+        throw std::logic_error("A readback mapping has no CPU writes to track");
+    }
+    const std::lock_guard lock(resource_->mutex);
+    resource_->dirty.mark_all(resource_->size);
+}
+
+std::size_t Device::MappedBuffer::pending_dirty_bytes() const noexcept {
+    if (!resource_) {
+        return 0U;
+    }
+    const std::lock_guard lock(resource_->mutex);
+    return resource_->dirty.dirty_bytes();
+}
+
+std::size_t Device::MappedBuffer::lowest_dirty_offset() const noexcept {
+    if (!resource_) {
+        return 0U;
+    }
+    const std::lock_guard lock(resource_->mutex);
+    return resource_->dirty.lowest_offset();
+}
+
+std::size_t Device::MappedBuffer::highest_dirty_offset() const noexcept {
+    if (!resource_) {
+        return 0U;
+    }
+    const std::lock_guard lock(resource_->mutex);
+    return resource_->dirty.highest_offset();
+}
+
+std::uint64_t Device::MappedBuffer::flush() const {
+    if (!resource_) {
+        throw std::logic_error("MappedBuffer is empty");
+    }
+    const std::lock_guard lock(resource_->mutex);
+    if (!resource_->dirty.empty()) {
+        resource_->dirty.clear();
+        ++resource_->flush_generation;
+    }
+    return resource_->flush_generation;
+}
+
+std::uint64_t Device::MappedBuffer::flush_generation() const noexcept {
+    if (!resource_) {
+        return 0U;
+    }
+    const std::lock_guard lock(resource_->mutex);
+    return resource_->flush_generation;
+}
 
 Device::Device(Adapter adapter) : state_(std::make_shared<State>(adapter)) {}
 Device::Device(Adapter adapter, std::span<const std::byte> initial_pipeline_cache)
@@ -1498,6 +2144,10 @@ Device::~Device() = default;
 
 std::vector<std::byte> Device::export_blit_pipeline_cache() const {
     return state_->export_blit_pipeline_cache();
+}
+
+PipelineCacheStats Device::pipeline_cache_stats() const {
+    return state_->pipeline_cache_stats();
 }
 
 bool Device::used_cached_blit_pipeline() const noexcept {
@@ -1676,6 +2326,71 @@ std::vector<std::byte> Device::readback(const Buffer& source, std::size_t offset
     return result;
 }
 
+Device::MappedBuffer Device::create_mapped_upload_buffer(std::size_t bytes) const {
+    if (bytes == 0U) {
+        throw std::invalid_argument("A mapped upload buffer requires a nonzero size");
+    }
+    auto resource = std::make_unique<MappedBuffer::Resource>();
+    resource->owner = state_;
+    resource->size = bytes;
+    resource->upload = true;
+    resource->resource = state_->allocate_buffer(
+        bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    const D3D12_RANGE no_reads{0, 0};
+    void* mapped = nullptr;
+    check(resource->resource->Map(0, &no_reads, &mapped), "Map persistent upload buffer");
+    resource->mapped = static_cast<std::byte*>(mapped);
+    return MappedBuffer(std::move(resource));
+}
+
+Device::MappedBuffer Device::create_mapped_readback_buffer(std::size_t bytes) const {
+    if (bytes == 0U) {
+        throw std::invalid_argument("A mapped readback buffer requires a nonzero size");
+    }
+    auto resource = std::make_unique<MappedBuffer::Resource>();
+    resource->owner = state_;
+    resource->size = bytes;
+    resource->upload = false;
+    resource->resource = state_->allocate_buffer(
+        bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    const D3D12_RANGE read{0, bytes};
+    void* mapped = nullptr;
+    check(resource->resource->Map(0, &read, &mapped), "Map persistent readback buffer");
+    resource->mapped = static_cast<std::byte*>(mapped);
+    return MappedBuffer(std::move(resource));
+}
+
+std::vector<std::byte> Device::readback(const MappedBuffer& source, std::size_t offset, std::size_t bytes) const {
+    if (!source.resource_ || source.resource_->owner != state_) {
+        throw std::invalid_argument("MappedBuffer does not belong to this RHI device");
+    }
+    const auto& resource = *source.resource_;
+    if (bytes == 0U || offset > resource.size || bytes > resource.size - offset) {
+        throw std::out_of_range("Mapped buffer read range is empty or out of bounds");
+    }
+    std::vector<std::byte> result(bytes);
+    if (!resource.upload) {
+        // READBACK memory is CPU-visible only after the copy that produced it retired.
+        state_->wait_idle();
+        const std::lock_guard lock(resource.mutex);
+        std::memcpy(result.data(), resource.mapped + offset, bytes);
+        return result;
+    }
+    // Copy what the GPU reads through the COPY queue into READBACK memory, then read that.
+    const auto staging = state_->allocate_buffer(
+        bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    state_->submit_transfer(resource.resource, staging, [&](ID3D12GraphicsCommandList* list) {
+        list->CopyBufferRegion(staging.Get(), 0, resource.resource.Get(), offset, bytes);
+    });
+    const D3D12_RANGE read{0, bytes};
+    void* mapped = nullptr;
+    check(staging->Map(0, &read, &mapped), "Map mapped-buffer readback staging");
+    std::memcpy(result.data(), mapped, bytes);
+    const D3D12_RANGE no_writes{0, 0};
+    staging->Unmap(0, &no_writes);
+    return result;
+}
+
 Device::Texture2D Device::create_rgba8_texture(
     std::uint32_t width, std::uint32_t height, TextureUsage usage) const {
     return create_texture2d(width, height, TextureFormat::Rgba8Unorm, usage);
@@ -1684,6 +2399,24 @@ Device::Texture2D Device::create_rgba8_texture(
 Device::Texture2D Device::create_texture2d(
     std::uint32_t width, std::uint32_t height, TextureFormat format, TextureUsage usage,
     std::uint32_t mip_levels) const {
+    return create_texture2d_impl(width, height, format, usage, mip_levels, mip_levels);
+}
+
+Device::Texture2D Device::create_streaming_texture2d(
+    std::uint32_t width, std::uint32_t height, TextureFormat format, std::uint32_t resident_mips,
+    std::uint32_t mip_levels) const {
+    const auto max_mips = static_cast<std::uint32_t>(std::bit_width(std::max(width, height)));
+    const std::uint32_t total = mip_levels == 0U ? max_mips : mip_levels;
+    if (resident_mips == 0U || resident_mips >= total) {
+        throw std::invalid_argument(
+            "A streaming texture needs at least one resident mip and a non-empty mip tail");
+    }
+    return create_texture2d_impl(width, height, format, TextureUsage::Sampled, total, resident_mips);
+}
+
+Device::Texture2D Device::create_texture2d_impl(
+    std::uint32_t width, std::uint32_t height, TextureFormat format, TextureUsage usage,
+    std::uint32_t mip_levels, std::uint32_t head_mips) const {
     constexpr auto max_dimension = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
     if (width == 0 || height == 0 || width > max_dimension || height > max_dimension) {
         throw std::invalid_argument("Texture dimensions exceed the D3D12 limits");
@@ -1691,6 +2424,9 @@ Device::Texture2D Device::create_texture2d(
     const auto max_mips = static_cast<std::uint32_t>(std::bit_width(std::max(width, height)));
     if (mip_levels == 0 || mip_levels > max_mips) {
         throw std::invalid_argument("Texture mip count must fit its base extent");
+    }
+    if (head_mips == 0U || head_mips > mip_levels) {
+        throw std::invalid_argument("A texture needs at least one mip in its high-resolution resource");
     }
     const auto format_info = describe_texture_format(format);
     const auto block = format_info.block_extent;
@@ -1722,6 +2458,7 @@ Device::Texture2D Device::create_texture2d(
 
     auto resource = std::make_unique<Texture2D::Resource>();
     resource->mips.resize(mip_levels);
+    resource->mip_valid.assign(mip_levels, 0U);
     for (UINT mip = 0; mip < mip_levels; ++mip) {
         auto& layout = resource->mips[mip];
         layout.width = std::max(1u, width >> mip);
@@ -1750,12 +2487,32 @@ Device::Texture2D Device::create_texture2d(
         clear_ptr = &depth_clear;
     }
     const HeapKind kind = (usage == TextureUsage::Sampled) ? HeapKind::NonRtDsTextures : HeapKind::RtDsTextures;
-    std::uint64_t allocated_bytes = 0;
+    resource->desc = desc;
+    resource->total_mips = mip_levels;
+    resource->head_mips = head_mips;
+    D3D12_RESOURCE_DESC head_desc = desc;
+    head_desc.MipLevels = static_cast<UINT16>(head_mips);
     resource->texture = state_->allocate_managed(
-        desc, kind, D3D12_RESOURCE_STATE_COMMON, clear_ptr, mip_levels,
-        resource->block, resource->vram_id, allocated_bytes);
+        head_desc, kind, D3D12_RESOURCE_STATE_COMMON, clear_ptr, head_mips,
+        resource->block, resource->vram_id, resource->head_bytes);
     if (resource->block.is_valid() && usage != TextureUsage::Sampled) {
         state_->initialize_placed_texture(resource->texture, usage == TextureUsage::DepthStencil);
+    }
+    if (head_mips < mip_levels) {
+        D3D12_RESOURCE_DESC tail_desc = desc;
+        tail_desc.Width = std::max(1u, width >> head_mips);
+        tail_desc.Height = std::max(1u, height >> head_mips);
+        tail_desc.MipLevels = static_cast<UINT16>(mip_levels - head_mips);
+        std::uint64_t tail_bytes = 0;
+        resource->tail = state_->allocate_managed(
+            tail_desc, kind, D3D12_RESOURCE_STATE_COMMON, nullptr, mip_levels - head_mips,
+            resource->tail_block, resource->tail_vram_id, tail_bytes);
+        resource->tail_bytes = tail_bytes;
+        // The tail is the reason the texture stays sampleable while the high mips are gone, so it is
+        // never a trim candidate.
+        state_->residency.set_pinned(resource->tail_vram_id, true);
+        ++state_->streaming_texture_count;
+        state_->register_streaming_texture(resource.get());
     }
     resource->usage = usage;
     resource->format = format;
@@ -1807,19 +2564,23 @@ void Device::upload_texture(const Texture2D::Resource& texture, const LinearRgba
     upload_texture_rows(texture, pixels.row(0).data(), pixels.row_pitch(), synchronous, 0);
 }
 
-void Device::upload_texture_rows(const Texture2D::Resource& texture, const std::byte* pixels,
-                                 std::size_t source_pitch, bool synchronous, std::uint32_t mip) const {
-    state_->ensure_resident(texture.vram_id, texture.block);
+std::uint64_t Device::upload_texture_rows(const Texture2D::Resource& texture, const std::byte* pixels,
+                                          std::size_t source_pitch, bool synchronous,
+                                          std::uint32_t mip) const {
+    texture.require_resident_mip(mip);
+    const auto target = texture.target_for(mip);
+    state_->ensure_resident(target.vram_id, *target.block);
     auto& layout = texture.mips[mip];
     if (layout.current_state != D3D12_RESOURCE_STATE_COMMON) {
         state_->submit_barriers(
-            {transition(texture.texture.Get(), layout.current_state, D3D12_RESOURCE_STATE_COMMON, mip)},
+            {transition(target.resource, layout.current_state, D3D12_RESOURCE_STATE_COMMON,
+                        target.subresource)},
             std::span<const UINT64>(&texture.pending_copy_fence, 1U));
         texture.pending_copy_fence = 0;
         layout.current_state = D3D12_RESOURCE_STATE_COMMON;
     }
     const UINT64 copy_done = state_->submit_async_copy(
-        texture.texture, texture.last_direct_fence, layout.staging_bytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
+        target.resource, texture.last_direct_fence, layout.staging_bytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
         synchronous,
         [&](std::byte* mapped) {
             auto* rows = mapped + static_cast<std::size_t>(layout.footprint.Offset);
@@ -1830,9 +2591,9 @@ void Device::upload_texture_rows(const Texture2D::Resource& texture, const std::
         },
         [&](ID3D12GraphicsCommandList* list, ID3D12Resource* staging, std::size_t staging_offset) {
             D3D12_TEXTURE_COPY_LOCATION image{};
-            image.pResource = texture.texture.Get();
+            image.pResource = target.resource;
             image.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            image.SubresourceIndex = mip;
+            image.SubresourceIndex = target.subresource;
             D3D12_TEXTURE_COPY_LOCATION linear{};
             linear.pResource = staging;
             linear.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -1841,15 +2602,23 @@ void Device::upload_texture_rows(const Texture2D::Resource& texture, const std::
             list->CopyTextureRegion(&image, 0, 0, 0, &linear, nullptr);
         });
     texture.pending_copy_fence = synchronous ? 0ULL : copy_done;
+    texture.mip_valid[mip] = 1U;
+    return synchronous ? 0ULL : copy_done;
 }
 
 std::vector<std::byte> Device::readback(const Texture2D& source, std::uint32_t mip) const {
     const auto& texture = check_texture(source);
-    state_->ensure_resident(texture.vram_id, texture.block);
+    texture.require_resident_mip(mip);
+    if (texture.streams_mips() && !texture.mip_valid[mip]) {
+        throw std::logic_error("Readback requires an initialized streaming mip");
+    }
+    const auto target = texture.target_for(mip);
+    state_->ensure_resident(target.vram_id, *target.block);
     auto& layout = texture.mips.at(mip);
     if (layout.current_state != D3D12_RESOURCE_STATE_COMMON) {
         state_->submit_barriers(
-            {transition(texture.texture.Get(), layout.current_state, D3D12_RESOURCE_STATE_COMMON, mip)},
+            {transition(target.resource, layout.current_state, D3D12_RESOURCE_STATE_COMMON,
+                        target.subresource)},
             std::span<const UINT64>(&texture.pending_copy_fence, 1U));
         texture.pending_copy_fence = 0;
         layout.current_state = D3D12_RESOURCE_STATE_COMMON;
@@ -1858,7 +2627,8 @@ std::vector<std::byte> Device::readback(const Texture2D& source, std::uint32_t m
     const auto staging = state_->allocate_buffer(
         layout.staging_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
     UINT64 df = 0;
-    state_->copy_texture(texture.texture, staging, mip, layout.footprint, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    state_->copy_texture(target.resource, staging, target.subresource, layout.footprint,
+                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                          CopyCompletion::Completed, {texture.pending_copy_fence}, &df);
     texture.pending_copy_fence = 0;
     texture.last_direct_fence = df;
@@ -1881,8 +2651,15 @@ void Device::copy_texture_region(const Texture2D& source, TextureRegion2D region
                                  std::uint32_t destination_mip) const {
     const auto& input = check_texture(source);
     const auto& output = check_texture(destination);
-    state_->ensure_resident(input.vram_id, input.block);
-    state_->ensure_resident(output.vram_id, output.block);
+    input.require_resident_mip(source_mip);
+    output.require_resident_mip(destination_mip);
+    if (input.streams_mips() && !input.mip_valid[source_mip]) {
+        throw std::logic_error("Texture copy requires an initialized streaming source mip");
+    }
+    const auto input_target = input.target_for(source_mip);
+    const auto output_target = output.target_for(destination_mip);
+    state_->ensure_resident(input_target.vram_id, *input_target.block);
+    state_->ensure_resident(output_target.vram_id, *output_target.block);
     if ((&input == &output && source_mip == destination_mip) || input.format != output.format) {
         throw std::invalid_argument("Texture region copy requires distinct subresources of the same format");
     }
@@ -1892,10 +2669,12 @@ void Device::copy_texture_region(const Texture2D& source, TextureRegion2D region
         to.current_state != D3D12_RESOURCE_STATE_COMMON) {
         std::vector<D3D12_RESOURCE_BARRIER> norm;
         if (from.current_state != D3D12_RESOURCE_STATE_COMMON) {
-            norm.push_back(transition(input.texture.Get(), from.current_state, D3D12_RESOURCE_STATE_COMMON, source_mip));
+            norm.push_back(transition(input_target.resource, from.current_state,
+                                      D3D12_RESOURCE_STATE_COMMON, input_target.subresource));
         }
         if (to.current_state != D3D12_RESOURCE_STATE_COMMON) {
-            norm.push_back(transition(output.texture.Get(), to.current_state, D3D12_RESOURCE_STATE_COMMON, destination_mip));
+            norm.push_back(transition(output_target.resource, to.current_state,
+                                      D3D12_RESOURCE_STATE_COMMON, output_target.subresource));
         }
         const std::array deps{input.pending_copy_fence, output.pending_copy_fence};
         state_->submit_barriers(norm, deps);
@@ -1915,21 +2694,36 @@ void Device::copy_texture_region(const Texture2D& source, TextureRegion2D region
         throw std::invalid_argument("BC1 copy coordinates and extents must be block aligned");
     }
     UINT64 df = 0;
-    state_->copy_texture_region(input.texture, source_mip, region, output.texture, destination_mip,
+    state_->copy_texture_region(input_target.resource, input_target.subresource, region,
+                                output_target.resource, output_target.subresource,
                                 destination_x, destination_y,
                                 {input.pending_copy_fence, output.pending_copy_fence}, &df);
     input.pending_copy_fence = 0;
     output.pending_copy_fence = 0;
     input.last_direct_fence = df;
     output.last_direct_fence = df;
+    if (destination_x == 0 && destination_y == 0 &&
+        region.width == blocks_for(to.width, block) * block &&
+        region.height == blocks_for(to.height, block) * block) {
+        output.mip_valid[destination_mip] = input.mip_valid[source_mip];
+    } else if (!input.mip_valid[source_mip]) {
+        output.mip_valid[destination_mip] = 0;
+    }
 }
 
 void Device::copy_reinterpret(const Texture2D& source, const Texture2D& destination,
                               std::uint32_t source_mip, std::uint32_t destination_mip) const {
     const auto& input = check_texture(source);
     const auto& output = check_texture(destination);
-    state_->ensure_resident(input.vram_id, input.block);
-    state_->ensure_resident(output.vram_id, output.block);
+    input.require_resident_mip(source_mip);
+    output.require_resident_mip(destination_mip);
+    if (input.streams_mips() && !input.mip_valid[source_mip]) {
+        throw std::logic_error("Reinterpret copy requires an initialized streaming source mip");
+    }
+    const auto input_target = input.target_for(source_mip);
+    const auto output_target = output.target_for(destination_mip);
+    state_->ensure_resident(input_target.vram_id, *input_target.block);
+    state_->ensure_resident(output_target.vram_id, *output_target.block);
     if (&input == &output && source_mip == destination_mip) {
         throw std::invalid_argument("Reinterpret copy requires distinct subresources");
     }
@@ -1939,10 +2733,12 @@ void Device::copy_reinterpret(const Texture2D& source, const Texture2D& destinat
         to.current_state != D3D12_RESOURCE_STATE_COMMON) {
         std::vector<D3D12_RESOURCE_BARRIER> norm;
         if (from.current_state != D3D12_RESOURCE_STATE_COMMON) {
-            norm.push_back(transition(input.texture.Get(), from.current_state, D3D12_RESOURCE_STATE_COMMON, source_mip));
+            norm.push_back(transition(input_target.resource, from.current_state,
+                                      D3D12_RESOURCE_STATE_COMMON, input_target.subresource));
         }
         if (to.current_state != D3D12_RESOURCE_STATE_COMMON) {
-            norm.push_back(transition(output.texture.Get(), to.current_state, D3D12_RESOURCE_STATE_COMMON, destination_mip));
+            norm.push_back(transition(output_target.resource, to.current_state,
+                                      D3D12_RESOURCE_STATE_COMMON, output_target.subresource));
         }
         const std::array deps{input.pending_copy_fence, output.pending_copy_fence};
         state_->submit_barriers(norm, deps);
@@ -1961,30 +2757,36 @@ void Device::copy_reinterpret(const Texture2D& source, const Texture2D& destinat
     }
     const std::size_t staging_bytes = std::max(from.staging_bytes, to.staging_bytes);
     UINT64 df = 0;
-    state_->copy_reinterpret(input.texture, source_mip, from.footprint,
-                             output.texture, destination_mip, to.footprint, staging_bytes,
+    state_->copy_reinterpret(input_target.resource, input_target.subresource, from.footprint,
+                             output_target.resource, output_target.subresource, to.footprint,
+                             staging_bytes,
                              {input.pending_copy_fence, output.pending_copy_fence}, &df);
     input.pending_copy_fence = 0;
     output.pending_copy_fence = 0;
     input.last_direct_fence = df;
     output.last_direct_fence = df;
+    output.mip_valid[destination_mip] = input.mip_valid[source_mip];
 }
 
 void Device::clear_depth(const Texture2D& depth_target, float depth) const {
     const auto& target = check_texture(depth_target);
-    state_->ensure_resident(target.vram_id, target.block);
+    target.require_resident_mip(0);
+    const auto target_location = target.target_for(0);
+    state_->ensure_resident(target_location.vram_id, *target_location.block);
     if (target.usage != TextureUsage::DepthStencil || target.format != TextureFormat::D32Float) {
         throw std::invalid_argument("clear_depth requires a D32Float DepthStencil texture");
     }
     if (target.mips.front().current_state != D3D12_RESOURCE_STATE_COMMON) {
         state_->submit_barriers(
-            {transition(target.texture.Get(), target.mips.front().current_state, D3D12_RESOURCE_STATE_COMMON, 0)},
+            {transition(target_location.resource, target.mips.front().current_state,
+                        D3D12_RESOURCE_STATE_COMMON, target_location.subresource)},
             std::span<const UINT64>(&target.pending_copy_fence, 1U));
         target.pending_copy_fence = 0;
         target.mips.front().current_state = D3D12_RESOURCE_STATE_COMMON;
     }
     UINT64 df = 0;
-    state_->clear_depth(target.texture, depth, {target.pending_copy_fence}, &df);
+    state_->clear_depth(target_location.resource, depth, {target.pending_copy_fence}, &df);
+    target.mip_valid[0] = 1;
     target.pending_copy_fence = 0;
     target.last_direct_fence = df;
 }
@@ -1997,23 +2799,59 @@ void Device::blit(const Texture2D& source, const Texture2D& destination, const B
     if (!is_blit_source_format(input.format) || output.format != TextureFormat::Rgba8Unorm) {
         throw std::invalid_argument("Blit requires a supported color or BCn source and an RGBA8 UNORM destination");
     }
-    if (options.source_mip >= input.mips.size()) {
+    // An evicted streaming texture is sampled from its resident tail, never from a freed resource.
+    UINT source_mip = options.source_mip;
+    if (input.mips.size() <= source_mip) {
         throw std::invalid_argument("Blit source mip exceeds the texture mip chain");
     }
-    auto& from = input.mips[options.source_mip];
+    // Only a streaming texture can have genuinely lost mips; for a normal texture the residency
+    // controller's first-resident mip is advisory bookkeeping and the data is still intact.
+    if (input.streams_mips()) {
+        const std::uint32_t first_resident = texture_first_resident_mip(source);
+        if (source_mip < first_resident) {
+            source_mip = first_resident;
+            ++state_->mip_clamped_blit_count;
+        }
+        if (input.mips.size() <= source_mip) {
+            throw std::logic_error("Texture reports a first resident mip outside its chain");
+        }
+    }
+    // A promoted or never-uploaded mip has no defined content; sample the next mip that does
+    // instead of silently reading an uninitialized or freed resource.
+    if (input.streams_mips() && input.mip_valid[source_mip] == 0U) {
+        std::uint32_t next = source_mip;
+        while (next < input.mip_valid.size() && input.mip_valid[next] == 0U) {
+            ++next;
+        }
+        if (next == input.mip_valid.size()) {
+            throw std::logic_error("Blit has no initialized streaming source mip");
+        }
+        source_mip = next;
+        ++state_->mip_clamped_blit_count;
+    }
+    auto& from = input.mips[source_mip];
     auto& to = output.mips.front();
+    const auto source_location = input.target_for(source_mip);
+    BlitOptions blit_options = options;
+    blit_options.source_mip = source_location.subresource;
     if (&input == &output || output.usage != TextureUsage::RenderTarget ||
         from.width != to.width || from.height != to.height) {
         throw std::invalid_argument("Blit requires distinct, equally sized textures and a render target destination");
     }
+    auto& descriptor_owner = check_texture_mutable(source);
+    const auto source_srv = state_->source_srv(descriptor_owner, source_location.resource,
+                                               source_location.subresource,
+                                               from.footprint.Footprint.Format);
     UINT64 df = 0;
-    state_->blit(input.texture, output.texture, from.width, from.height, from.footprint.Footprint.Format, options,
-                 nullptr, 0, from.current_state, to.current_state,
+    state_->ensure_resident(source_location.vram_id, *source_location.block);
+    state_->blit(source_location.resource, output.texture, source_srv, from.width, from.height,
+                 blit_options, nullptr, 0, from.current_state, to.current_state,
                  {input.pending_copy_fence, output.pending_copy_fence}, &df);
     input.pending_copy_fence = 0;
     output.pending_copy_fence = 0;
     input.last_direct_fence = df;
     output.last_direct_fence = df;
+    output.mip_valid[0] = input.mip_valid[source_mip];
     from.current_state = D3D12_RESOURCE_STATE_COMMON;
     to.current_state = D3D12_RESOURCE_STATE_COMMON;
 }
@@ -2062,6 +2900,9 @@ PresentStatus Device::present(const WindowSurface& surface, const Texture2D& sou
     }
     const auto& input = check_texture(source);
     auto& base = input.mips.front();
+    if (input.streams_mips() && !input.mip_valid[0]) {
+        throw std::logic_error("Present requires an initialized streaming base mip");
+    }
     if (input.format != TextureFormat::Rgba8Unorm || base.width != output.width || base.height != output.height) {
         throw std::invalid_argument("Present requires an RGBA8 UNORM source matching the window surface");
     }
@@ -2069,10 +2910,16 @@ PresentStatus Device::present(const WindowSurface& surface, const Texture2D& sou
     ComPtr<ID3D12Resource> target;
     const auto index = output.swap_chain->GetCurrentBackBufferIndex();
     check(output.swap_chain->GetBuffer(index, IID_PPV_ARGS(target.GetAddressOf())), "Get current swap-chain buffer");
-    state_->ensure_resident(input.vram_id, input.block);
+    input.require_resident_mip(0);
+    const auto source_location = input.target_for(0);
+    state_->ensure_resident(source_location.vram_id, *source_location.block);
+    auto& descriptor_owner = check_texture_mutable(source);
+    const auto source_srv = state_->source_srv(descriptor_owner, source_location.resource,
+                                               source_location.subresource,
+                                               DXGI_FORMAT_R8G8B8A8_UNORM);
     UINT64 df = 0;
-    const auto status = state_->blit(input.texture, target, output.width, output.height,
-                                    DXGI_FORMAT_R8G8B8A8_UNORM, {}, output.swap_chain.Get(), sync_interval,
+    const auto status = state_->blit(source_location.resource, target, source_srv, output.width,
+                                    output.height, {}, output.swap_chain.Get(), sync_interval,
                                     base.current_state, D3D12_RESOURCE_STATE_COMMON,
                                     {input.pending_copy_fence}, &df);
     input.pending_copy_fence = 0;
@@ -2128,6 +2975,9 @@ void Device::transition_barriers(std::span<const TextureBarrier> textures,
         }
         const auto& tex = check_texture(*tb.texture);
         state_->ensure_resident(tex.vram_id, tex.block);
+        if (tex.tail_vram_id != 0ULL) {
+            state_->ensure_resident(tex.tail_vram_id, tex.tail_block);
+        }
         if (tex.pending_copy_fence > 0ULL) {
             copy_deps.push_back(tex.pending_copy_fence);
         }
@@ -2137,9 +2987,10 @@ void Device::transition_barriers(std::span<const TextureBarrier> textures,
              tex.usage != TextureUsage::DepthStencil)) {
             throw std::invalid_argument("Incompatible D3D12 resource state transition for texture usage");
         }
-        if (tb.mip == kAllMips) {
+                if (tb.mip == kAllMips) {
             bool all_same = true;
             const auto first_state = tex.mips.front().current_state;
+
             for (const auto& m : tex.mips) {
                 if (m.current_state != first_state) {
                     all_same = false;
@@ -2148,13 +2999,24 @@ void Device::transition_barriers(std::span<const TextureBarrier> textures,
             }
             if (all_same) {
                 if (first_state != after) {
-                    barriers.push_back(transition(tex.texture.Get(), first_state, after, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES));
+                    // A streaming texture spans two resources, so "all subresources" is one barrier each.
+                    if (tex.texture) {
+                        barriers.push_back(transition(tex.texture.Get(), first_state, after,
+                                                      D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES));
+                    }
+                    if (tex.tail) {
+                        barriers.push_back(transition(tex.tail.Get(), first_state, after,
+                                                      D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES));
+                    }
                     tex_updates.push_back({&tex, 0U, static_cast<UINT>(tex.mips.size()), after});
                 }
             } else {
                 for (UINT m = 0; m < tex.mips.size(); ++m) {
                     if (tex.mips[m].current_state != after) {
-                        barriers.push_back(transition(tex.texture.Get(), tex.mips[m].current_state, after, m));
+                        tex.require_resident_mip(m);
+                        const auto location = tex.target_for(m);
+                        barriers.push_back(transition(location.resource, tex.mips[m].current_state,
+                                                      after, location.subresource));
                         tex_updates.push_back({&tex, m, m + 1U, after});
                     }
                 }
@@ -2163,8 +3025,11 @@ void Device::transition_barriers(std::span<const TextureBarrier> textures,
             if (tb.mip >= tex.mips.size()) {
                 throw std::out_of_range("Texture barrier mip index out of range");
             }
+            tex.require_resident_mip(tb.mip);
             if (tex.mips[tb.mip].current_state != after) {
-                barriers.push_back(transition(tex.texture.Get(), tex.mips[tb.mip].current_state, after, tb.mip));
+                const auto location = tex.target_for(tb.mip);
+                barriers.push_back(transition(location.resource, tex.mips[tb.mip].current_state,
+                                              after, location.subresource));
                 tex_updates.push_back({&tex, tb.mip, tb.mip + 1U, after});
             }
         }
@@ -2218,13 +3083,271 @@ void Device::set_vram_budget_override(std::uint64_t bytes) const {
     state_->budget_override.store(bytes);
 }
 
+std::size_t Device::evict_streaming_mips_for_budget(std::uint64_t target_budget_bytes) const {
+    std::uint64_t effective = target_budget_bytes;
+    if (effective == 0ULL) {
+        effective = state_->budget_override.load();
+    }
+    if (effective == 0ULL) {
+        effective = local_video_memory().budget_bytes;
+    }
+    if (effective == 0ULL) {
+        return 0U;
+    }
+
+    struct Candidate {
+        std::uint64_t last_used = 0ULL;
+        Texture2D::Resource* resource = nullptr;
+    };
+    std::vector<Candidate> candidates;
+    {
+        const std::lock_guard lock(state_->vram_mutex);
+        candidates.reserve(state_->streaming_resources.size());
+        for (auto* resource : state_->streaming_resources) {
+            if (resource == nullptr || !resource->head_resident) {
+                continue;
+            }
+            const auto entry = state_->residency.get(resource->vram_id);
+            if (entry.has_value() && entry->pinned) {
+                continue;
+            }
+            candidates.push_back(Candidate{entry.has_value() ? entry->last_used_frame : 0ULL, resource});
+        }
+    }
+    std::sort(candidates.begin(), candidates.end(),
+              [](const Candidate& a, const Candidate& b) { return a.last_used < b.last_used; });
+
+    // Capacity is not usage: evicting a high-resolution resource only lowers the high-water mark if
+    // the comparison counts live allocations, not reserved chunk space.
+    const auto used_bytes = [&]() -> std::uint64_t {
+        const std::lock_guard lock(state_->vram_mutex);
+        std::uint64_t used = state_->suballocator.total_allocated_bytes();
+        used += state_->staging_ring ? state_->staging_ring->capacity() : 0ULL;
+        for (const auto& [handle, resource] : state_->standalone_pageables) {
+            const auto entry = state_->residency.get(handle);
+            if (entry.has_value() && entry->resident) {
+                used += entry->byte_size;
+            }
+        }
+        return used;
+    };
+
+    const std::uint64_t high_water = effective - (effective * 15ULL) / 100ULL;  // 85% of the budget
+    std::size_t evicted = 0U;
+    for (const auto& candidate : candidates) {
+        if (used_bytes() <= high_water) {
+            break;
+        }
+        (void)evict_streaming_head(*candidate.resource);
+        ++evicted;
+    }
+    return evicted;
+}
+
 std::size_t Device::trim_vram_to_budget(std::uint64_t target_budget_bytes) const {
-    return state_->trim_vram_to_budget(target_budget_bytes);
+    // Mip-level eviction first: it keeps the texture sampleable at its tail, which is cheaper than
+    // paging out a whole heap, and only then fall back to the residency controller's heap trim.
+    const std::size_t mips = evict_streaming_mips_for_budget(target_budget_bytes);
+    return mips + state_->trim_vram_to_budget(target_budget_bytes);
+}
+
+std::size_t Device::reclaim_empty_heap_chunks() const {
+    const std::lock_guard vlock(state_->vram_mutex);
+    state_->reclaim_deferred_blocks_locked();
+    return state_->reclaim_empty_chunks_locked();
+}
+
+Device::Texture2D::Resource& Device::check_texture_mutable(const Texture2D& texture) const {
+    return const_cast<Texture2D::Resource&>(check_texture(texture));
+}
+
+std::uint64_t Device::evict_texture_mips(const Texture2D& texture) const {
+    auto& tex = check_texture_mutable(texture);
+    if (!tex.streams_mips()) {
+        throw std::logic_error(
+            "evict_texture_mips requires a texture created by create_streaming_texture2d");
+    }
+    if (!tex.head_resident) {
+        throw std::logic_error("The high-resolution mips of this texture are already evicted");
+    }
+    return evict_streaming_head(tex);
+}
+
+std::uint64_t Device::evict_streaming_head(Texture2D::Resource& tex) const {
+    // Draining both queues is the proof that nothing can still read the high-resolution resource;
+    // the block then goes back through the normal fence-guarded release path.
+    state_->wait_idle();
+    state_->wait_copy_idle();
+    const std::uint64_t reclaimed = tex.head_bytes;
+    tex.texture.Reset();
+    if (tex.vram_id != 0ULL) {
+        state_->retire_resource(tex.vram_id, tex.last_direct_fence, tex.pending_copy_fence);
+        state_->release_vram_allocation(tex.vram_id, tex.block, tex.last_direct_fence,
+                                        tex.pending_copy_fence);
+    }
+    tex.vram_id = 0ULL;
+    tex.block = {};
+    tex.head_bytes = 0ULL;
+    tex.head_resident = false;
+    ++tex.descriptor_epoch;
+    state_->residency.set_first_resident_mip(tex.tail_vram_id, 0U);
+    tex.pending_copy_fence = 0ULL;
+    tex.last_direct_fence = 0ULL;
+    for (UINT m = 0; m < tex.head_mips; ++m) {
+        tex.mips[m].current_state = D3D12_RESOURCE_STATE_COMMON;
+        tex.mip_valid[m] = 0U;
+    }
+    state_->mip_reclaimed_bytes.fetch_add(reclaimed);
+    state_->streaming_evicted_count.fetch_add(1ULL);
+    return reclaimed;
+}
+
+std::uint64_t Device::stream_texture_mips(const Texture2D& texture,
+                                          std::span<const TextureMipUpload> mips) const {
+    auto& tex = check_texture_mutable(texture);
+    if (mips.empty()) {
+        return 0ULL;
+    }
+    // Preflight the entire request before any side effect: no promotion, barrier or submission
+    // happens for input that does not fully validate.
+    std::vector<bool> seen(tex.mips.size(), false);
+    bool needs_head = false;
+    std::uint64_t bytes = 0ULL;
+    for (const auto& upload : mips) {
+        if (upload.mip >= tex.mips.size()) {
+            throw std::out_of_range("Streaming mip index exceeds the texture mip chain");
+        }
+        if (seen[upload.mip]) {
+            throw std::invalid_argument("A streaming batch must not repeat a mip");
+        }
+        seen[upload.mip] = true;
+        const auto& layout = tex.mips[upload.mip];
+        if (upload.pixels.size() != layout.rows * layout.row_bytes) {
+            throw std::invalid_argument(
+                "A streamed mip must be tightly packed at the mip's dimensions and format");
+        }
+        needs_head = needs_head || !tex.mip_in_tail(upload.mip);
+        bytes += static_cast<std::uint64_t>(upload.pixels.size());
+    }
+    // A tail-only batch never touches the high-resolution resource, so it never promotes it.
+    if (needs_head && tex.streams_mips() && !tex.head_resident) {
+        (void)promote_texture_mips(texture);
+    }
+
+    struct Slice {
+        UINT mip;
+        std::size_t offset;
+        std::size_t size;
+        const std::byte* source;
+    };
+    std::vector<Slice> slices;
+    slices.reserve(mips.size());
+    std::vector<D3D12_RESOURCE_BARRIER> transitions;
+    std::vector<ComPtr<ID3D12Resource>> targets;
+    targets.reserve(mips.size());
+    std::size_t staging_bytes = 0U;
+    constexpr std::size_t placement = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+    for (const auto& upload : mips) {
+        auto& layout = tex.mips[upload.mip];
+        const auto target = tex.target_for(upload.mip);
+        state_->ensure_resident(target.vram_id, *target.block);
+        staging_bytes = (staging_bytes + placement - 1U) & ~(placement - 1U);
+        slices.push_back(Slice{upload.mip, staging_bytes, layout.staging_bytes,
+                               upload.pixels.data()});
+        staging_bytes += layout.staging_bytes;
+        if (layout.current_state != D3D12_RESOURCE_STATE_COMMON) {
+            transitions.push_back(transition(target.resource, layout.current_state,
+                                             D3D12_RESOURCE_STATE_COMMON, target.subresource));
+        }
+        targets.emplace_back(target.resource);
+    }
+    if (!transitions.empty()) {
+        const std::array<UINT64, 1> deps{tex.pending_copy_fence};
+        state_->submit_barriers(transitions, deps);
+        tex.pending_copy_fence = 0ULL;
+        for (const auto& slice : slices) {
+            tex.mips[slice.mip].current_state = D3D12_RESOURCE_STATE_COMMON;
+        }
+    }
+    // One submission for the whole validated batch instead of one per mip.
+    const UINT64 fence = state_->submit_async_copy_batch(
+        targets, tex.last_direct_fence, staging_bytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, false,
+        [&](std::byte* mapped) {
+            for (const auto& slice : slices) {
+                const auto& layout = tex.mips[slice.mip];
+                auto* rows =
+                    mapped + slice.offset + static_cast<std::size_t>(layout.footprint.Offset);
+                const std::size_t pitch = layout.footprint.Footprint.RowPitch;
+                for (UINT row = 0; row < layout.rows; ++row) {
+                    std::memcpy(rows + row * pitch, slice.source + row * layout.row_bytes,
+                                layout.row_bytes);
+                }
+            }
+        },
+        [&](ID3D12GraphicsCommandList* list, ID3D12Resource* staging, std::size_t staging_offset) {
+            for (const auto& slice : slices) {
+                const auto& layout = tex.mips[slice.mip];
+                const auto target = tex.target_for(slice.mip);
+                D3D12_TEXTURE_COPY_LOCATION image{};
+                image.pResource = target.resource;
+                image.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                image.SubresourceIndex = target.subresource;
+                D3D12_TEXTURE_COPY_LOCATION linear{};
+                linear.pResource = staging;
+                linear.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                linear.PlacedFootprint = layout.footprint;
+                linear.PlacedFootprint.Offset =
+                    slice.offset + layout.footprint.Offset + staging_offset;
+                list->CopyTextureRegion(&image, 0, 0, 0, &linear, nullptr);
+            }
+        });
+    tex.pending_copy_fence = fence;
+    for (const auto& upload : mips) {
+        tex.mip_valid[upload.mip] = 1U;
+    }
+    state_->streamed_mip_count.fetch_add(mips.size());
+    state_->streamed_bytes.fetch_add(bytes);
+    return fence;
+}
+
+void Device::wait_copy_fence(std::uint64_t value) const {
+    state_->wait_copy_fence(value);
+}
+
+std::uint64_t Device::promote_texture_mips(const Texture2D& texture) const {
+    auto& tex = check_texture_mutable(texture);
+    if (!tex.streams_mips()) {
+        throw std::logic_error(
+            "promote_texture_mips requires a texture created by create_streaming_texture2d");
+    }
+    if (tex.head_resident) {
+        throw std::logic_error("The high-resolution mips of this texture are already resident");
+    }
+    D3D12_RESOURCE_DESC head_desc = tex.desc;
+    head_desc.MipLevels = static_cast<UINT16>(tex.head_mips);
+    std::uint64_t bytes = 0;
+    tex.texture = state_->allocate_managed(
+        head_desc, HeapKind::NonRtDsTextures, D3D12_RESOURCE_STATE_COMMON, nullptr, tex.head_mips,
+        tex.block, tex.vram_id, bytes);
+    state_->residency.set_pinned(tex.vram_id, tex.pinned);
+    tex.head_bytes = bytes;
+    tex.head_resident = true;
+    ++tex.descriptor_epoch;
+    for (UINT m = 0; m < tex.head_mips; ++m) {
+        tex.mips[m].current_state = D3D12_RESOURCE_STATE_COMMON;
+        tex.mip_valid[m] = 0U;
+    }
+    state_->mip_promotion_count.fetch_add(1ULL);
+    state_->streaming_evicted_count.fetch_sub(1ULL);
+    return bytes;
 }
 
 void Device::touch_resource(const Texture2D& texture) const {
     const auto& tex = check_texture(texture);
     state_->ensure_resident(tex.vram_id, tex.block);
+    if (tex.tail_vram_id != 0ULL) {
+        state_->ensure_resident(tex.tail_vram_id, tex.tail_block);
+    }
 }
 
 void Device::touch_resource(const Buffer& buffer) const {
@@ -2235,8 +3358,12 @@ void Device::touch_resource(const Buffer& buffer) const {
 }
 
 void Device::set_texture_pinned(const Texture2D& texture, bool pinned) const {
-    const auto& tex = check_texture(texture);
+    auto& tex = check_texture_mutable(texture);
+    tex.pinned = pinned;
     state_->residency.set_pinned(tex.vram_id, pinned);
+    if (tex.tail_vram_id != 0ULL) {
+        state_->residency.set_pinned(tex.tail_vram_id, pinned);
+    }
 }
 
 void Device::set_buffer_pinned(const Buffer& buffer, bool pinned) const {
@@ -2259,17 +3386,43 @@ void Device::set_texture_first_resident_mip(const Texture2D& texture, std::uint3
     if (mip >= tex.mips.size()) {
         throw std::out_of_range("First resident mip index exceeds texture mip levels");
     }
+    if (tex.streams_mips()) {
+        if (mip >= tex.head_mips) {
+            // Real demotion: the high-resolution resource leaves VRAM, the tail keeps sampling.
+            if (tex.head_resident) {
+                (void)evict_texture_mips(texture);
+            }
+            state_->residency.set_first_resident_mip(tex.tail_vram_id, mip - tex.head_mips);
+            return;
+        }
+        if (!tex.head_resident) {
+            throw std::logic_error(
+                "Evicted high-resolution mips need promote_texture_mips and a re-upload");
+        }
+        state_->residency.set_first_resident_mip(tex.vram_id, mip);
+        return;
+    }
     state_->residency.set_first_resident_mip(tex.vram_id, mip);
 }
 
 std::uint32_t Device::texture_first_resident_mip(const Texture2D& texture) const {
     const auto& tex = check_texture(texture);
+    if (tex.streams_mips()) {
+        if (tex.head_resident) {
+            return 0U;
+        }
+        const auto tail_entry = state_->residency.get(tex.tail_vram_id);
+        return tex.head_mips + (tail_entry.has_value() ? tail_entry->first_resident_mip : 0U);
+    }
     const auto entry = state_->residency.get(tex.vram_id);
     return entry.has_value() ? entry->first_resident_mip : 0U;
 }
 
 bool Device::is_texture_resident(const Texture2D& texture) const {
     const auto& tex = check_texture(texture);
+    if (tex.streams_mips()) {
+        return tex.head_resident;
+    }
     const auto entry = state_->residency.get(tex.vram_id);
     return !entry.has_value() || entry->resident;
 }
@@ -2281,9 +3434,14 @@ MemoryStats Device::memory_stats() const {
     if (state_->copy_queue_fence && state_->staging_ring) {
         state_->staging_ring->retire(state_->copy_queue_fence->GetCompletedValue());
     }
+    state_->reclaim_deferred_blocks_locked();
+    // The persistent UPLOAD staging ring is local video memory too; DXGI already counts it, but a
+    // WARP or freshly created device may not report it yet, so never report less than we hold.
+    const std::uint64_t ring_bytes = state_->staging_ring ? state_->staging_ring->capacity() : 0ULL;
     MemoryStats stats;
     stats.local_budget_bytes = state_->budget_override.load() > 0ULL ? state_->budget_override.load() : local.budget_bytes;
-    stats.local_usage_bytes = std::max(local.usage_bytes, state_->total_tracked_resident_bytes_locked());
+    stats.local_usage_bytes =
+        std::max(local.usage_bytes, state_->total_tracked_resident_bytes_locked() + ring_bytes);
     if (state_->staging_ring) {
         stats.staging_ring_capacity_bytes = state_->staging_ring->capacity();
         stats.staging_ring_used_bytes = state_->staging_ring->used_bytes();
@@ -2296,14 +3454,99 @@ MemoryStats Device::memory_stats() const {
     stats.heap_chunk_count = state_->suballocator.chunk_count();
     stats.heap_allocated_bytes = state_->suballocator.total_allocated_bytes();
     stats.heap_capacity_bytes = state_->suballocator.total_chunk_bytes();
+    stats.heap_free_bytes = state_->suballocator.total_free_bytes();
+    stats.heap_largest_free_block_bytes = state_->suballocator.largest_free_block_bytes();
+    stats.empty_heap_chunk_count = state_->suballocator.empty_chunk_count();
+    stats.heap_reclaimed_bytes = state_->suballocator.total_reclaimed_bytes();
+    stats.heap_reclaimed_chunk_count = state_->suballocator.reclaimed_chunk_count();
+    stats.heap_pending_reclaim_chunk_count = state_->suballocator.pending_reclaim_chunk_count();
+    stats.heap_size_classes = state_->suballocator.size_class_stats();
     stats.placed_resource_count = state_->suballocator.live_allocation_count();
     stats.resident_resource_count = state_->residency.resident_count();
     stats.evicted_resource_count = state_->residency.evicted_count();
     stats.mip_clamped_texture_count = state_->residency.mip_clamped_count();
+    stats.mip_streaming_texture_count = state_->streaming_texture_count.load();
+    stats.mip_evicted_texture_count = state_->streaming_evicted_count.load();
+    stats.mip_reclaimed_bytes = state_->mip_reclaimed_bytes.load();
+    stats.mip_promotion_count = state_->mip_promotion_count.load();
+    stats.mip_clamped_blit_count = state_->mip_clamped_blit_count.load();
+    stats.streamed_mip_count = state_->streamed_mip_count.load();
+    stats.streamed_bytes = state_->streamed_bytes.load();
     stats.eviction_count = state_->eviction_count.load();
     stats.promotion_count = state_->promotion_count.load();
     stats.direct_committed_allocations = state_->direct_committed_allocations.load();
+    if (state_->descriptor_pool) {
+        stats.descriptor_pool_capacity = state_->descriptor_pool->capacity();
+        stats.descriptor_pool_live = state_->descriptor_pool->live_count();
+        stats.descriptor_pool_peak = state_->descriptor_pool->peak_live_count();
+        stats.descriptor_pool_pages = state_->descriptor_pool->page_count();
+        stats.descriptor_pool_reuses = state_->descriptor_pool->reuse_count();
+    }
+    stats.descriptor_updates = state_->descriptor_updates.load();
+    stats.descriptor_reuses = state_->descriptor_reuses.load();
+    stats.descriptor_releases = state_->descriptor_releases.load();
+    PROCESS_MEMORY_COUNTERS_EX process{};
+    process.cb = sizeof(process);
+    if (GetProcessMemoryInfo(GetCurrentProcess(),
+                             reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&process),
+                             sizeof(process))) {
+        stats.process_private_bytes = process.PrivateUsage;
+        stats.process_working_set_bytes = process.WorkingSetSize;
+    }
+    ComPtr<IDXGIAdapter3> adapter3;
+    if (SUCCEEDED(state_->dxgi_adapter.As(&adapter3))) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO nonlocal{};
+        if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+                                                    &nonlocal))) {
+            stats.nonlocal_budget_bytes = nonlocal.Budget;
+            stats.nonlocal_usage_bytes = nonlocal.CurrentUsage;
+        }
+    }
     return stats;
+}
+
+PerformanceSnapshot Device::performance_snapshot() const {
+    const auto stats = memory_stats();
+    const auto now = std::chrono::steady_clock::now();
+    const std::uint64_t frame = state_->frame_index.load();
+    const std::uint64_t copies = stats.copy_queue_submissions;
+    const std::uint64_t uploaded = state_->uploaded_bytes.load();
+    const std::uint64_t streamed = state_->streamed_bytes.load();
+    const std::uint64_t evictions = stats.eviction_count;
+    const std::uint64_t promotions = stats.promotion_count;
+
+    PerformanceSnapshot out;
+    out.frame_index = frame;
+    out.heap_allocated_bytes = stats.heap_allocated_bytes;
+    out.local_usage_bytes = stats.local_usage_bytes;
+    out.local_budget_bytes = stats.local_budget_bytes;
+
+    const std::lock_guard lock(state_->perf_mutex);
+    auto& baseline = state_->perf_baseline;
+    if (!baseline.valid) {
+        baseline = State::PerformanceBaseline{true, frame, copies, uploaded, streamed, evictions,
+                                             promotions, now};
+        return out;
+    }
+    out.frames_since_previous = frame - baseline.frame_index;
+    out.copy_submissions_since_previous = copies - baseline.copy_submissions;
+    out.uploaded_bytes_since_previous = uploaded - baseline.uploaded_bytes;
+    out.streamed_bytes_since_previous = streamed - baseline.streamed_bytes;
+    out.evictions_since_previous = evictions - baseline.evictions;
+    out.promotions_since_previous = promotions - baseline.promotions;
+    const double seconds = std::chrono::duration<double>(now - baseline.time).count();
+    out.elapsed_seconds_since_previous = seconds;
+    if (seconds > 0.0 && out.frames_since_previous > 0ULL) {
+        out.frames_per_second = static_cast<double>(out.frames_since_previous) / seconds;
+    }
+    baseline = State::PerformanceBaseline{true, frame, copies, uploaded, streamed, evictions,
+                                         promotions, now};
+    return out;
+}
+
+void Device::reset_performance_baseline() const {
+    const std::lock_guard lock(state_->perf_mutex);
+    state_->perf_baseline.valid = false;
 }
 
 void Device::wait_idle() const {

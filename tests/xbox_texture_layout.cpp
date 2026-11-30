@@ -1,9 +1,12 @@
 #include "project6/xbox_texture_layout.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <limits>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -203,13 +206,176 @@ bool test_depth_stencil_dual_plane_and_guards() {
   return true;
 }
 
+// The per-texel element_offset() loop is the previous implementation; the block-table path must
+// produce exactly the same bytes for every layout shape.
+bool test_block_table_equivalence() {
+  std::array<TextureDesc, 4> descs{};
+  descs[0].width = 2048U;
+  descs[0].height = 2048U;
+  descs[0].dxgi_format = 71U;  // BC1
+  descs[0].swizzle = SwizzleMode::Sw64KBS;
+  descs[1].width = 1024U;
+  descs[1].height = 1024U;
+  descs[1].dxgi_format = 28U;  // RGBA8
+  descs[1].swizzle = SwizzleMode::Sw4KBS;
+  descs[2].width = 1280U;
+  descs[2].height = 720U;
+  descs[2].dxgi_format = 77U;  // BC3
+  descs[2].swizzle = SwizzleMode::Sw4KBD;
+  descs[3].dimension = TextureDimension::Tex3D;
+  descs[3].width = 64U;
+  descs[3].height = 64U;
+  descs[3].depth_or_array = 16U;
+  descs[3].dxgi_format = 28U;
+  descs[3].swizzle = SwizzleMode::Sw64KBS;
+
+  for (std::size_t case_index = 0; case_index < descs.size(); ++case_index) {
+    const auto& desc = descs[case_index];
+    const auto tex = compute_texture_layout(desc);
+    REQUIRE(tex.error == LayoutError::None);
+    const auto& p = tex.planes[0].layout;
+    std::vector<std::byte> tiled(static_cast<std::size_t>(p.size_bytes));
+    for (std::size_t i = 0; i < tiled.size(); ++i) {
+      tiled[i] = static_cast<std::byte>((i * 31U + (i >> 5U)) & 0xFFU);
+    }
+    const std::uint32_t mips_to_check = static_cast<std::uint32_t>(p.mips.size());
+    for (std::uint32_t mip : {0U, mips_to_check / 2U, mips_to_check - 1U}) {
+      const auto& m = p.mips[mip];
+      const std::size_t row_pitch = static_cast<std::size_t>(m.width_elements) * p.element_bytes;
+      const std::size_t depth_pitch = row_pitch * m.height_elements;
+      std::vector<std::byte> fast(static_cast<std::size_t>(m.depth) * depth_pitch);
+      std::vector<std::byte> reference(fast.size(), std::byte{0xEE});
+      const auto detile_error = p.detile(tiled, mip, 0U, fast, row_pitch, depth_pitch);
+      if (detile_error != LayoutError::None) {
+        std::cerr << "case " << case_index << " mip " << mip << " detile error "
+                  << static_cast<int>(detile_error) << " block " << p.block_width << "x"
+                  << p.block_height << "x" << p.block_depth << " texels "
+                  << m.width_elements << "x" << m.height_elements << "x" << m.depth << "\n";
+      }
+      REQUIRE(detile_error == LayoutError::None);
+      for (std::uint32_t z = 0U; z < m.depth; ++z) {
+        const std::uint32_t sz = p.is_3d ? z : 0U;
+        for (std::uint32_t y = 0U; y < m.height_elements; ++y) {
+          for (std::uint32_t x = 0U; x < m.width_elements; ++x) {
+            const auto off = p.element_offset(mip, x, y, sz);
+            REQUIRE(off.has_value());
+            std::memcpy(reference.data() + static_cast<std::size_t>(z) * depth_pitch +
+                            static_cast<std::size_t>(y) * row_pitch +
+                            static_cast<std::size_t>(x) * p.element_bytes,
+                        tiled.data() + *off, p.element_bytes);
+          }
+        }
+      }
+      REQUIRE(fast == reference);
+
+      // Retiling the same bytes must rebuild the original blocks exactly.
+      std::vector<std::byte> retiled(tiled.size(), std::byte{0});
+      REQUIRE(p.tile(retiled, mip, 0U, reference, row_pitch, depth_pitch) == LayoutError::None);
+      std::vector<std::byte> roundtrip(fast.size());
+      REQUIRE(p.detile(retiled, mip, 0U, roundtrip, row_pitch, depth_pitch) == LayoutError::None);
+      REQUIRE(roundtrip == reference);
+    }
+  }
+  return true;
+}
+
+struct BenchResult {
+  double reference_mib_per_second = 0.0;
+  double block_table_mib_per_second = 0.0;
+  std::uint64_t checksum = 0;
+};
+
+BenchResult bench_detile(const TextureDesc& desc, int iterations) {
+  const auto tex = compute_texture_layout(desc);
+  const auto& p = tex.planes[0].layout;
+  const auto& m = p.mips[0];
+  const std::size_t row_pitch = static_cast<std::size_t>(m.width_elements) * p.element_bytes;
+  const std::size_t depth_pitch = row_pitch * m.height_elements;
+  std::vector<std::byte> tiled(static_cast<std::size_t>(p.size_bytes));
+  for (std::size_t i = 0; i < tiled.size(); ++i) {
+    tiled[i] = static_cast<std::byte>((i * 13U) & 0xFFU);
+  }
+  std::vector<std::byte> out(static_cast<std::size_t>(m.depth) * depth_pitch);
+
+  BenchResult result;
+  const auto bytes = static_cast<double>(out.size()) * static_cast<double>(iterations);
+
+  const auto reference_start = std::chrono::steady_clock::now();
+  for (int iter = 0; iter < iterations; ++iter) {
+    for (std::uint32_t z = 0U; z < m.depth; ++z) {
+      const std::uint32_t sz = p.is_3d ? z : 0U;
+      for (std::uint32_t y = 0U; y < m.height_elements; ++y) {
+        for (std::uint32_t x = 0U; x < m.width_elements; ++x) {
+          const auto off = p.element_offset(0U, x, y, sz);
+          std::memcpy(out.data() + static_cast<std::size_t>(z) * depth_pitch +
+                          static_cast<std::size_t>(y) * row_pitch +
+                          static_cast<std::size_t>(x) * p.element_bytes,
+                      tiled.data() + *off, p.element_bytes);
+        }
+      }
+    }
+    result.checksum += static_cast<unsigned char>(out[static_cast<std::size_t>(iter) % out.size()]);
+  }
+  const auto reference_end = std::chrono::steady_clock::now();
+
+  const auto fast_start = std::chrono::steady_clock::now();
+  for (int iter = 0; iter < iterations; ++iter) {
+    (void)p.detile(tiled, 0U, 0U, out, row_pitch, depth_pitch);
+    result.checksum += static_cast<unsigned char>(out[static_cast<std::size_t>(iter) % out.size()]);
+  }
+  const auto fast_end = std::chrono::steady_clock::now();
+
+  const auto seconds = [](auto from, auto to) {
+    return std::chrono::duration<double>(to - from).count();
+  };
+  result.reference_mib_per_second = bytes / seconds(reference_start, reference_end) / (1024.0 * 1024.0);
+  result.block_table_mib_per_second = bytes / seconds(fast_start, fast_end) / (1024.0 * 1024.0);
+  return result;
+}
+
+int run_benchmarks() {
+  std::array<std::pair<const char*, TextureDesc>, 3> cases{};
+  cases[0] = {"BC1 2048x2048 64KB_S", TextureDesc{}};
+  cases[0].second.width = 2048U;
+  cases[0].second.height = 2048U;
+  cases[0].second.dxgi_format = 71U;
+  cases[0].second.swizzle = SwizzleMode::Sw64KBS;
+  cases[1] = {"RGBA8 1024x1024 4KB_S", TextureDesc{}};
+  cases[1].second.width = 1024U;
+  cases[1].second.height = 1024U;
+  cases[1].second.dxgi_format = 28U;
+  cases[1].second.swizzle = SwizzleMode::Sw4KBS;
+  cases[2] = {"BC3 1280x720 4KB_D", TextureDesc{}};
+  cases[2].second.width = 1280U;
+  cases[2].second.height = 720U;
+  cases[2].second.dxgi_format = 77U;
+  cases[2].second.swizzle = SwizzleMode::Sw4KBD;
+
+  for (const auto& [name, desc] : cases) {
+    const auto r = bench_detile(desc, 120);
+    std::cout << "[bench] " << name << " detile: per-texel " << r.reference_mib_per_second
+              << " MiB/s, block-table " << r.block_table_mib_per_second << " MiB/s, speedup "
+              << (r.block_table_mib_per_second / r.reference_mib_per_second) << "x (checksum "
+              << r.checksum << ")\n";
+  }
+  return 0;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  for (int i = 1; i < argc; ++i) {
+    if (std::string_view(argv[i]) == "--bench") {
+      return run_benchmarks();
+    }
+    std::cerr << "Unknown option: " << argv[i] << '\n';
+    return 2;
+  }
   if (!test_addrlib_vectors() || !test_streaming_mip_truncation_and_roundtrip() ||
-      !test_depth_stencil_dual_plane_and_guards()) {
+      !test_depth_stencil_dual_plane_and_guards() || !test_block_table_equivalence()) {
     return 1;
   }
-  std::cout << "p6_xbox_texture_layout_test passed (21 addrlib vectors + mip truncation + dual-plane D/S)\n";
+  std::cout << "p6_xbox_texture_layout_test passed (21 addrlib vectors + mip truncation + dual-plane "
+               "D/S + block-table equivalence)\n";
   return 0;
 }

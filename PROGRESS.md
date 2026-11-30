@@ -1,5 +1,28 @@
 # Project 6 progress
 
+## PR #6 review fixes
+
+- Reproduced the findings in a detached worktree at `06721b2`. The new checks
+  detected failed staging rollback, early release of an unfenced target
+  allocation, sampling without initialized mips, incorrect fallback after a
+  full GPU copy, lost promotion pins, and failure to repair a native cache
+  payload rejected by the driver.
+- COPY slots retain all targets and fallback staging before execution. A
+  pre-execute failure rolls back the provisional ring slice without advancing
+  the fence sequence. An executed batch with a failed signal poisons the
+  queue and retains its references and heap allocation until a teardown fence
+  or device removal. The regression injects both failures on WARP and RTX.
+- Whole-mip writes propagate readiness. Partial copies preserve initialization
+  only when the untouched bytes were already defined. An uninitialized
+  streaming chain rejects blit or readback when no suitable mip is ready.
+- The pipeline library releases before its borrowed bytes. A driver-rejected
+  payload in a valid envelope rebuilt once, repaired the file, and gave the
+  next device a cache hit. Pinning during head eviction survives promotion
+  and prevents trim until the texture is unpinned.
+- Fresh x64 MSVC 19.44.35229 Release with `/W4 /WX /EHsc /GR` passed 23/23
+  CTests. Under the shared GPU lock, correctness, memory manager, and transfer
+  passed with GPU validation on PCI `10de:25a2` (RTX 3050 Laptop).
+
 The goal is a standalone compatibility layer that runs the target Xbox renderer
 on a Windows PC. Completion requires gameplay on the verified title build,
 correct rendering, stable sessions, and measured performance on the target
@@ -298,6 +321,95 @@ hardware.
   now covers scatter round-trip/routing plus rejection cases, the deterministic unavailable tools
   path and the staged/capped transfer, and aligned CRT alloc/free with 2 MiB alignment, exact heap
   return, arena VA reuse and double-free rejection.
+
+- **Native memory workstream (`native-memory`, worktree `D:\Project 6\rhi-memory`)**: the memory
+  layer below Codex's integration boundary was audited and hardened, and the host memory contracts
+  were made explicit. See [HANDOFF_MEMORY.md](HANDOFF_MEMORY.md) and
+  [MEMORY_ARCHITECTURE.md](docs/MEMORY_ARCHITECTURE.md) §5–§6.
+  - **Correctness fixes with regression tests**: the destruction path no longer shares the auto-reset
+    fence event with a blocked submitting thread (and its wait gives up on device removal); a failed
+    `CreatePlacedResource` now returns its suballocated range instead of leaking it; heap chunks are
+    rounded to the 64 KiB placement alignment and an allocation larger than the default chunk gets a
+    dedicated chunk instead of escaping the pool; `HeapSuballocator::free` rejects double, overlapping,
+    out-of-chunk and unmapped frees instead of corrupting the free list; chunk index overflow is
+    guarded; the deferred-free list is reclaimed on release and on statistics; reported local usage
+    now covers the persistent staging ring; the mip-tail clamp no longer underflows for single-mip
+    entries.
+  - **Allocator**: address-ordered best fit over 64 KiB-aligned `ID3D12Heap` chunks with coalescing
+    free, per-chunk and aggregate free/largest-free-block statistics, and chunk capacity from a
+    size-class ladder derived from `heap_chunk_bytes` (small resources reserve small chunks;
+    oversized or over-aligned requests get dedicated chunks). Empty chunks are returned to the
+    driver only behind a two-queue quiescence proof: the last submitted sequence of both queues at
+    the moment the chunk emptied, so work still in flight anywhere blocks reclamation. Reclamation
+    runs before new chunk allocation, after budget trimming and when deferred frees complete, and
+    `MemoryStats` reports per-class capacity, reclaimed bytes/chunks and pending reclamations.
+  - **Mip streaming**: `create_streaming_texture2d` splits a chain into an evictable high-resolution
+    placed resource and an always-resident tail. `evict_texture_mips` drains both queues, returns the
+    high-mip block (so `heap_allocated_bytes` really drops) and leaves the tail sampleable; blits of
+    an evicted texture clamp to the first resident mip, and `promote_texture_mips` reallocates the
+    resource for a caller re-upload. Evicted-mip reads/uploads throw instead of touching freed memory.
+    `stream_texture_mips` batches those re-uploads on the COPY queue (promoting first when needed)
+    and returns a fence that `wait_copy_fence` observes without draining the direct queue.
+  - **RDNA2 decode**: `detile`/`tile` no longer call `element_offset()` per texel. Linear layouts copy
+    rows, tiled layouts use a separable per-mip x scatter table plus one y scatter per row and keep
+    the block column incremental, and element copies dispatch on a constant size. Measured with the
+    test's `--bench`: 15.7–16.6x on a 2048x2048 BC1 64KB_S layout, 6.9x on 1024x1024 RGBA8 4KB_S and
+    4.1–4.7x on 1280x720 BC3 4KB_D versus the previous per-texel loop, with byte-identical output
+    checked against a reference loop.
+  - **Native descriptor management**: `project6::rhi::DescriptorAllocator` (portable) and
+    `detail::DescriptorPool` (one shader-visible CBV/SRV/UAV heap) own descriptor memory: first-fit
+    allocation over a sorted free list for deterministic lowest-index reuse, adjacent-range
+    coalescing, generation-checked leases, and recycle only after the release fence completes. Each
+    texture caches its SRV with a `(epoch, mip, format, resource)` version; `blit`/`present` reuse the
+    cached view, rewrite it when the binding changed, and eviction/promotion bump the epoch so the
+    same slot rebinds to the tail or the new high-resolution resource without leaking or sampling a
+    freed resource. `MemoryStats` reports pool capacity/live/peak plus update/reuse/release counts.
+    Covered by the new `rhi.descriptor_allocator` case and `test_descriptor_pool_rebinding`.
+  - **Persistent pipeline cache**: `BlitPipeline` now owns its `ID3D12PipelineLibrary` and a
+    versioned descriptor of the PSO: a key over the serialized root signature, compiled vertex and
+    pixel bytecode, RTV format/sample count, adapter vendor/device/subsystem and pipeline name. The
+    serialized library travels in an envelope (magic, format version, key, payload length, FNV-1a
+    checksum) stored atomically at `%LOCALAPPDATA%\Project6\pipeline-cache\blit.pso` (overridable via
+    `DeviceOptions::pipeline_cache_path`, disable with `enable_pipeline_cache=false`). The blob is
+    decoded and validated before a library is created from it; a missing, corrupt, truncated,
+    version-mismatched or key-mismatched file is rejected, the PSO is compiled fresh and the file
+    replaced, so a bad blob cannot leave a half-initialized device.
+    `Device::pipeline_cache_stats()` reports status/key/hits/misses/rebuilds. Covered by
+    `rhi.pipeline_cache` and a five-device persist/recreate/hit/corrupt/truncate sequence in
+    `rhi.warp.correctness`.
+  - **Streaming preflight and batched copies**: `stream_texture_mips` validates the whole batch
+    (range, tight packing, duplicate mips) before any promotion, barrier or submission, so rejected
+    input produces no promotion, no COPY work, no counter movement and no heap change. Tail-only
+    batches never promote the evicted head resource. Accepted copies are recorded into one staging
+    slice, one COPY command list and one fence (one submission for an N-mip batch, vs one per mip),
+    and every target stays alive in the copy slot until that fence completes. Mip content validity is
+    tracked explicitly and cleared on eviction/promotion, so a blit advances past a mip without
+    contents instead of sampling uninitialized or freed memory.
+  - **Descriptor lifetime**: exact-extent lease validation rejects interior/shorter/longer leases, and
+    the descriptor pool is paged (256 entries per page, on demand up to 16 pages) so more than 256
+    simultaneous live sampled textures work, with recycled pages and `descriptor_pool_reuses`
+    accounting. 300-live-texture coverage lives in `test_descriptor_pool_paging`.
+  - **Residency policy and monitoring**: `trim_vram_to_budget` evicts unpinned streaming textures'
+    high-resolution mips by LRU until live usage is at or below 85% of the budget, then falls back to
+    the whole-heap trim; capacity is deliberately not the metric. `Device::performance_snapshot()`
+    reports per-interval COPY submissions, uploaded/streamed bytes, eviction/promotion counts, heap
+    usage and the frame rate implied by `advance_frame` (CPU-side instrumentation, not GPU timing).
+  - **Memory contracts**: `project6::memory::CpuOwnedMemory` (VirtualAlloc reservation, arbitrary
+    power-of-two alignment, optional `PAGE_GUARD` overrun page) for engine memory that genuinely needs
+    a dereferenceable CPU pointer, `DirtyRegionTracker`, and `Device::create_mapped_upload_buffer` /
+    `create_mapped_readback_buffer` / `readback(MappedBuffer)` for persistent CPU visibility. No CPU
+    mirror of GPU-local memory and no fabricated CPU-side GPU addresses.
+  - **Verification**: from-scratch clean `/W4 /WX /EHsc /GR` Release build; `ctest -C Release`
+    **18/18** on WARP with the new `rhi.heap_allocator`, `rhi.descriptor_allocator` and
+    `rhi.pipeline_cache` cases and the extended memory-manager/correctness tests (streaming
+    preflight, descriptor paging, XMem and residency cases included); the branch is fully pushed to
+    `native-memory` (`02154f5`), the `main...native-memory` compare reports `Able to merge` (36
+    commits, 24 files); the GitHub PR itself is still pending because there is no `gh` CLI or token on
+    this machine;
+    `rhi_memory_manager_test --hardware
+    --validate` and `p6_scarlett_abi_test --hardware --validate` passed on the RTX 3050 Laptop with
+    GPU-based validation. No new timing measurements were taken on this branch, so no speedup is
+    claimed.
 
 ### Latest clean strict verification (`/W4 /WX /EHsc /GR`)
 

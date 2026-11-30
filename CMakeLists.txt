@@ -2,10 +2,14 @@ cmake_minimum_required(VERSION 3.20)
 project(Project6RHI VERSION 0.1.0 LANGUAGES CXX)
 
 find_package(Threads REQUIRED)
-add_library(project6_descriptors STATIC src/descriptor_writes.cpp)
+add_library(project6_descriptors STATIC src/descriptor_writes.cpp src/descriptor_allocator.cpp)
 target_include_directories(project6_descriptors PUBLIC include)
 target_compile_features(project6_descriptors PUBLIC cxx_std_20)
 target_link_libraries(project6_descriptors PRIVATE Threads::Threads)
+
+add_library(project6_pipeline_cache STATIC src/pipeline_cache.cpp)
+target_include_directories(project6_pipeline_cache PUBLIC include)
+target_compile_features(project6_pipeline_cache PUBLIC cxx_std_20)
 
 add_library(project6_constants STATIC src/constant_ring.cpp)
 target_include_directories(project6_constants PUBLIC include)
@@ -48,6 +52,14 @@ if(BUILD_TESTING)
     target_link_libraries(rhi_descriptor_test PRIVATE project6_descriptors)
     add_test(NAME rhi.descriptor_writes COMMAND rhi_descriptor_test)
 
+    add_executable(rhi_descriptor_allocator_test tests/descriptor_allocator.cpp)
+    target_link_libraries(rhi_descriptor_allocator_test PRIVATE project6_descriptors)
+    add_test(NAME rhi.descriptor_allocator COMMAND rhi_descriptor_allocator_test)
+
+    add_executable(rhi_pipeline_cache_test tests/pipeline_cache.cpp)
+    target_link_libraries(rhi_pipeline_cache_test PRIVATE project6_pipeline_cache)
+    add_test(NAME rhi.pipeline_cache COMMAND rhi_pipeline_cache_test)
+
     add_executable(rhi_constant_ring_test tests/constant_ring.cpp)
     target_link_libraries(rhi_constant_ring_test PRIVATE project6_constants)
     add_test(NAME rhi.constant_ring COMMAND rhi_constant_ring_test)
@@ -81,13 +93,16 @@ if(WIN32)
     target_link_libraries(project6_native_shader_lowering PRIVATE bcrypt)
     target_link_libraries(p6_shader_inventory PRIVATE project6_native_shader_lowering)
 
-    add_library(project6_rhi STATIC src/d3d12_device.cpp src/d3d12_descriptor_slots.cpp src/d3d12_priv_root_signature.cpp
-                                    src/d3d12_root_signature.cpp src/texture_replay.cpp)
+    add_library(project6_rhi STATIC src/d3d12_device.cpp src/d3d12_descriptor_slots.cpp
+                                    src/d3d12_descriptor_pool.cpp src/d3d12_priv_root_signature.cpp
+                                    src/d3d12_root_signature.cpp src/memory_contracts.cpp
+                                    src/texture_replay.cpp)
     target_include_directories(project6_rhi PUBLIC include)
     target_compile_features(project6_rhi PUBLIC cxx_std_20)
     target_compile_definitions(project6_rhi PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_link_libraries(project6_rhi PUBLIC project6_descriptors project6_linear_texture project6_vram
-                          PRIVATE project6_constants project6_shader_container d3d12 dxgi d3dcompiler user32)
+                          project6_pipeline_cache
+                          PRIVATE project6_constants project6_shader_container d3d12 dxgi d3dcompiler user32 psapi)
 
     add_library(project6_scarlett_abi STATIC src/scarlett_rhi_adapter.cpp)
     target_include_directories(project6_scarlett_abi PUBLIC include)
@@ -137,6 +152,7 @@ if(WIN32)
                           project6_windows_game_input project6_windows_app_state project6_windows_storage)
 
     if(BUILD_TESTING)
+        target_compile_definitions(project6_rhi PRIVATE PROJECT6_COPY_FAULT_TESTING)
         add_test(NAME host.windows_app_state COMMAND p6_windows_host --app-state-check)
         add_executable(p6_windows_storage_test tests/windows_storage.cpp)
         target_compile_definitions(p6_windows_storage_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -206,8 +222,11 @@ if(WIN32)
         add_test(NAME rhi.warp.correctness COMMAND rhi_correctness_test --warp)
 
         add_executable(rhi_memory_manager_test tests/memory_manager.cpp)
+        target_compile_definitions(rhi_memory_manager_test PRIVATE PROJECT6_COPY_FAULT_TESTING)
+        target_compile_definitions(rhi_memory_manager_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
         target_link_libraries(rhi_memory_manager_test PRIVATE project6_rhi)
         add_test(NAME rhi.warp.memory_manager COMMAND rhi_memory_manager_test --warp)
+        add_test(NAME rhi.heap_allocator COMMAND rhi_memory_manager_test --allocator-only)
 
         add_executable(p6_scarlett_abi_test tests/scarlett_abi_adapter.cpp)
         target_link_libraries(p6_scarlett_abi_test PRIVATE project6_scarlett_abi)
@@ -215,7 +234,9 @@ if(WIN32)
 
         set_tests_properties(rhi.warp.root_signature rhi.warp.descriptor_dispatch
                              rhi.warp.transfer_roundtrip rhi.warp.texture_replay rhi.warp.presentation rhi.warp.blit_stress
-                             rhi.warp.correctness rhi.warp.memory_manager rhi.warp.scarlett_abi_adapter
+                             rhi.warp.correctness rhi.warp.memory_manager rhi.heap_allocator
+                             rhi.descriptor_allocator rhi.pipeline_cache
+                             rhi.warp.scarlett_abi_adapter
                              PROPERTIES TIMEOUT 60)
     endif()
 endif()
