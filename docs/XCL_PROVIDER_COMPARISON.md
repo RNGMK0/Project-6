@@ -18,7 +18,8 @@ XStore interface group. Its own `XStoreCreateContext` returns
 `E_NOT_SUPPORTED`. The missing prerequisite is a supported XCL launch path
 for the pinned image with access to its original title entitlement. The
 system DLL's presence alone establishes only that a prerequisite is installed.
-No XCL title process was started and no startup stage or XCL exit was observed.
+The initial provider review stopped here. The user subsequently confirmed
+authorization for an offline diagnostic run, which is recorded below.
 [Launch requirements](https://github.com/xcl-dev/xcl/blob/d52ff48caade1f5350d513bfffd370396dadfeb6/README.md#building-and-usage) ·
 [XStore interface policy](https://github.com/xcl-dev/xcl/blob/d52ff48caade1f5350d513bfffd370396dadfeb6/crates/xcl/src/hle/xgameruntime/api.rs#L91-L103) ·
 [Offline XUser](https://github.com/xcl-dev/xcl/blob/d52ff48caade1f5350d513bfffd370396dadfeb6/crates/xcl/src/hle/xgameruntime/mod.rs#L511-L532) ·
@@ -28,6 +29,37 @@ The observed stock exit remains `0xC0000135` in the Windows loader. The
 status gave no module name. The attempt to start the FileIO trace returned
 `0x80070005`. These rows contain no startup ordering information.
 [Stock launch record](WINDOWS_HOST.md#observed-stock-launch)
+
+## Observed offline XCL launch
+
+Built the unchanged pinned checkout with
+`cargo +stable-x86_64-pc-windows-msvc build --locked --release --bin xcl`.
+The shared `with-gpu-lock.ps1` lease wrapped a foreground PowerShell helper
+which waited for `xcl.exe run <absolute title exe>`. XCL in turn waited for
+its host child. The working directory was the title directory. A fresh
+`XCL_DATA_ROOT` kept run data outside the dump and Git. Both runs set
+`XCL_NETWORK=0` and used the default disabled placeholder-token setting.
+The executable matched the pinned hash before and after the runs.
+
+1. Default startup reached XCL's pre-entry shader preparation. After
+   13,484 of 26,503 records had been processed, the preparation window was
+   closed normally to switch to on-demand translation. XCL logged the
+   cancellation and exited with code 2 before entering the game.
+2. With the documented `XCL_PREPARE=0` setting and no staged corpus,
+   XCL reached the title entry point at 1.071 s, the
+   `D3D12XboxCreateDevice` call at 3.830 s, and the first one-plane
+   `PresentX` at 6.087 s. The final XCL report counted 1,361 presents.
+   Closing the window ended the process at 57.226 s with exit code 0
+   and no crash recorded. Both leases released on process exit.
+
+The first named interface gap was the D3D12.X query for
+`0742a90b-c387-483f-b946-30a7e4e61458` at 4.210 s. XCL
+reported an unknown interface and the title continued to present.
+There was no fatal loader module or XStore failure in the observed run.
+The run establishes title execution and presentation through XCL's backend.
+Entitlement behavior and Project 6's cooperative buffer route still require
+separate evidence. The present counter does not measure rendered image quality.
+[Pinned preparation behavior](https://github.com/xcl-dev/xcl/blob/d52ff48caade1f5350d513bfffd370396dadfeb6/crates/xcl/src/hle/d3d12x/present/preparation.rs#L35-L65)
 
 ## Import routes
 

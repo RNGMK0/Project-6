@@ -18,6 +18,12 @@ hardware.
   events remain open.
   [XCL comparison](docs/XCL_PROVIDER_COMPARISON.md) ·
   [Integration handoff](HANDOFF_INTEGRATION.md#xcl-and-storage-provider-checkpoint)
+- After authorization was confirmed, the pinned XCL offline launch with
+  on-demand shader translation entered the exact title and reached
+  `PresentX` after 6.087 s. Closing the window returned exit code 0
+  after 1,361 reported presents. This is the XCL diagnostic baseline.
+  Project 6 still needs a real buffer event through its own callbacks.
+  [Launch evidence](docs/XCL_PROVIDER_COMPARISON.md#observed-offline-xcl-launch)
 
 ## Native integration milestones (`rage-native-integration`)
 

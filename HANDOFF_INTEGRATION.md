@@ -125,9 +125,13 @@ matched SHA-256
 The pinned XCL checkout includes a loader route for all 37 unresolved
 imports. Several operations are stubs and matching routes alone do not
 establish full title compatibility. XCL supplies a local offline XUser and
-refuses XStore. A supported XCL launch path for this build that preserves
-its original entitlement remains the missing prerequisite. No XCL process
-was launched and the stock loader exit still supplied no first module name.
+refuses XStore. The initial review stopped at the unresolved entitlement
+path. After the user confirmed authorization, a separate offline XCL
+diagnostic entered the title at 1.071 s, reached `PresentX` at 6.087 s,
+and exited normally with 1,361 presents after the window was closed.
+The first named interface warning was a nonfatal D3D12.X query for
+`0742a90b-c387-483f-b946-30a7e4e61458`. The stock loader exit still
+supplied no first module name.
 [Pinned XCL launch requirements and per-import evidence](docs/XCL_PROVIDER_COMPARISON.md)
 
 The exact image calls `DStorageGetFactory` with IID
@@ -140,9 +144,11 @@ Fresh x64 MSVC 19.44 Release builds with `/W4 /WX /EHsc /GR` passed
 The title's guest import still requires a verified loader binding.
 [Storage check and deployment evidence](docs/WINDOWS_HOST.md#directstorage-factory-check)
 
-Next, capture the first unresolved DLL using an authorized stock Windows
-loader trace with file-I/O tracing access. The last attempt failed at trace
-startup with `0x80070005`. For live integration, use an authorized host for
-the pinned build with its original entitlement available. Use its
-cooperative callbacks to record one real buffer's identity through create,
-upload, bind and fence-gated release. No live buffer event has been recorded.
+Next, connect the existing passive session and buffer route to an authorized
+cooperative host for the pinned image. The host must register the loaded
+title base and supply the verified call-site observations and backing span
+for one `grcBuffer`, then supply its root SRV bind and retirement fence.
+Capture create, upload, bind and fence-gated release with one resource
+identity. XCL used its own renderer and supplied none of those Project 6
+callbacks. The separate stock Windows loader trace still needs file-I/O
+tracing access. The last attempt returned `0x80070005`.
