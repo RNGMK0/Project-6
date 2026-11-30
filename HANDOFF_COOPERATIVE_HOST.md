@@ -1,5 +1,51 @@
 # Cooperative Windows host handoff
 
+## Isolated repair and live verification
+
+Branch `repair/cooperative-native-lifetime` preserves `cd72052` and stays
+experimental. Native bind validates device ownership, ensures residency,
+uses the tracked buffer state and pending COPY dependency, and retains
+the native resource through DIRECT submission. The recorder uses the
+exact COPY upload fence and reports the observed CPU wait. Its DIRECT
+receipt identifies the standalone Project 6 list. Release unregisters
+unselected candidates as well, checks the original retirement identity,
+and reports reclamation only after the matching retirement is dequeued
+with observed fence completion. Flush no longer invents a title release.
+
+The first live retry returned attach code 3 because the DLL was outside
+the jump's signed 32-bit range. The repaired installer checked the
+original call bytes and placed an executable relay within reach.
+The second offline run, using create-only mode, verified the same title
+hash, installed the relay and returned attach code 0 at 3.369 s. The
+title entered at 3.371 s and XCL reached `PresentX` at 12.469 s.
+Normal window close returned code 0. XCL reported 611 presents.
+The Project 6 trace contained only `trace_header`. Its validator
+returned INCOMPLETE, zero resources, zero frames. The verified
+`0x4ec5491` create call emitted no callbacks in this run.
+
+Next, identify an exercised buffer create and matching teardown on the
+authorized host. Start with the pinned `0x4ec54f0` and `0x006dc20`
+paths and correlate them with XCL's placed-resource translation.
+Verify the original arguments and backing lifetime before adding a route.
+The next accepted trace must contain a real `buffer_created` and the
+same resource through upload, bind, and fence-gated release.
+The existing stubs remain experimental pending unwind and active-site
+coverage. Raw launch and trace files are kept under the local build
+directory.
+
+Re-run the create-only check from the branch:
+
+```powershell
+$env:P6_COOPERATIVE_HOOKS = 'create'
+pwsh -NoProfile -File tools\with-gpu-lock.ps1 (Get-Command pwsh).Source -NoProfile -File tools\run_live_capture.ps1 -EvidenceDir $evidence -Xcl $localPatchedXcl -HostDll $hostDll
+```
+
+Use a fresh local evidence directory and stage the branch's
+`project6_rage_runtime.dll` beside the local patched XCL executable.
+Use the normal XCL window close to end this diagnostic.
+
+## Original cooperative host checkpoint
+
 Branch `codex/cooperative-renderer-host`, based on recorder tip
 `9086a590d85ac6c9286f92966dca00220cf84e65`. No merge, no change to PR #7,
 PR #9, `main` or the eviction branch.

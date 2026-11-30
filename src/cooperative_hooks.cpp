@@ -13,6 +13,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
@@ -125,30 +126,88 @@ void log_line(const std::string& text) {
 
 struct InstalledHook {
     std::uint8_t* site = nullptr;
+    void* relay = nullptr;
     std::size_t length = 0;
     std::array<std::uint8_t, 8> original{};
 };
 
 std::vector<InstalledHook> g_hooks;
 
+void* allocate_hook_relay(const std::uint8_t* next_instruction, const void* target) {
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    const auto next = reinterpret_cast<std::uintptr_t>(next_instruction);
+    const auto distance = static_cast<std::uintptr_t>((std::numeric_limits<std::int32_t>::max)());
+    const auto minimum = reinterpret_cast<std::uintptr_t>(system.lpMinimumApplicationAddress);
+    const auto maximum = reinterpret_cast<std::uintptr_t>(system.lpMaximumApplicationAddress);
+    const auto lower = std::max(minimum, next > distance ? next - distance : minimum);
+    const auto upper = std::min(maximum, next + distance);
+    const auto granularity = static_cast<std::uintptr_t>(system.dwAllocationGranularity);
+    for (auto cursor = lower; cursor <= upper;) {
+        MEMORY_BASIC_INFORMATION region{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &region, sizeof(region)) == 0) break;
+        const auto end = reinterpret_cast<std::uintptr_t>(region.BaseAddress) + region.RegionSize;
+        const auto address = (cursor + granularity - 1) & ~(granularity - 1);
+        if (region.State == MEM_FREE && address <= upper && address < end &&
+            end - address >= system.dwPageSize) {
+            void* relay = VirtualAlloc(reinterpret_cast<void*>(address), system.dwPageSize,
+                                       MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (relay) {
+                // RIP-indirect jump preserves the original stack, arguments and flags.
+                std::array<std::uint8_t, 14> code{0xff, 0x25};
+                const auto destination = reinterpret_cast<std::uintptr_t>(target);
+                std::memcpy(code.data() + 6, &destination, sizeof(destination));
+                std::memcpy(relay, code.data(), code.size());
+                DWORD previous = 0;
+                if (VirtualProtect(relay, code.size(), PAGE_EXECUTE_READ, &previous) &&
+                    FlushInstructionCache(GetCurrentProcess(), relay, code.size())) return relay;
+                VirtualFree(relay, 0, MEM_RELEASE);
+                return nullptr;
+            }
+        }
+        if (end <= cursor) break;
+        cursor = end;
+    }
+    return nullptr;
+}
+
 bool install_hook(std::uint32_t rva, void* stub, std::size_t length) {
     if (length < 5 || length > 8 || g_state == nullptr) {
         return false;
     }
     auto* site = const_cast<std::uint8_t*>(g_state->base + rva);
-    const auto displacement64 = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(stub)) -
-        static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(site + 5));
+    if (length == 5) {
+        std::int32_t original_displacement = 0;
+        std::memcpy(&original_displacement, site + 1, sizeof(original_displacement));
+        const auto destination = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(site + 5)) +
+            original_displacement;
+        const auto expected = rva == kBufferCreateCall ? p6_hook_create_target : p6_hook_release_target;
+        if (site[0] != 0xe8 || destination != static_cast<std::int64_t>(expected)) return false;
+    } else {
+        constexpr std::array<std::uint8_t, 6> root_call{0xff, 0x90, 0x60, 0x01, 0x00, 0x00};
+        if (length != root_call.size() || std::memcmp(site, root_call.data(), length) != 0) return false;
+    }
+    const auto displacement_from_site = [&](const void* target) {
+        return static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(target)) -
+            static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(site + 5));
+    };
+    auto displacement64 = displacement_from_site(stub);
+    InstalledHook hook;
     if (displacement64 < (std::numeric_limits<std::int32_t>::min)() ||
         displacement64 > (std::numeric_limits<std::int32_t>::max)()) {
-        log_line("hook site " + std::to_string(rva) + ": DLL stub outside rel32 range");
-        return false;
+        hook.relay = allocate_hook_relay(site + 5, stub);
+        if (!hook.relay) {
+            log_line("hook site " + std::to_string(rva) + ": no reachable relay for DLL stub");
+            return false;
+        }
+        displacement64 = displacement_from_site(hook.relay);
     }
-    InstalledHook hook;
     hook.site = site;
     hook.length = length;
     std::memcpy(hook.original.data(), site, length);
     DWORD previous = 0;
     if (!VirtualProtect(site, length, PAGE_EXECUTE_READWRITE, &previous)) {
+        if (hook.relay) VirtualFree(hook.relay, 0, MEM_RELEASE);
         return false;
     }
     site[0] = 0xE9;
@@ -161,6 +220,7 @@ bool install_hook(std::uint32_t rva, void* stub, std::size_t length) {
     VirtualProtect(site, length, previous, &ignored);
     FlushInstructionCache(GetCurrentProcess(), site, length);
     g_hooks.push_back(hook);
+    if (hook.relay) log_line("hook site " + std::to_string(rva) + ": reachable relay installed");
     return true;
 }
 
@@ -172,6 +232,7 @@ void remove_hooks() {
             DWORD ignored = 0;
             VirtualProtect(hook.site, hook.length, previous, &ignored);
             FlushInstructionCache(GetCurrentProcess(), hook.site, hook.length);
+            if (hook.relay) VirtualFree(hook.relay, 0, MEM_RELEASE);
         }
     }
     g_hooks.clear();
@@ -214,7 +275,7 @@ void p6_hook_create_pre(HookContext* context) {
     const auto status = p6_rage_begin_buffer_v1(g_state->session,
         g_state->base + kBufferCreateReturn, reinterpret_cast<const void*>(context->rcx),
         reinterpret_cast<const void*>(context->rdx), &invocation);
-    if (call_index <= 8 && status != BufferProbeStatus::Accepted) {
+    if (call_index <= 8) {
         log_line("create begin #" + std::to_string(call_index) + " status=" +
                  std::to_string(static_cast<int>(status)));
     }
@@ -396,6 +457,7 @@ __declspec(dllexport) int p6_cooperative_attach_v1(const wchar_t* title_path, co
             p6_rage_close_passive_session_v1(session);
             return 2;
         }
+        state->recorder.flush();
         if (!log_path.empty()) {
             static std::ofstream log_file(log_path, std::ios::binary | std::ios::trunc);
             g_log = &log_file;
