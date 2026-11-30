@@ -98,6 +98,10 @@ hardware.
   renderer slots and the checked shutdown tail chain. The authored result
   cases distinguished device success and failure from unchecked EAX. Strict
   Release and all 20 CTests passed. Live device ownership remains open.
+- One verified graphics root SRV binding observes the original guest GPU
+  address before either recording path. The exact mapped WARP fixture
+  resolved root parameter zero to the paired native buffer and rejected a
+  different parameter or address. Strict Release and all 20 CTests passed.
 
 ## Verified baseline
 

@@ -74,6 +74,22 @@ void verify_buffer_routing(const project6::rage_runtime::PassiveSession& session
             "Did not pair the verified lifetime with the native bridge");
     require(bridge.readback_buffer(*first, 0, backing.size()) == std::vector<std::byte>(backing.begin(), backing.end()),
             "Native WARP readback changed the observed backing bytes");
+    std::array<std::byte, 0x127d8> context{};
+    constexpr std::uint64_t list_identity = 0x4444;
+    const auto* list = reinterpret_cast<const void*>(list_identity);
+    set(context, 0xda40, guest_gpu.value);
+    set(context, 0x127c8, list_identity);
+    GraphicsRootSrvObservation root{};
+    const auto* root_site = image + 0x03230e;
+    require(p6_rage_observe_first_graphics_root_srv_v1(&session, root_site, context.data(), list, 0, 0,
+                guest_gpu.value, &root) == DrawProbeStatus::Observed && root.root_parameter == 0 &&
+                bridge.find_by_guest_gpu(GuestGpuAddress{root.guest_gpu_address}) == first,
+            "The original root SRV binding did not resolve to its routed native buffer");
+    require(p6_rage_observe_first_graphics_root_srv_v1(&session, root_site, context.data(), list, 1, 0,
+                guest_gpu.value, &root) == DrawProbeStatus::BindingMismatch && root.guest_gpu_address == 0 &&
+            p6_rage_observe_first_graphics_root_srv_v1(&session, root_site, context.data(), list, 0, 0,
+                guest_gpu.value + 4, &root) == DrawProbeStatus::BindingMismatch,
+            "Allowed a different root parameter or unverified guest GPU address");
     require(!finish_creation(1, original_resource, snapshot), "Replaced a still-routed original lifetime");
     require(!routing.begin_retirement(image + 0x2496d48, object.data()), "Paired an unverified release call site");
 
@@ -98,5 +114,5 @@ void verify_buffer_routing(const project6::rage_runtime::PassiveSession& session
     require(routing.finish_retirement(release_return, object.data(), *final_release, 8) &&
             bridge.retire_completed_fences(8) == 1 && !bridge.find_by_guest_gpu(guest_gpu),
             "The second observed release did not clear the guest GPU lookup");
-    std::cout << "WARP verified authored grcBuffer callbacks through the native bridge, including address reuse\n";
+    std::cout << "WARP verified authored grcBuffer routing, root SRV identity and address reuse\n";
 }

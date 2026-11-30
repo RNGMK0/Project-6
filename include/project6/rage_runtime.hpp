@@ -48,6 +48,7 @@ enum class DrawProbeStatus : std::uint32_t {
     CommandListMismatch,
     PacketUnavailable,
     PacketShapeMismatch,
+    BindingMismatch,
 };
 
 enum DrawContextPresence : std::uint32_t {
@@ -76,6 +77,11 @@ struct NonIndexedDrawObservation {
     std::uint32_t instance_count;
     std::uint32_t first_vertex;
     std::uint32_t first_instance;
+};
+
+struct GraphicsRootSrvObservation {
+    std::uint64_t guest_gpu_address;
+    std::uint32_t root_parameter;
 };
 
 enum class RendererProbeStatus : std::uint32_t {
@@ -214,6 +220,14 @@ extern "C" P6_RAGE_RUNTIME_API DrawProbeStatus p6_rage_observe_nonindexed_draw_v
 extern "C" P6_RAGE_RUNTIME_API DrawProbeStatus p6_rage_observe_inline_nonindexed_draw_v1(
     const PassiveSession* session, const void* original_instruction, const void* render_ctx,
     const void* command_list, const void* next_cursor, NonIndexedDrawObservation* observation) noexcept;
+
+// Snapshot the first graphics root SRV when its root parameter is zero. At
+// the original instruction, capture RSI (context), RDI (list), EDX (base
+// parameter), R14D (range index) and R8 (guest GPU address).
+extern "C" P6_RAGE_RUNTIME_API DrawProbeStatus p6_rage_observe_first_graphics_root_srv_v1(
+    const PassiveSession* session, const void* original_instruction, const void* render_ctx, const void* command_list,
+    std::uint32_t base_parameter, std::uint32_t range_index, std::uint64_t guest_gpu_address,
+    GraphicsRootSrvObservation* observation) noexcept;
 
 // Snapshot the original device result and slot presence. EAX is meaningful
 // only at the checked device initializer return. Nonzero slots can be stale.

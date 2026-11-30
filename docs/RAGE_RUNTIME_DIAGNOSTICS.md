@@ -143,6 +143,15 @@ start vertex and start instance zero. It accepts the two observed command
 headers `0x4003c300` and `0x4003e600`. Both callback paths still need live
 association with a particular pipeline and bound vertex resource.
 
+The graphics root binder has a shared SRV step at `0x03230e`, before its
+vtable call at `0x032321` or inline packet publication at `0x032388`. For the
+first SRV at root parameter zero, `p6_rage_observe_first_graphics_root_srv_v1`
+cross-checks the captured R8 address with `RenderCtx+0xda40` and the original
+list with `RenderCtx+0x127c8`. The WARP routing fixture resolves the observed
+guest GPU address to the native buffer created through the paired callback.
+The active pipeline supplies shader register and space semantics. The
+address lookup covers exact registered buffer bases.
+
 ## Present worker observation
 
 The worker at `0x2481e90` passes its queue in RCX, plane count in EDX, stack

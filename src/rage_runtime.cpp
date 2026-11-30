@@ -42,6 +42,10 @@ constexpr std::uint32_t inline_draw_publish = 0x0bffb2;
 constexpr std::array inline_draw_instructions{
     std::byte{0x48}, std::byte{0x89}, std::byte{0x47}, std::byte{0x18},
 };
+constexpr std::uint32_t graphics_root_srv_read = 0x03230e;
+constexpr std::array graphics_root_srv_instructions{
+    std::byte{0x48}, std::byte{0x8b}, std::byte{0x4f}, std::byte{0x18},
+};
 
 struct DrawInstruction {
     std::uint32_t rva;
@@ -49,6 +53,7 @@ struct DrawInstruction {
 };
 constexpr DrawInstruction nonindexed_draw{nonindexed_draw_call, nonindexed_draw_instructions};
 constexpr DrawInstruction inline_draw{inline_draw_publish, inline_draw_instructions};
+constexpr DrawInstruction first_graphics_root_srv{graphics_root_srv_read, graphics_root_srv_instructions};
 constexpr std::uint32_t renderer_device_slot = 0x75df048;
 constexpr std::uint32_t renderer_queue_slot = 0x8759ff8;
 
@@ -409,7 +414,7 @@ ProbeStatus probe(const wchar_t* path, const void* module, bool map_image, Probe
             return ProbeStatus::LoadedImageMismatch;
         }
     }
-    for (const auto site : {nonindexed_draw, inline_draw}) {
+    for (const auto site : {nonindexed_draw, inline_draw, first_graphics_root_srv}) {
         const auto original = image.backed(site.rva, static_cast<std::uint32_t>(site.bytes.size()),
                                             IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE);
         if (original.size() != site.bytes.size() ||
@@ -509,8 +514,8 @@ bool read_draw_context(const void* context, DrawObservation& out, std::uint64_t*
            read(bytes, 0x12400 - first, out.cached_shading_rate);
 }
 
-DrawProbeStatus read_nonindexed_context(const PassiveSession& session, const void* instruction,
-    const void* render_ctx, const void* command_list, DrawInstruction site, DrawObservation& context) noexcept {
+DrawProbeStatus verify_recording_instruction(const PassiveSession& session, const void* instruction,
+                                             DrawInstruction site) noexcept {
     const auto base = reinterpret_cast<std::uintptr_t>(session.image_base);
     const auto address = reinterpret_cast<std::uintptr_t>(instruction);
     if (address < base || address - base != site.rva) return DrawProbeStatus::UnrecognizedReturnAddress;
@@ -519,7 +524,13 @@ DrawProbeStatus read_nonindexed_context(const PassiveSession& session, const voi
     const auto mapped = std::span(storage).first(site.bytes.size());
     if (!read_mapped(session.image_base, site.rva, mapped) ||
         std::memcmp(mapped.data(), site.bytes.data(), mapped.size()) != 0) return DrawProbeStatus::InstructionMismatch;
+    return DrawProbeStatus::Observed;
+}
 
+DrawProbeStatus read_nonindexed_context(const PassiveSession& session, const void* instruction,
+    const void* render_ctx, const void* command_list, DrawInstruction site, DrawObservation& context) noexcept {
+    const auto status = verify_recording_instruction(session, instruction, site);
+    if (status != DrawProbeStatus::Observed) return status;
     std::uint64_t original_list = 0;
     if (!read_draw_context(render_ctx, context, &original_list)) return DrawProbeStatus::ContextUnavailable;
     if (original_list != reinterpret_cast<std::uintptr_t>(command_list)) return DrawProbeStatus::CommandListMismatch;
@@ -803,6 +814,27 @@ RendererProbeStatus p6_rage_observe_renderer_lifecycle_v1(const PassiveSession* 
         return RendererProbeStatus::Observed;
     }
     return RendererProbeStatus::UnrecognizedInstruction;
+}
+
+DrawProbeStatus p6_rage_observe_first_graphics_root_srv_v1(const PassiveSession* session,
+    const void* original_instruction, const void* render_ctx, const void* command_list, std::uint32_t base_parameter,
+    std::uint32_t range_index, std::uint64_t guest_gpu_address, GraphicsRootSrvObservation* observation) noexcept {
+    if (!observation) return DrawProbeStatus::InvalidArgument;
+    *observation = {};
+    if (!session || !original_instruction || !render_ctx || !command_list) return DrawProbeStatus::InvalidArgument;
+    const auto status = verify_recording_instruction(*session, original_instruction, first_graphics_root_srv);
+    if (status != DrawProbeStatus::Observed) return status;
+    if (base_parameter != 0 || range_index != 0 || guest_gpu_address == 0) return DrawProbeStatus::BindingMismatch;
+
+    std::uint64_t stored_list = 0, stored_srv = 0;
+    if (!read_mapped(render_ctx, 0x127c8, std::as_writable_bytes(std::span(&stored_list, 1))) ||
+        !read_mapped(render_ctx, 0x0da40, std::as_writable_bytes(std::span(&stored_srv, 1)))) {
+        return DrawProbeStatus::ContextUnavailable;
+    }
+    if (stored_list != reinterpret_cast<std::uintptr_t>(command_list)) return DrawProbeStatus::CommandListMismatch;
+    if (stored_srv != guest_gpu_address) return DrawProbeStatus::BindingMismatch;
+    *observation = GraphicsRootSrvObservation{stored_srv, 0};
+    return DrawProbeStatus::Observed;
 }
 
 BufferProbeStatus p6_rage_begin_buffer_v1(const PassiveSession* session, const void* original_return_address,

@@ -56,6 +56,9 @@ Review the latest shared backend branches before each integration round.
   arguments and original HRESULT. The lifecycle callback reports the checked
   device result, subsystem completion and shutdown entry. The exact probe
   checks 22 entry prefixes and nine renderer storage locations.
+- At the shared graphics SRV step, the first observed root parameter can
+  resolve its exact guest GPU address to the paired native buffer. The same
+  mapped WARP fixture checks bad slot and bad address cases.
   [Lifecycle notes](docs/RAGE_RENDERER_LIFECYCLE.md)
 
 ## Prioritized backlog
@@ -63,8 +66,9 @@ Review the latest shared backend branches before each integration round.
 1. Capture a typed engine-originated event from a licensing-preserving offline
    host. Use the opt-in buffer route to verify one live creation, byte transfer,
    and release through the native D3D12 resource lifetime.
-2. Capture the recorded UInt32 pipeline's original vertex bytes and draw range.
-   Use the paired WARP and RTX readbacks as the regression baseline.
+2. Capture the active PSO, root SRV and draw range together in the running
+   title. Use the paired WARP and RTX readbacks as the regression baseline
+   for executing the original buffer and shader pair on the native backend.
 3. Capture the checked device startup result and join the worker submission
    to a present by frame token, queue identity and observed fence progress.
 4. Generalize shader lowering from additional observed PSOs and explicit
