@@ -15,6 +15,7 @@ struct RendererTraceFence {
 };
 
 struct RendererTraceRecorderOptions {
+    std::string origin_kind{"live_session"};
     std::string session_id{"warp-authored"};
     std::string origin_id{"warp-authored-buffer-lifecycle"};
     std::string capture_run_id{"capture-warp-authored-0001"};

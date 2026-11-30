@@ -340,6 +340,10 @@ class ScarlettRhiBridge {
   [[nodiscard]] std::vector<std::byte> readback_texture_mip(HostResourceId id, std::uint32_t mip = 0);
   [[nodiscard]] std::vector<std::byte> readback_buffer(HostResourceId id, std::size_t offset, std::size_t bytes);
 
+  /// Issues a real root-SRV bind of a routed native buffer on the device's
+  /// DIRECT command list and submits it. The fence covers that submission.
+  bool bind_observed_buffer_srv(HostResourceId id, std::uint64_t* fence);
+
   /// Queues a resource for destruction only once GPU/queue progress passes `completion_fence` and its D3D12 fence.
   void schedule_retire(HostResourceId id, std::uint64_t completion_fence);
   std::size_t retire_completed_fences(std::uint64_t completed_fence);

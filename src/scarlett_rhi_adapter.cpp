@@ -719,6 +719,25 @@ std::vector<std::byte> ScarlettRhiBridge::readback_buffer(HostResourceId id,
   return data;
 }
 
+bool ScarlettRhiBridge::bind_observed_buffer_srv(HostResourceId id, std::uint64_t* fence) {
+  if (fence == nullptr) {
+    throw std::invalid_argument("bind_observed_buffer_srv requires an output fence");
+  }
+  std::lock_guard lock(mutex_);
+  flush_barriers_locked();
+  auto it = resources_.find(id.value);
+  if (it == resources_.end()) {
+    return false;
+  }
+  auto* buffer = std::get_if<project6::rhi::Device::Buffer>(&it->second.handle);
+  if (buffer == nullptr) {
+    return false;
+  }
+  *fence = host_device_.bind_buffer_srv(*buffer);
+  it->second.meta.state = EngineResourceState::ShaderResource;
+  return true;
+}
+
 void ScarlettRhiBridge::schedule_retire(HostResourceId id, std::uint64_t completion_fence) {
   std::lock_guard lock(mutex_);
   schedule_retire_locked(id, completion_fence);

@@ -670,6 +670,7 @@ struct Device::State {
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> commands;
+    ComPtr<ID3D12RootSignature> bind_root;
     ComPtr<ID3D12Fence> fence;
     FenceEvent event;
     mutable std::mutex queue_mutex;
@@ -1645,6 +1646,56 @@ struct Device::State {
             *out_fence = complete;
         }
         return present_status;
+    }
+
+    // Real root-SRV bind + submission used by the cooperative host. No draw is
+    // needed to make the resource reach the native command list; the bind and
+    // the submission are the evidence the trace records.
+    UINT64 bind_srv(ID3D12Resource* resource) {
+        if (resource == nullptr) {
+            throw std::invalid_argument("bind_srv requires a native resource");
+        }
+        const std::lock_guard lock(queue_mutex);
+        const auto complete = next_completion();
+        ensure_bind_root_locked();
+        check(allocator->Reset(), "Reset cooperative bind allocator");
+        check(commands->Reset(allocator.Get(), nullptr), "Reset cooperative bind command list");
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = resource;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        commands->ResourceBarrier(1, &barrier);
+        commands->SetGraphicsRootSignature(bind_root.Get());
+        commands->SetGraphicsRootShaderResourceView(0, resource->GetGPUVirtualAddress());
+        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        commands->ResourceBarrier(1, &barrier);
+        check(commands->Close(), "Close cooperative bind command list");
+        execute(commands.Get());
+        signal(complete);
+        return complete;
+    }
+
+    void ensure_bind_root_locked() {
+        if (bind_root) {
+            return;
+        }
+        D3D12_ROOT_PARAMETER parameter{};
+        parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_ROOT_SIGNATURE_DESC desc{};
+        desc.NumParameters = 1;
+        desc.pParameters = &parameter;
+        desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS |
+                     D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS |
+                     D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS;
+        ComPtr<ID3DBlob> signature;
+        ComPtr<ID3DBlob> error;
+        check(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1,
+                  signature.GetAddressOf(), error.GetAddressOf()), "Serialize cooperative bind root signature");
+        check(device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(),
+                  IID_PPV_ARGS(bind_root.GetAddressOf())), "Create cooperative bind root signature");
     }
 
     CopyFenceObservation copy_fence_observation() const {
@@ -3068,6 +3119,14 @@ void Device::transition_texture(const Texture2D& texture, ResourceState new_stat
 void Device::transition_buffer(const Buffer& buffer, ResourceState new_state) const {
     const BufferBarrier single{&buffer, new_state};
     transition_barriers({}, std::span<const BufferBarrier>(&single, 1U));
+}
+
+std::uint64_t Device::bind_buffer_srv(const Buffer& buffer) const {
+    if (!buffer.resource_ || !buffer.resource_->buffer) {
+        throw std::invalid_argument("bind_buffer_srv requires a live buffer");
+    }
+    buffer.resource_->last_direct_fence = state_->bind_srv(buffer.resource_->buffer.Get());
+    return buffer.resource_->last_direct_fence;
 }
 
 void Device::transition_barriers(std::span<const TextureBarrier> textures,

@@ -430,6 +430,13 @@ public:
     void transition_barriers(std::span<const TextureBarrier> textures,
                              std::span<const BufferBarrier> buffers = {}) const;
 
+    // Records a real native bind of `buffer` as graphics root SRV 0 on a DIRECT
+    // command list and submits it. This is a genuine D3D12 submission, not a
+    // bookkeeping event; the returned fence covers the command list. It is used
+    // by the cooperative host to prove the Project 6 buffer reached a native
+    // command list. Throws on a backend or device failure.
+    [[nodiscard]] std::uint64_t bind_buffer_srv(const Buffer& buffer) const;
+
     void advance_frame() const;
     void set_vram_budget_override(std::uint64_t bytes) const;
     std::size_t trim_vram_to_budget(std::uint64_t target_budget_bytes = 0ULL) const;
