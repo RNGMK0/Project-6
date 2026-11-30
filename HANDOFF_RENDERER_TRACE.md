@@ -1,5 +1,14 @@
 # Renderer trace validation handoff
 
+## Current foundation on main
+
+PR #9 landed as `07247fc` after retargeting to `main`. Its generated-trace
+gate checks the COPY upload and wait, DIRECT readback, and one resource
+generation through retirement. The authored fixture expects an incomplete
+buffer at native bind and zero frames. The first live Project 6 lifecycle
+remains open.
+[Consolidated verification](HANDOFF_PR_INTEGRATION.md)
+
 Status: offline validator ready for the first renderer capture.
 
 - Branch: `opencode/renderer-trace-validation`
@@ -213,8 +222,8 @@ provenance, malformed JSON, and unsupported schema.
 The authored fixture reads back on DIRECT after the COPY upload and records
 completion on both timelines. The generated-trace test verifies the same
 resource generation throughout, checks the observed fences, and requires
-the absence of a native bind, draw and present. PR #9 remains stacked on
-PR #7 until that PR is integrated into main.
+the absence of a native bind, draw and present. PR #9 was retargeted after
+PR #7 landed and is now integrated into main.
 
 The recorder branch adds three buffer events without changing the required
 lifecycle stages:
@@ -231,7 +240,7 @@ recorder trace validates as `incomplete` with the single buffer missing
 `buffer_bind` and no frame events, which is what that fixture actually
 observed.
 
-### Verified recorder tip (2026-11-30)
+### Historical recorder branch verification (2026-11-30)
 
 - Branch `codex/one-buffer-recorder`, PR #9 (draft, base
   `codex/windows-compat-host`).
@@ -247,9 +256,8 @@ observed.
   both `warp` completed successfully. The live branch tip is
   `git rev-parse codex/one-buffer-recorder` and its runs are listed at
   https://github.com/RNGMK0/Project-6/actions?query=branch%3Acodex%2Fone-buffer-recorder.
-- Next action: review/merge after PR #7; a complete live buffer lifecycle needs
-  the authorized cooperative host to map the pinned image and expose a real
-  Project 6 bind (then a draw and present for the frame path).
+- PR #9 is now merged. The next capture needs a game-created buffer and an
+  observed Project 6 bind. Frame proof also requires a draw and present.
 
 ## Next integration action
 

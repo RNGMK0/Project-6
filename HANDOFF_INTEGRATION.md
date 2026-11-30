@@ -1,5 +1,14 @@
 # Native RAGE integration handoff
 
+## Current foundation on main
+
+Code baseline `07247fc` includes the Windows diagnostics from PR #7 and the
+authored trace recorder from PR #9, on top of PR #10's deferred mip
+retirement. Start here for integration work. The generated trace has an
+incomplete buffer at native bind and zero frames. The original title
+provider binding and first live Project 6 buffer lifecycle remain open.
+[Consolidated verification and isolated host reference](HANDOFF_PR_INTEGRATION.md)
+
 Work in `D:\Project 6\rhi-integration` on `rage-native-integration`.
 Freebuff owns `D:\Project 6\rhi`. Integration began at `259699f`, including
 XMem G1–G3. PR #4 merged to `main` as `63c3539` with an identical tree. The
@@ -139,7 +148,7 @@ only buffer missing evidence `buffer_bind` and `no frame events`. This is the
 honest outcome: the fixture observes upload, CPU wait, address resolution,
 readback and fence-gated retirement, but no native bind, draw or present.
 
-### Verified tip (2026-11-30)
+### Historical recorder branch verification (2026-11-30)
 
 - Branch `codex/one-buffer-recorder`, PR #9 (draft, base
   `codex/windows-compat-host`).
@@ -160,9 +169,9 @@ readback and fence-gated retirement, but no native bind, draw or present.
 - Live branch tip and its CI: `git rev-parse codex/one-buffer-recorder` and
   https://github.com/RNGMK0/Project-6/actions?query=branch%3Acodex%2Fone-buffer-recorder
   (stable, always resolves to the current head).
-- Next action: review/merge after PR #7. A complete live buffer lifecycle
-  needs the authorized cooperative host to map the pinned image and expose a
-  real Project 6 bind (then draw/present for the frame path).
+- PR #9 is now merged. A complete live buffer lifecycle still needs a
+  game-created resource and a native Project 6 bind. Frame proof also
+  requires a draw and present.
 
 ### Exact connection still needed for a game-created buffer
 
@@ -199,7 +208,7 @@ commit `9779987`. The `CMakeLists.txt` resolution keeps the
 registrations. A fresh strict x64 MSVC 19.44 Release build with
 `/W4 /WX /EHsc /GR` passed and all 28 CTests passed on the merged tree.
 
-### Verified tip (2026-11-30)
+### Historical Windows host branch verification (2026-11-30)
 
 - Branch `codex/windows-compat-host`, PR #7 (draft, base `main`).
 - Verified code tip: `421b9c22c43c9325ab933512cffa5389ec3855a0` (merge
@@ -217,8 +226,8 @@ registrations. A fresh strict x64 MSVC 19.44 Release build with
 - Live branch tip and its CI: `git rev-parse codex/windows-compat-host` and
   https://github.com/RNGMK0/Project-6/actions?query=branch%3Acodex%2Fwindows-compat-host
   (stable, always resolves to the current head).
-- Next action: maintainer review and merge PR #7. PR #9 is stacked on this
-  branch; live buffer/frame tests still need the authorized cooperative host.
+- PR #7 is now merged. Live buffer and frame verification still require an
+  authorized cooperative host.
 
 The stock Windows launch under the shared GPU lock created a process and
 then exited with `0xC0000135` (`STATUS_DLL_NOT_FOUND`). Preflight found seven
