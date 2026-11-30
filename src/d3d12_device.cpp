@@ -1598,6 +1598,10 @@ struct Device::State {
         return present_status;
     }
 
+    CopyFenceObservation copy_fence_observation() const {
+        return {copy_sequence.load(), copy_queue_fence ? copy_queue_fence->GetCompletedValue() : 0ULL};
+    }
+
     std::uint64_t current_fence() const {
         const std::lock_guard lock(queue_mutex);
         return sequence.load();
@@ -2931,6 +2935,10 @@ PresentStatus Device::present(const WindowSurface& surface, const Texture2D& sou
 
 std::uint64_t Device::current_fence() const noexcept {
     return state_->current_fence();
+}
+
+CopyFenceObservation Device::copy_fence_observation() const noexcept {
+    return state_->copy_fence_observation();
 }
 
 std::uint64_t Device::completed_fence() const {

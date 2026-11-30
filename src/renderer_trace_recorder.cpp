@@ -97,6 +97,33 @@ void RendererTraceRecorder::buffer_synchronize(std::string_view buffer_id, std::
                                     ",\"wait_fence\":" + fence_json(wait_fence));
 }
 
+void RendererTraceRecorder::buffer_wait_observed(std::string_view buffer_id, std::uint32_t generation,
+                                                 std::string_view wait_kind,
+                                                 const RendererTraceFence& fence) {
+    event("buffer_wait_observed", key_fields(buffer_id, generation) +
+                                     ",\"wait_kind\":" + quoted(wait_kind) +
+                                     ",\"queue_id\":" + quoted(fence.queue_id) +
+                                     ",\"fence\":" + fence_json(fence));
+}
+
+void RendererTraceRecorder::buffer_address_resolved(std::string_view buffer_id, std::uint32_t generation,
+                                                    std::uint64_t gpu_address, std::string_view queue_id) {
+    event("buffer_resolve", key_fields(buffer_id, generation) +
+                                ",\"gpu_address\":" + std::to_string(gpu_address) +
+                                ",\"queue_id\":" + quoted(queue_id));
+}
+
+void RendererTraceRecorder::buffer_readback(std::string_view buffer_id, std::uint32_t generation,
+                                            std::string_view queue_id, std::string_view queue_kind,
+                                            const RendererTraceFence& fence, std::size_t bytes) {
+    event("buffer_readback", key_fields(buffer_id, generation) +
+                                 ",\"queue_id\":" + quoted(queue_id) +
+                                 ",\"queue_kind\":" + quoted(queue_kind) +
+                                 ",\"direction\":\"gpu_to_cpu\"" +
+                                 ",\"bytes\":" + std::to_string(bytes) +
+                                 ",\"fence\":" + fence_json(fence));
+}
+
 void RendererTraceRecorder::buffer_bind(std::string_view buffer_id, std::uint32_t generation,
                                         std::string_view queue_id, std::string_view queue_kind,
                                         std::string_view command_list_id, std::string_view frame_id,

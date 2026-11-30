@@ -46,6 +46,22 @@ public:
                             const RendererTraceFence& signal_fence,
                             const RendererTraceFence& wait_fence);
 
+    // A wait the host actually performed, kept separate from the submission that
+    // produced the fence. A CPU wait that observed a queue fence complete is
+    // completion evidence for that queue; it is not a new submission.
+    void buffer_wait_observed(std::string_view buffer_id, std::uint32_t generation,
+                              std::string_view wait_kind, const RendererTraceFence& fence);
+
+    // A guest GPU address lookup resolved to the native buffer. Resolution is
+    // not a native bind: emit `buffer_bind` only when a Project 6 bind is seen.
+    void buffer_address_resolved(std::string_view buffer_id, std::uint32_t generation,
+                                 std::uint64_t gpu_address, std::string_view queue_id);
+
+    // A GPU readback of the buffer. It is a GPU read use, but it is not a bind.
+    void buffer_readback(std::string_view buffer_id, std::uint32_t generation,
+                         std::string_view queue_id, std::string_view queue_kind,
+                         const RendererTraceFence& fence, std::size_t bytes);
+
     void buffer_bind(std::string_view buffer_id, std::uint32_t generation, std::string_view queue_id,
                      std::string_view queue_kind, std::string_view command_list_id,
                      std::string_view frame_id, std::string_view submission_id);

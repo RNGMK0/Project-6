@@ -27,13 +27,26 @@ void set(std::array<std::byte, N>& storage, std::size_t offset, T value) {
 } // namespace
 
 // Replays the authored WARP buffer-routing lifecycle through the cooperative
-// callbacks' native half and records it. There is deliberately no draw or
-// present: the trace is a buffer-lifecycle capture, so the validator must
-// report the frame path incomplete until a real draw and present exist.
+// callbacks' native half and records it. There is deliberately no native bind,
+// draw, or present: the trace is upload, address resolution, readback and
+// fence-gated retirement. The validator must therefore report the buffer
+// lifecycle incomplete at `buffer_bind` and the frame path incomplete until a
+// real draw and present exist.
+//
+// The native upload's fence comes from Device::copy_fence_observation(). The
+// bridge's TransferRecord::fence_value is only a transfer-log sequence number
+// and is intentionally not used as a fence.
 int main(int argc, char** argv) {
     const std::string trace_path = argc > 1 ? argv[1] : "renderer-trace-warp.jsonl";
     try {
         project6::rhi::Device device(project6::rhi::Adapter::Warp);
+
+        // Advance the COPY timeline with an unrelated raw upload so the created
+        // buffer's native fence cannot be confused with the bridge counter.
+        auto scratch = device.create_buffer(0x40);
+        std::array<std::byte, 0x40> scratch_bytes{};
+        device.upload(scratch, 0, scratch_bytes);
+
         AdapterActivationOptions options;
         options.opt_in_enabled = true;
         options.build_identity = {ScarlettBuildConstants::kTimeDateStamp, ScarlettBuildConstants::kImageBase,
@@ -63,8 +76,14 @@ int main(int argc, char** argv) {
 
         const auto transfers = bridge.transfer_log();
         require(!transfers.empty() && transfers.back().target == id,
-                "The native upload did not record its observed transfer fence");
-        const std::uint64_t upload_fence = transfers.back().fence_value;
+                "The native upload did not record its bridge transfer entry");
+        const std::uint64_t transfer_counter = transfers.back().fence_value;
+        const auto upload_fences = device.copy_fence_observation();
+        require(upload_fences.submitted != 0U, "The native upload signalled no COPY fence");
+        require(upload_fences.submitted != transfer_counter,
+                "The bridge transfer counter was used as the COPY fence");
+        require(upload_fences.completed >= upload_fences.submitted,
+                "The synchronous upload did not observe COPY completion");
 
         std::ofstream out(trace_path, std::ios::binary);
         require(out.good(), "Cannot open the trace output path");
@@ -73,26 +92,27 @@ int main(int argc, char** argv) {
         RendererTraceRecorder recorder(out, recorder_options);
 
         recorder.buffer_created("grc-buffer", 1U, id.value, guest_cpu.value, guest_gpu.value, "0x4ec5496");
-        recorder.buffer_upload("grc-buffer", 1U, "copy-q", "copy", {"copy-q", upload_fence}, "copy-sub-1");
-
-        // The authored path uploads synchronously; observe both queue frontiers
-        // rather than assuming either value.
-        device.wait_idle();
-        const std::uint64_t upload_completed = device.completed_fence();
-        recorder.buffer_fence_completed("grc-buffer", 1U, {"copy-q", upload_fence});
-        recorder.buffer_synchronize("grc-buffer", 1U, "copy-q", "direct-q",
-                                    {"copy-q", upload_fence}, {"direct-q", upload_completed});
+        recorder.buffer_upload("grc-buffer", 1U, "copy-q", "copy",
+                               {"copy-q", upload_fences.submitted}, "copy-sub-1");
+        // The authored path uploads synchronously and waits on the CPU for the
+        // COPY fence. That observed wait is completion evidence, recorded apart
+        // from the submission.
+        recorder.buffer_wait_observed("grc-buffer", 1U, "cpu", {"copy-q", upload_fences.completed});
 
         require(bridge.find_by_guest_gpu(guest_gpu) == id,
                 "The native binding did not resolve from the observed guest GPU address");
-        require(bridge.readback_buffer(id, 0, backing.size()) == std::vector<std::byte>(backing.begin(), backing.end()),
-                "Native WARP readback changed the observed backing bytes");
-        recorder.buffer_bind("grc-buffer", 1U, "direct-q", "direct", "cl-frame-1", "frame-1", "sub-1");
+        recorder.buffer_address_resolved("grc-buffer", 1U, guest_gpu.value, "direct-q");
 
-        // A real GPU read is the last use. Its fence is the device frontier.
-        (void)bridge.readback_buffer(id, 0, backing.size());
-        const std::uint64_t last_use = device.current_fence();
-        recorder.buffer_last_use("grc-buffer", 1U, "direct-q", {"direct-q", last_use}, "sub-1");
+        const auto readback = bridge.readback_buffer(id, 0, backing.size());
+        require(readback == std::vector<std::byte>(backing.begin(), backing.end()),
+                "Native WARP readback changed the observed backing bytes");
+        const auto readback_fences = device.copy_fence_observation();
+        require(readback_fences.completed >= readback_fences.submitted,
+                "The synchronous readback did not observe COPY completion");
+        // A GPU readback is a read use, not a native bind.
+        recorder.buffer_readback("grc-buffer", 1U, "copy-q", "copy",
+                                 {"copy-q", readback_fences.submitted}, readback.size());
+        recorder.buffer_fence_completed("grc-buffer", 1U, {"copy-q", readback_fences.completed});
 
         recorder.buffer_release_requested("grc-buffer", 1U, "0x2496d47", "destroy");
         bridge.schedule_retire(id, device.current_fence());
@@ -102,19 +122,25 @@ int main(int argc, char** argv) {
         // Reclamation is recorded only after the host observes completion.
         device.wait_idle();
         const std::uint64_t completed = device.completed_fence();
-        recorder.buffer_fence_completed("grc-buffer", 1U, {"direct-q", completed});
+        const auto reclaim_fences = device.copy_fence_observation();
+        require(reclaim_fences.completed >= readback_fences.submitted,
+                "COPY completion regressed before reclamation");
         const std::size_t retired = bridge.retire_completed_fences(completed);
         require(retired == 1U && bridge.pending_retirement_count() == 0U,
                 "Native reclamation did not follow the observed fence completion");
-        recorder.buffer_reclaimed("grc-buffer", 1U, {"direct-q", completed});
+        recorder.buffer_reclaimed("grc-buffer", 1U, {"copy-q", reclaim_fences.completed});
         recorder.flush();
         out.close();
         require(out.good(), "Writing the renderer trace failed");
 
         std::cout << "Recorded one buffer lifecycle to " << trace_path << '\n'
-                  << "buffer_created resource=" << id.value << " upload_fence=" << upload_fence
-                  << " last_use=" << last_use << " reclaimed_at=" << completed << '\n'
-                  << "frame lifecycle intentionally has no draw or present\n";
+                  << "buffer_created resource=" << id.value
+                  << " transfer_counter=" << transfer_counter
+                  << " upload_fence=" << upload_fences.submitted
+                  << " upload_completed=" << upload_fences.completed
+                  << " readback_fence=" << readback_fences.submitted
+                  << " reclaimed_at=" << reclaim_fences.completed << '\n'
+                  << "no native bind, draw or present observed; validator stays incomplete\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "renderer trace recorder failed: " << error.what() << '\n';
