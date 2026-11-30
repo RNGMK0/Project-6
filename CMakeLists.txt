@@ -26,7 +26,7 @@ target_compile_features(project6_pe_imports PUBLIC cxx_std_20)
 add_executable(p6_pe_import_inventory tools/pe_import_inventory.cpp)
 target_link_libraries(p6_pe_import_inventory PRIVATE project6_pe_imports)
 
-add_library(project6_shader_container STATIC src/shader_container.cpp)
+add_library(project6_shader_container STATIC src/shader_container.cpp src/priv_root_signature.cpp)
 target_include_directories(project6_shader_container PUBLIC include)
 target_compile_features(project6_shader_container PUBLIC cxx_std_20)
 
@@ -68,6 +68,10 @@ if(BUILD_TESTING)
     target_link_libraries(p6_shader_container_test PRIVATE project6_shader_container)
     add_test(NAME rhi.shader_container COMMAND p6_shader_container_test)
 
+    add_executable(p6_priv_root_signature_test tests/priv_root_signature.cpp)
+    target_link_libraries(p6_priv_root_signature_test PRIVATE project6_shader_container)
+    add_test(NAME rhi.priv_root_signature COMMAND p6_priv_root_signature_test)
+
     add_executable(rhi_linear_texture_test tests/linear_texture.cpp)
     target_link_libraries(rhi_linear_texture_test PRIVATE project6_linear_texture)
     add_test(NAME rhi.linear_texture COMMAND rhi_linear_texture_test)
@@ -78,8 +82,15 @@ if(BUILD_TESTING)
 endif()
 
 if(WIN32)
+    add_library(project6_native_shader_lowering STATIC src/native_shader_lowering.cpp)
+    target_include_directories(project6_native_shader_lowering PUBLIC include)
+    target_compile_features(project6_native_shader_lowering PUBLIC cxx_std_20)
+    target_compile_definitions(project6_native_shader_lowering PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(project6_native_shader_lowering PRIVATE bcrypt)
+    target_link_libraries(p6_shader_inventory PRIVATE project6_native_shader_lowering)
+
     add_library(project6_rhi STATIC src/d3d12_device.cpp src/d3d12_descriptor_slots.cpp
-                                    src/d3d12_descriptor_pool.cpp
+                                    src/d3d12_descriptor_pool.cpp src/d3d12_priv_root_signature.cpp
                                     src/d3d12_root_signature.cpp src/memory_contracts.cpp
                                     src/texture_replay.cpp)
     target_include_directories(project6_rhi PUBLIC include)
@@ -87,7 +98,7 @@ if(WIN32)
     target_compile_definitions(project6_rhi PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_link_libraries(project6_rhi PUBLIC project6_descriptors project6_linear_texture project6_vram
                           project6_pipeline_cache
-                          PRIVATE project6_constants d3d12 dxgi d3dcompiler user32 psapi)
+                          PRIVATE project6_constants project6_shader_container d3d12 dxgi d3dcompiler user32 psapi)
 
     add_library(project6_scarlett_abi STATIC src/scarlett_rhi_adapter.cpp)
     target_include_directories(project6_scarlett_abi PUBLIC include)
@@ -95,7 +106,41 @@ if(WIN32)
     target_link_libraries(project6_scarlett_abi PUBLIC project6_rhi project6_xbox_texture_layout
                           project6_shader_container)
 
+    add_library(project6_rage_runtime SHARED src/rage_runtime.cpp)
+    target_include_directories(project6_rage_runtime PUBLIC include)
+    target_compile_features(project6_rage_runtime PUBLIC cxx_std_20)
+    target_compile_definitions(project6_rage_runtime PRIVATE
+        PROJECT6_RAGE_RUNTIME_EXPORTS WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(project6_rage_runtime PRIVATE bcrypt)
+
+    add_library(project6_rage_buffer_routing STATIC src/rage_buffer_routing.cpp)
+    target_include_directories(project6_rage_buffer_routing PUBLIC include)
+    target_compile_features(project6_rage_buffer_routing PUBLIC cxx_std_20)
+    target_link_libraries(project6_rage_buffer_routing PUBLIC project6_rage_runtime project6_scarlett_abi)
+
+    add_executable(p6_rage_probe tools/rage_probe.cpp)
+    target_link_libraries(p6_rage_probe PRIVATE project6_rage_runtime)
+
     if(BUILD_TESTING)
+        add_executable(p6_native_pixel_lowering_test tests/native_pixel_lowering.cpp)
+        target_link_libraries(p6_native_pixel_lowering_test PRIVATE project6_native_shader_lowering)
+        add_test(NAME rhi.native_pixel_lowering COMMAND p6_native_pixel_lowering_test)
+
+        add_executable(p6_d3d12_native_pixel_test tests/d3d12_native_pixel.cpp)
+        target_link_libraries(p6_d3d12_native_pixel_test PRIVATE project6_rhi project6_shader_container
+                              project6_native_shader_lowering d3d12 dxgi)
+
+        add_test(NAME rhi.rage_runtime_rejects_unrelated_image COMMAND p6_rage_probe --self-test)
+
+        add_executable(p6_rage_observation_test tests/rage_observation.cpp tests/rage_buffer_routing.cpp)
+        target_compile_definitions(p6_rage_observation_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+        target_link_libraries(p6_rage_observation_test PRIVATE project6_rage_buffer_routing)
+        add_test(NAME rhi.rage_runtime_rejects_unregistered_host COMMAND p6_rage_observation_test)
+
+        add_executable(p6_d3d12_priv_root_signature_test tests/d3d12_priv_root_signature.cpp)
+        target_link_libraries(p6_d3d12_priv_root_signature_test PRIVATE project6_rhi d3d12)
+        add_test(NAME rhi.d3d12.priv_root_signature COMMAND p6_d3d12_priv_root_signature_test)
+
         add_executable(rhi_root_signature_test tests/d3d12_root_signature.cpp)
         target_link_libraries(rhi_root_signature_test PRIVATE project6_rhi d3d12 dxgi)
         add_test(NAME rhi.warp.root_signature COMMAND rhi_root_signature_test)

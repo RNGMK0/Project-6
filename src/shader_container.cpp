@@ -385,11 +385,14 @@ std::optional<XboxDxilExtensionMetadata> parse_xbox_dxil_extensions(std::span<co
     if (bitcode_start >= xdat_offset + 12 &&
         read_fourcc(program_span, xdat_offset) == xdat_magic) {
         const std::uint32_t count = read_word(program_span, xdat_offset + 4);
-        if (count <= max_xdat_entries &&
-            xdat_offset + 12 + static_cast<std::size_t>(count) * 12 <= program_span.size()) {
+        if (count > max_xdat_entries) throw std::runtime_error("XDAT entry count exceeds the supported range");
+        const auto table_end = xdat_offset + 12 + static_cast<std::size_t>(count) * 12;
+        if (table_end > bitcode_start) throw std::runtime_error("XDAT entry table overlaps the bitcode range");
+        {
             meta.has_xdat = true;
             any = true;
             meta.xdat_entry_kinds.reserve(count);
+            bool seen_xbch = false;
             for (std::uint32_t i = 0; i < count; ++i) {
                 const std::size_t rec = xdat_offset + 12 + static_cast<std::size_t>(i) * 12;
                 const std::uint32_t kind = read_word(program_span, rec);
@@ -403,7 +406,16 @@ std::optional<XboxDxilExtensionMetadata> parse_xbox_dxil_extensions(std::span<co
                     }
                     if (kind == 0x0du && blob.size() >= 0x18u && read_fourcc(blob, 0) == xbch_magic) {
                         meta.xbch_unpacked_bytes = read_qword(blob, 16);
+                        const bool before_bitcode = blob_off <= bitcode_start && blob_size <= bitcode_start - blob_off;
+                        const bool after_bitcode = blob_off >= bitcode_start + bitcode_size;
+                        if (!seen_xbch && blob_off >= table_end && (before_bitcode || after_bitcode)) {
+                            meta.xbch_range = XboxNativeBlobRange{blob_off, blob_size};
+                        }
                     }
+                }
+                if (kind == 0x0du) {
+                    if (seen_xbch) meta.xbch_range.reset();
+                    seen_xbch = true;
                 }
             }
         }
@@ -446,11 +458,13 @@ ShaderProgramMetadata dxil_program(std::span<const std::byte> body) {
 
     auto result = program_version(read_word(body, 0), ShaderProgramEncoding::Dxil);
     const auto version = read_word(body, bitcode_header_offset + word_bytes);
+    const auto bitcode_start = bitcode_header_offset + offset;
+    const bool has_bitcode_magic = size >= 4 && read_word(body, bitcode_start) == 0xdec04342U;
     result.dxil = DxilBitcodeMetadata{static_cast<std::uint8_t>((version >> 8) & 0xff),
-                                     static_cast<std::uint8_t>(version & 0xff), size};
+                                     static_cast<std::uint8_t>(version & 0xff), size, has_bitcode_magic};
     result.xbox = parse_xbox_dxil_extensions(
         body.first(static_cast<std::size_t>(words) * word_bytes),
-        bitcode_header_offset + offset,
+        bitcode_start,
         size);
     return result;
 }
@@ -802,7 +816,9 @@ std::vector<std::byte> unpack_dce7_shader_blob(std::span<const std::byte> blob) 
     throw std::runtime_error("Unsupported 0xDCE7 shader compression mode");
 }
 
-FssmInventory unpack_xbch_fssm(std::span<const std::byte> xbch_blob) {
+namespace {
+
+FssmInventory read_xbch_fssm(std::span<const std::byte> xbch_blob, std::vector<FssmNativeStage>* native) {
     if (xbch_blob.size() < 0x18U || read_fourcc(xbch_blob, 0U) != xbch_magic) {
         throw std::runtime_error("Missing XBCH magic");
     }
@@ -869,16 +885,45 @@ FssmInventory unpack_xbch_fssm(std::span<const std::byte> xbch_blob) {
         if (vgprs > 256U) {
             throw std::runtime_error("Implausible VGPR count in FSSM record");
         }
-        out.stages.push_back(FssmStageSummary{
+        const FssmStageSummary stage{
             s.stage,
             (flags & (1U << 5U)) == 0U,
             vgprs,
             layout_count,
             used_count,
             code_size,
-        });
+        };
+        out.stages.push_back(stage);
+        if (native) {
+            if (code_size == 0 || code_size % word_bytes != 0) {
+                throw std::runtime_error("FSSM native stage code must contain complete instruction words");
+            }
+            const auto bytes = payload.subspan(static_cast<std::size_t>(code_off), static_cast<std::size_t>(code_size));
+            native->push_back({stage, {bytes.begin(), bytes.end()}});
+        }
     }
     return out;
+}
+
+} // namespace
+
+FssmInventory unpack_xbch_fssm(std::span<const std::byte> xbch_blob) {
+    return read_xbch_fssm(xbch_blob, nullptr);
+}
+
+std::vector<FssmNativeStage> extract_xdat_fssm_stages(std::span<const std::byte> dxil_part) {
+    const auto program = dxil_program(dxil_part);
+    if (!program.xbox || std::ranges::find(program.xbox->xdat_entry_kinds, 0x0du) ==
+                             program.xbox->xdat_entry_kinds.end()) {
+        return {};
+    }
+    if (!program.xbox->xbch_range) {
+        throw std::runtime_error("XDAT XBCH entry is invalid or ambiguous");
+    }
+    const auto range = *program.xbox->xbch_range;
+    std::vector<FssmNativeStage> stages;
+    (void)read_xbch_fssm(dxil_part.subspan(range.part_offset, range.bytes), &stages);
+    return stages;
 }
 
 } // namespace project6::inspection

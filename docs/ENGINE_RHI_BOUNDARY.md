@@ -81,7 +81,8 @@ Observed RAGE `.rdata` vtables (`0x61e0340..0x61e0780` and `0x61ecc80..0x61ed050
 ### 2.4 Resource Creation & Destruction
 - **Buffers**: `0x4ec5430 -> 0x4ec54f0 -> 0x006dc20` (`buffer_create`):
   - Computes byte size `(word[rcx+0xC] & 0xFFF) * dword[rcx+8]` (aligned to 16 bytes for CB/structured flags `[rcx+0xE] & 7`).
-  - Allocates backing memory via `0x2474690` when `[rcx+0x10]` bit `0x4` isn't pre-supplied (`rdx+0x10`), copies initial data (`memcpy`), and calls `ID3D12Device11::CreatePlacedResourceX1` (`+0x428` on `0x75DF048`) storing `ID3D12Resource*` at `[buf+0x20]`.
+  - Uses supplied backing at `init+0x10` or allocates backing via `0x2474690`. Ownership is recorded at `[buf+0x10]` bit `0x04`. When placement is requested, `ID3D12Device11::CreatePlacedResourceX1` (`+0x428` on `0x75DF048`) stores the resource at `[buf+0x20]`.
+  - Usage zero can reach the ordinary placement path when the 1-based tracker slot at `buf+0x12` is in range. The actual post-call resource pointer establishes which branch completed.
   - If constant buffer (`bpl & 4`), creates CBV via `ID3D12Device::CreateConstantBufferView` (`+0x88`) or inline Xbox CBV descriptor (`[buf+0x38]`).
 - **Textures**: `0x325090` (`grcTexture` ctor), `0x34beb0`, `0x131a270` -> `0x193de10` (`tex_create`, `1481` B):
   - **Path A (Pre-tiled / Streaming)**: When `[tex+0x44] & 0x10` is set, calls `0x0c4b010` + `0x0abfad0` to assemble a `D3D12_RESOURCE_DESC1`, allocates GPU memory via `XMemVirtualAlloc` (`0x2474690` / fallback) if needed, and places via `CreatePlacedResourceX1` (`+0x428`) with `InitialLayout = 6` (`D3D12_BARRIER_LAYOUT_SHADER_RESOURCE`).
@@ -127,8 +128,10 @@ Observed RAGE `.rdata` vtables (`0x61e0340..0x61e0780` and `0x61ecc80..0x61ed050
 
 ### 2.7 Command Recording, State Tracking & Submission
 - **Render Context (`0x47AC0`+ bytes)**: `0x5861b40` ctor; `0x0188430` opens/resets active command list (`0x2474be0 -> 0x2474cc0 -> CmdList6::ResetX +0x458`); `0x032520` (`draw_ctx_flush`, `6037` B) flushes topology, PSO, graphics root sig, IA vertex/index buffers, viewports/scissors, OM render targets, blend/stencil/depth-bounds, shading rate, sample mask; `0x032130` (`draw_root_bind`, `1005` B) binds graphics root tables/constants/SRVs/UAVs.
+  The command-list acquire helper takes the embedded address `ctx + 0x12780` and publishes the list at `ctx + 0x127c8`. Its result is consumed through that field at both verified call sites. [Exact-build diagnostics](RAGE_RUNTIME_DIAGNOSTICS.md)
 - **Draw & Dispatch Entry Points (`0x248ca90..0x248d500`, `0x31d50`, `0x31a00`)**:
   - Graphics draws (`0x248ce00..0x248d500`) flush `0x32520`/`0x32130` and invoke `DrawIndexedInstanced` (`+0x68`) or `ExecuteIndirect` (`+0x1E8`).
+  - Nonindexed draws also use `[0x0bfa70, 0x0bffc9)`. The direct `DrawInstanced` call is at `0x0bff03` (list vtable `+0x60`). It reads the same `RenderCtx+0x127c8` command-list field and passes the requested vertex and instance counts, first vertex, and first instance zero.
   - Compute (`0x248c2a0`, `0x248c6b0`, `0x248ca90`, `0x248cbe0`, `0x248cd20`) bind compute root sig/PSO (`+0xC8`, `+0x108`, `+0x118`, `+0x138`, `+0x158`, `+0x168`) and invoke `ExecuteIndirect` / `Dispatch`.
 - **Engine Barrier Tracker (`0x4dbce00`, 640 callers)**: Checks context tracking enable (`[ctx+0x1220C] == 1`) and resource slot `[res+0x12]` in global table `[0x14A943AC0]`, enqueueing transitions flushed via `0x4dbd6c0`/`0x4dbe690` (`ResourceBarrier` `+0xD0`, `ResourceBarrierX` `+0x460`, `Barrier` `+0x490`, plus `0x320e0`).
 - **Async Queue Submit Thread (`0x2481e90`, `1987` B)**: Pulls 72-byte (`0x48`) packets from each `QueueWrapper` ring (`96` slots), batching up to `256` command lists for `CommandQueue::ExecuteCommandLists2X` (`+0x118`) and optional kickoff (`0x2482660`).

@@ -5,6 +5,106 @@ on a Windows PC. Completion requires gameplay on the verified title build,
 correct rendering, stable sessions, and measured performance on the target
 hardware.
 
+## Native integration milestones (`rage-native-integration`)
+
+- PR #4 merged as `63c3539`. The merge commit and `259699f` have identical
+  trees. Integration now includes `origin/main` and continues in draft PR #5.
+- The worktree starts from `259699f`, including XMem G1–G3. The build-locked
+  diagnostic DLL and CLI passed strict MSVC Release and all 16 CTest cases.
+  The read-only file and non-executing image-map checks passed on the local
+  exact title executable. Both verified 20 x64 entry ranges and eight renderer
+  storage locations. The mapped probe matched all 20 entry prefixes.
+- The actual draw call sites pass `RenderCtx` and a dirty-bit mask. Their
+  command-list helper takes the embedded pool address and publishes through
+  the outer context. See [RAGE runtime diagnostics](docs/RAGE_RUNTIME_DIAGNOSTICS.md).
+- Compact `PRIV` direct records now decode constants, root SRVs and root UAVs
+  and serialize to desktop D3D12 root signature 1.1. All 18 strict MSVC CTest
+  cases passed. A read-only native round trip covered all ten compact records
+  in the pinned EXE. Each binds `t0, space3` with visibility ALL and with no
+  static samplers. Tables and static samplers still need verified records.
+- SDK DXC `10.0.26100.0` rejected the same ten original SM 6.6 shader containers
+  and their claimed bitcode. Each contains an Xbox XDAT extension and declares
+  a four-byte LLVM payload without the bitcode magic. Desktop root translation
+  succeeded independently. Execution of these programs requires native shader
+  lowering or a separately verified intact DXIL source.
+- XDAT extraction follows a bounded XBCH range on either side of the bitcode
+  and exposes complete FSSM instruction words. The first exact Float32 `32_R`
+  pixel variant compiles through Windows SDK DXC and disassembles to a scalar
+  flat input and scalar output. All 19 strict CTest cases passed. The compatible
+  path covers this content digest and export variant only.
+  [Native shader bring-up](docs/NATIVE_SHADER_BRINGUP.md)
+- D3D12 WARP drew with the translated Float32 title shader and compact root
+  signature. Restoring the unread `SV_Position` input resolved the original
+  vertex-to-pixel register alignment. The authored fixture read back three
+  bit-exact FP32 values. All 19 strict CTest cases passed again.
+- Cooperative passive sessions verify mapped callers and snapshot selected
+  `RenderCtx` fields at the two observed draw sites. The exact non-executing
+  map and authored contexts passed positive and denial checks, and the strict
+  CTest suite passed 20/20. The buffer and texture creation contracts now
+  distinguish failed creation, borrowed backing and ownership before pairing.
+- The recorded UInt32 pixel shader also lowers to desktop DXIL. WARP
+  passed exact R32_UINT readback with the original PRIV root signature and
+  authored vertices. The fixture detected incorrect numeric conversion.
+  All 20 strict CTest cases passed. The paired original vertex shader and
+  game-provided source resource were the next validation targets.
+- The exact paired original vertex shader now lowers to `vs_6_0`. It reads
+  `SV_VertexID` and two attribute regions from the original `t0, space3` raw
+  binding. Desktop WARP ran both lowered original shader stages with the VS
+  `PRIV`, recorded 10 by 12 target and authored root buffer. Both the valid
+  and missing-varying cases matched all 120 pixels. All 20 strict CTest cases
+  passed. Both draws also matched every pixel on RTX 3050 Laptop (`10de:25a2`)
+  under the shared lease, with zero D3D12 GPU-based validation errors. The
+  original game-provided backing and draw start are still needed.
+- The bridge now decodes the verified `grcBuffer` DWORD count and low-12-bit
+  stride correctly. It keeps the original backing extent alongside the
+  aligned resource width. All 20 strict CTest cases passed, including fixtures
+  for large element counts, stride flags, both alignment paths and overflow.
+- The cooperative callback verifies the `grcBuffer` call and tail thunk and
+  pairs same-thread entry and return observations. Authored fixture results
+  distinguish failed, backing-only, and resource-bearing returns in an exact
+  non-executing title mapping. Resource retirement preserves newer address
+  registrations when an older handle retires. All 20 strict CTest cases passed.
+- `ScarlettRhiBridge` can register an observed object and original resource
+  with its distinct guest CPU and GPU addresses and an explicit initial
+  backing snapshot. WARP verified the bytes, refused address collisions,
+  and kept a reused lifetime isolated from an older fence retirement.
+  The same Scarlett ABI suite passed with GPU validation on RTX 3050 Laptop
+  under the shared hardware lease.
+- The exact probe now checks 21 entry prefixes and four `grcBuffer` release
+  call sites. The opt-in callback created, uploaded, read back, and retired a
+  native resource via `ScarlettRhiBridge` on WARP with the exact title mapped
+  without execution and authored buffer metadata and contents. All 20 strict
+  CTests passed. Live acceptance still needs an authorized host event and a
+  genuine game-generated frame.
+- The passive single-plane `PresentX` callback pairs original frame metadata
+  with the signed HRESULT at a verified submit-worker call. The exact
+  non-executing image fixture exercised valid, rejected, cancelled, and failed
+  invocations. Queue submission, fence completion and scanout are separate
+  events and remain unverified in the live title.
+
+- Both original stages for a second trace-linked draw now run against a native
+  `A8_UNORM` target. WARP and RTX 3050 matched every alpha byte of both
+  3840×2160 fixture draws and the red-channel control failed as expected.
+  All 20 strict CTests passed and D3D12 GPU validation reported zero errors.
+- The mapped nonindexed dispatch at `0x0bff03` records vertex count, instance
+  count and first vertex after validating the original command-list identity.
+  The authored test verifies a nonzero first vertex and denials for a wrong
+  list and wrong site. Static lifecycle evidence now distinguishes checked
+  device initialization, resource reset and stale global slots after shutdown.
+- The inline nonindexed emission now captures the same draw range before
+  command-cursor publication. The exact mapped harness accepted both packet
+  headers and rejected invalid cursor advances and start instances. All 20
+  strict CTests passed.
+- The lifecycle callback now observes the checked device return, subsystem
+  return and outer shutdown entry. The exact non-executing map verified nine
+  renderer slots and the checked shutdown tail chain. The authored result
+  cases distinguished device success and failure from unchecked EAX. Strict
+  Release and all 20 CTests passed. Live device ownership remains open.
+- One verified graphics root SRV binding observes the original guest GPU
+  address before either recording path. The exact mapped WARP fixture
+  resolved root parameter zero to the paired native buffer and rejected a
+  different parameter or address. Strict Release and all 20 CTests passed.
+
 ## Verified baseline
 
 - Descriptor write notifications and the reference snapshot scan have portable tests.

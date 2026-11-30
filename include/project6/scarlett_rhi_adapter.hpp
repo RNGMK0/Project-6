@@ -96,6 +96,13 @@ struct HostResourceId {
   friend constexpr auto operator<=>(HostResourceId, HostResourceId) = default;
 };
 
+struct ObservedBufferBinding {
+  std::uint64_t object;
+  std::uint64_t original_resource;
+  GuestCpuAddress backing;
+  GuestGpuAddress gpu_address;
+};
+
 /// Models RAGE's verified pool linear VA translation (`[0x9E1DAC0..+0x9E1DAC8] -> +0x9E1DAD0`).
 struct GpuLinearPoolRange {
   GuestCpuAddress cpu_base{};
@@ -137,10 +144,11 @@ struct ConsoleFormatCompatibility {
 
 /// Decoded subset of RAGE's buffer creation fields (`0x006dc20`: `+0x08..+0x10`).
 struct RawGrcBufferDesc {
-  std::uint32_t element_stride = 0;
-  std::uint16_t element_count = 0;
+  std::uint32_t element_count = 0;
+  std::uint16_t element_stride = 0;
   std::uint16_t flags = 0;
   std::uint8_t pool_bits = 0;
+  std::uint32_t backing_bytes = 0;
   std::uint32_t byte_size = 0;
 };
 
@@ -277,6 +285,15 @@ class ScarlettRhiBridge {
   [[nodiscard]] HostResourceId create_buffer_from_raw(std::span<const std::byte> raw_bytes_from_0x08,
                                                       GuestCpuAddress guest_cpu);
 
+  // Register a host-verified original lifetime with a complete backing snapshot.
+  // Addresses are opaque keys. This path uses the observed guest GPU address
+  // directly and does not derive it from the guest CPU address.
+  [[nodiscard]] std::optional<HostResourceId> create_observed_buffer(
+      const ObservedBufferBinding& binding, std::span<const std::byte> initial_bytes);
+  [[nodiscard]] std::optional<HostResourceId> find_observed_buffer(std::uint64_t object) const noexcept;
+  bool retire_observed_buffer(HostResourceId expected, std::uint64_t object,
+      std::uint64_t original_resource, GuestCpuAddress backing, std::uint64_t completion_fence);
+
   [[nodiscard]] HostResourceId create_texture2d_from_raw(
       std::span<const std::byte> raw_tex_desc_14b,
       GuestCpuAddress guest_cpu,
@@ -399,6 +416,8 @@ class ScarlettRhiBridge {
   struct Entry {
     TrackedResourceMetadata meta;
     std::variant<project6::rhi::Device::Buffer, project6::rhi::Device::Texture2D> handle;
+    std::uint64_t observed_object = 0;
+    std::uint64_t observed_original_resource = 0;
   };
   struct PendingRetirement {
     std::uint64_t completion_fence = 0;
@@ -451,6 +470,7 @@ class ScarlettRhiBridge {
   Entry& require_entry_locked(HostResourceId id);
   std::size_t flush_barriers_locked();
   void record_transfer_locked(TransferRecord rec);
+  void schedule_retire_locked(HostResourceId id, std::uint64_t completion_fence);
 
   project6::rhi::Device& host_device_;
   mutable std::mutex mutex_;
@@ -462,6 +482,7 @@ class ScarlettRhiBridge {
   std::unordered_map<std::uint64_t, Entry> resources_;
   std::unordered_map<std::uint64_t, HostResourceId> cpu_index_;
   std::unordered_map<std::uint64_t, HostResourceId> gpu_index_;
+  std::unordered_map<std::uint64_t, HostResourceId> observed_buffer_index_;
   std::list<std::uint64_t> shader_lru_;
   std::unordered_map<std::uint64_t, ShaderCacheEntry> shader_cache_;
   std::vector<PendingBarrier> pending_barriers_;

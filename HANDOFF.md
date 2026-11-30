@@ -4,6 +4,31 @@ Follow [AGENTS.md](AGENTS.md) for source and evidence rules, [PROGRESS.md](PROGR
 for milestone status, and the RAGE engine reverse-engineering docs in `docs/` before
 extending the runtime adapter or D3D12 backend.
 
+## Native integration worktree
+
+`D:\Project 6\rhi-integration` tracks `rage-native-integration` from
+`origin/rhi-replacement` at `259699f`. `D:\Project 6\rhi` is Freebuff's
+worktree. The integration runtime's passive probe now verifies the title's
+file identity, 22 x64 entry ranges, and nine renderer storage locations.
+All 22 entry prefixes matched in a non-executing Windows image mapping.
+The probe and corrections to the `RenderCtx` contract are documented in
+[RAGE runtime diagnostics](docs/RAGE_RUNTIME_DIAGNOSTICS.md).
+The static [renderer lifecycle notes](docs/RAGE_RENDERER_LIFECYCLE.md) record
+the device initializer, shutdown and display reset contracts.
+
+The compact `PRIV` direct-parameter translator round-tripped ten original root
+descriptions through desktop D3D12 1.1. The ten accompanying programs lack valid
+LLVM bitcode and failed the SDK DXIL validator. The recorded `R32_UINT` draw's
+two XDAT shader programs now lower to desktop DXIL. With the original VS root
+signature and an authored raw buffer, WARP verified every pixel of two passes.
+The integration PR targets `main` after PR #4 merged.
+[Integration PR #5](https://github.com/RNGMK0/Project-6/pull/5)
+
+The next live milestone is a typed event from a cooperative offline host that
+preserves title licensing. The native bridge now accepts eligible original
+buffer lifetimes through the verified opt-in callbacks. See the prioritized backlog in
+[HANDOFF_INTEGRATION.md](HANDOFF_INTEGRATION.md).
+
 ## Reproduce the verified baseline
 
 On Windows with MSVC, the Windows SDK (`10.0.26100.0`), and CMake:
