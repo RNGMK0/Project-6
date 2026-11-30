@@ -103,16 +103,21 @@ int main(int argc, char** argv) {
                 "The native binding did not resolve from the observed guest GPU address");
         recorder.buffer_address_resolved("grc-buffer", 1U, guest_gpu.value, "direct-q");
 
+        const auto direct_before = device.current_fence();
         const auto readback = bridge.readback_buffer(id, 0, backing.size());
         require(readback == std::vector<std::byte>(backing.begin(), backing.end()),
                 "Native WARP readback changed the observed backing bytes");
-        const auto readback_fences = device.copy_fence_observation();
-        require(readback_fences.completed >= readback_fences.submitted,
-                "The synchronous readback did not observe COPY completion");
-        // A GPU readback is a read use, not a native bind.
-        recorder.buffer_readback("grc-buffer", 1U, "copy-q", "copy",
-                                 {"copy-q", readback_fences.submitted}, readback.size());
-        recorder.buffer_fence_completed("grc-buffer", 1U, {"copy-q", readback_fences.completed});
+        // Device::readback records CopyBufferRegion on its DIRECT transfer list.
+        // This fixture owns the device and submits no other work inside this interval.
+        const auto readback_fence = device.current_fence();
+        const auto direct_completed = device.completed_fence();
+        require(readback_fence > direct_before && direct_completed >= readback_fence,
+                "Readback did not submit and complete a DIRECT fence");
+        require(device.copy_fence_observation().submitted == upload_fences.submitted,
+                "Readback unexpectedly advanced the COPY timeline");
+        recorder.buffer_readback("grc-buffer", 1U, "direct-q", "direct",
+                                 {"direct-q", readback_fence}, readback.size());
+        recorder.buffer_fence_completed("grc-buffer", 1U, {"direct-q", direct_completed});
 
         recorder.buffer_release_requested("grc-buffer", 1U, "0x2496d47", "destroy");
         bridge.schedule_retire(id, device.current_fence());
@@ -122,13 +127,11 @@ int main(int argc, char** argv) {
         // Reclamation is recorded only after the host observes completion.
         device.wait_idle();
         const std::uint64_t completed = device.completed_fence();
-        const auto reclaim_fences = device.copy_fence_observation();
-        require(reclaim_fences.completed >= readback_fences.submitted,
-                "COPY completion regressed before reclamation");
+        require(completed >= readback_fence, "DIRECT completion regressed before reclamation");
         const std::size_t retired = bridge.retire_completed_fences(completed);
         require(retired == 1U && bridge.pending_retirement_count() == 0U,
                 "Native reclamation did not follow the observed fence completion");
-        recorder.buffer_reclaimed("grc-buffer", 1U, {"copy-q", reclaim_fences.completed});
+        recorder.buffer_reclaimed("grc-buffer", 1U, {"direct-q", completed});
         recorder.flush();
         out.close();
         require(out.good(), "Writing the renderer trace failed");
@@ -138,8 +141,8 @@ int main(int argc, char** argv) {
                   << " transfer_counter=" << transfer_counter
                   << " upload_fence=" << upload_fences.submitted
                   << " upload_completed=" << upload_fences.completed
-                  << " readback_fence=" << readback_fences.submitted
-                  << " reclaimed_at=" << reclaim_fences.completed << '\n'
+                  << " readback_fence=" << readback_fence
+                  << " reclaimed_at=" << completed << '\n'
                   << "no native bind, draw or present observed; validator stays incomplete\n";
         return 0;
     } catch (const std::exception& error) {

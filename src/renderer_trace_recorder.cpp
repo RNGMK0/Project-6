@@ -41,7 +41,7 @@ std::string utc_now() {
 RendererTraceRecorder::RendererTraceRecorder(std::ostream& out, RendererTraceRecorderOptions options)
     : out_(out), options_(std::move(options)) {
     out_ << "{\"type\":\"trace_header\",\"schema\":\"project6.renderer_trace.v1\""
-         << ",\"origin_kind\":\"live_session\""
+         << ",\"origin_kind\":" << quoted(options_.origin_kind)
          << ",\"origin_id\":" << quoted(options_.origin_id)
          << ",\"producer\":\"project6-cooperative-recorder\""
          << ",\"created_utc\":" << quoted(utc_now())

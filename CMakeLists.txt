@@ -187,6 +187,14 @@ if(WIN32)
         target_link_libraries(p6_renderer_trace_recorder_test PRIVATE project6_rage_buffer_routing)
         add_test(NAME rhi.recorder.one_buffer_trace COMMAND p6_renderer_trace_recorder_test
                  ${CMAKE_CURRENT_BINARY_DIR}/renderer-trace-warp.jsonl)
+        find_package(Python3 QUIET COMPONENTS Interpreter)
+        if(Python3_Interpreter_FOUND)
+            set_tests_properties(rhi.recorder.one_buffer_trace PROPERTIES FIXTURES_SETUP warp_trace)
+            add_test(NAME rhi.recorder.validate_output COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/check_warp_recorder.py
+                     ${CMAKE_CURRENT_BINARY_DIR}/renderer-trace-warp.jsonl)
+            set_tests_properties(rhi.recorder.validate_output PROPERTIES FIXTURES_REQUIRED warp_trace)
+        endif()
 
         add_executable(p6_d3d12_priv_root_signature_test tests/d3d12_priv_root_signature.cpp)
         target_link_libraries(p6_d3d12_priv_root_signature_test PRIVATE project6_rhi d3d12)

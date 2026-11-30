@@ -210,6 +210,12 @@ provenance, malformed JSON, and unsupported schema.
 
 ## Recorder schema additions (branch `codex/one-buffer-recorder`)
 
+The authored fixture reads back on DIRECT after the COPY upload and records
+completion on both timelines. The generated-trace test verifies the same
+resource generation throughout, checks the observed fences, and requires
+the absence of a native bind, draw and present. PR #9 remains stacked on
+PR #7 until that PR is integrated into main.
+
 The recorder branch adds three buffer events without changing the required
 lifecycle stages:
 

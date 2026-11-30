@@ -20,12 +20,13 @@ struct RendererTraceRecorderOptions {
     std::string capture_run_id{"capture-warp-authored-0001"};
     std::string build_id{"sha256:unavailable-authored-fixture"};
     std::string source{"windows-cooperative-host:warp-authored-fixture"};
+    std::string origin_kind{"authored_fixture"};
 };
 
 // Writes `project6.renderer_trace.v1` JSON Lines from cooperative observations.
 //
 // The recorder owns no GPU state and never invents a fence. The host supplies
-// values it actually observed: `TransferRecord.fence_value` for the native
+// values it actually observed: `Device::copy_fence_observation()` for the native
 // upload, `Device::current_fence()` for a use, and `Device::completed_fence()`
 // after a wait for completion evidence. Release and reclamation are separate
 // calls on purpose: `buffer_release_requested` is the retirement callback,
