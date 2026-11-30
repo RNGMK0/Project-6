@@ -14,6 +14,10 @@
 
 namespace project6::rhi {
 
+namespace detail {
+struct DeviceTestAccess;
+}
+
 enum class Adapter {
     Hardware,
     Warp,
@@ -203,6 +207,7 @@ public:
 
     private:
         friend class Device;
+        friend struct detail::DeviceTestAccess;
         struct Resource;
 
         explicit Buffer(std::unique_ptr<Resource> resource);
@@ -224,6 +229,7 @@ public:
 
     private:
         friend class Device;
+        friend struct detail::DeviceTestAccess;
         struct Resource;
 
         explicit Texture2D(std::unique_ptr<Resource> resource);
@@ -238,6 +244,7 @@ public:
 
     private:
         friend class Device;
+        friend struct detail::DeviceTestAccess;
         struct Resource;
 
         explicit WindowSurface(std::unique_ptr<Resource> resource);
@@ -280,6 +287,7 @@ public:
 
     private:
         friend class Device;
+        friend struct detail::DeviceTestAccess;
         struct Resource;
 
         explicit MappedBuffer(std::unique_ptr<Resource> resource);
@@ -349,10 +357,9 @@ public:
                                                        TextureFormat format,
                                                        std::uint32_t resident_mips,
                                                        std::uint32_t mip_levels = 0) const;
-    // Returns the high-resolution mip resource to the allocator, so its bytes leave
-    // `heap_allocated_bytes`, while the tail stays resident and sampleable. Drains this device's
-    // queues first, so no submission that could read those mips is still in flight. Throws for a
-    // non-streaming texture or when the high mips are already evicted. Returns the reclaimed bytes.
+    // Switches subsequent draws to the resident tail and returns the high-resolution bytes
+    // scheduled for release. The allocation remains in heap_allocated_bytes until both
+    // last-use fences complete. Throws for a non-streaming texture or an already evicted head.
     [[nodiscard]] std::uint64_t evict_texture_mips(const Texture2D& texture) const;
     // Reallocates the high-resolution resource with undefined contents; the caller re-uploads the
     // evicted mips (a streaming path does that as the high mips come back into view). Returns the
@@ -438,11 +445,13 @@ public:
     void wait_idle() const;
 
 private:
+    friend struct detail::DeviceTestAccess;
     [[nodiscard]] const Buffer::Resource& check_range(
         const Buffer& buffer, std::size_t offset, std::size_t bytes) const;
     [[nodiscard]] const Texture2D::Resource& check_texture(const Texture2D& texture) const;
     [[nodiscard]] Texture2D::Resource& check_texture_mutable(const Texture2D& texture) const;
-    // Releases one streaming texture's high-resolution resource; the caller has validated the state.
+    // Schedules fence-guarded retirement of one streaming texture's high-resolution resource and
+    // switches subsequent draws to the resident tail; caller has validated the state.
     std::uint64_t evict_streaming_head(Texture2D::Resource& texture) const;
     // Evicts unpinned streaming textures, coldest first, until tracked VRAM is under 85% of the
     // effective budget. Returns the number of high-resolution resources released.
@@ -461,5 +470,14 @@ private:
 
     std::shared_ptr<State> state_;
 };
+
+namespace detail {
+
+struct DeviceTestAccess {
+    static void mark_head_fence_unknown(const Device& device, const Device::Texture2D& texture);
+    [[nodiscard]] static std::size_t pending_deferred_reclamations(const Device& device);
+};
+
+} // namespace detail
 
 } // namespace project6::rhi
