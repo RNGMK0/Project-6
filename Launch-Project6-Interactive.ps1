@@ -224,6 +224,7 @@ if ($HoldLockAndExec) {
     $env:P6_XCL_TITLE_SHA256 = $PinnedSha256
     $env:P6_XCL_RUN_ID = $RunId
     # M11 RTX 3050 4 GB VRAM / 16 GB RAM low-memory profile + DRED & memory diagnostics
+    if (-not $env:XCL_DEVICE_TYPE) { $env:XCL_DEVICE_TYPE = 'lockhart' }
     if (-not $env:P6_NATIVE_TEXTURE_ROUTING) { $env:P6_NATIVE_TEXTURE_ROUTING = '1' }
     if (-not $env:P6_VRAM_BUDGET_MB) { $env:P6_VRAM_BUDGET_MB = '2600' }
     if (-not $env:P6_VRAM_HIGH_WATER_PCT) { $env:P6_VRAM_HIGH_WATER_PCT = '80' }

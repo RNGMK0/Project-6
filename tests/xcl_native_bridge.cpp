@@ -133,26 +133,34 @@ int run(const char* output_path, bool hardware) {
     // mip-tail residency, SRV mip adjustment, deferred release, and DRED health query.
     p6_xcl_on_present(rt.direct.Get(), S_OK);
 
-    // 6a. Small BC1 texture (64x64, 7 mips, DXGI_FORMAT_BC1_UNORM = 71) -> full-res in HeapSuballocator.
+    // 6a. Unmapped/zero guest_va placeholder must be deferred (returns 0 so lazy 0 MB path handles it).
+    void* unmapped_raw = nullptr;
+    std::uint32_t unmapped_offset = 0U;
+    require(p6_xcl_try_create_placed_texture(rt.device.Get(), 0x110000000ULL, 64U, 64U, 7U, 71U,
+                                             0U, 0x6dd8bULL, &unmapped_raw, &unmapped_offset) == 0,
+            "Unmapped virtual texture placeholder must stay on lazy 0 MB path");
+
+    // 6b. Populated small BC1 texture (64x64, 7 mips, DXGI_FORMAT_BC1_UNORM = 71) -> full-res in HeapSuballocator.
+    std::vector<std::byte> populated_tex(512U, std::byte{0x5A});
+    const auto populated_va =
+        static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(populated_tex.data()));
     void* small_bc1_raw = nullptr;
     std::uint32_t small_offset = 99U;
-    require(p6_xcl_try_create_placed_texture(rt.device.Get(), 0x110000000ULL, 64U, 64U, 7U, 71U,
+    require(p6_xcl_try_create_placed_texture(rt.device.Get(), populated_va, 64U, 64U, 7U, 71U,
                                              0U, 0x6dd8bULL, &small_bc1_raw, &small_offset) == 1,
             "Small BC1 texture must route through Project 6");
     require(small_bc1_raw != nullptr && small_offset == 0U,
             "Small BC1 texture must allocate full-res (mip_offset == 0)");
 
-    // 6b. Large BC7 texture under forced streaming tail pressure (1024x1024, 11 mips,
-    // DXGI_FORMAT_BC7_UNORM = 98) -> must allocate on <=128x128 tail (mip_offset == 3, 8 mips).
+    // 6c. Large BC7 texture (1024x1024, 11 mips, DXGI_FORMAT_BC7_UNORM = 98).
     SetEnvironmentVariableA("P6_ALWAYS_STREAM_TAIL", "1");
     p6_xcl_on_texture_released(small_bc1_raw);
     static_cast<ID3D12Resource*>(small_bc1_raw)->Release();
 
-    // Test large BC7 SRGB (99) under tight budget via second adopt-level check or direct tail check:
-    // Create a streaming-eligible 1024x1024 BC7 texture (format 98) and verify SRV creation + release.
+    // Test large BC7 (98) and verify SRV creation + release.
     void* large_bc7_raw = nullptr;
     std::uint32_t large_offset = 99U;
-    require(p6_xcl_try_create_placed_texture(rt.device.Get(), 0x120000000ULL, 1024U, 1024U, 11U,
+    require(p6_xcl_try_create_placed_texture(rt.device.Get(), populated_va, 1024U, 1024U, 11U,
                                              98U, 0U, 0x6dd8bULL, &large_bc7_raw,
                                              &large_offset) == 1,
             "Large BC7 texture must route through Project 6");
@@ -210,14 +218,14 @@ int run(const char* output_path, bool hardware) {
     // 7. Verify low-memory streaming mip-tail mode (P6_ALWAYS_STREAM_TAIL=1) starts a 1024x1024
     // 11-mip BC7 texture on its 128x128 8-mip tail (mip_offset == 3) and adjusts SRVs validly.
     SetEnvironmentVariableA("P6_ALWAYS_STREAM_TAIL", "1");
-    const std::string tail_trace = std::string(trace_path) + ".tail.jsonl";
+    const std::string tail_trace = std::string(output_path) + ".tail.jsonl";
     require(p6_xcl_adopt_device(rt.device.Get(), rt.direct.Get(), rt.copy.Get(), tail_trace.c_str(),
                                 "0123456789ABCDEF", "test-xcl-bridge-tail", "authored_fixture",
                                 hardware ? 1 : 0) == 1,
             "Tail-mode adopt failed");
     void* tail_bc7_raw = nullptr;
     std::uint32_t tail_offset = 0U;
-    require(p6_xcl_try_create_placed_texture(rt.device.Get(), 0x130000000ULL, 1024U, 1024U, 11U,
+    require(p6_xcl_try_create_placed_texture(rt.device.Get(), populated_va, 1024U, 1024U, 11U,
                                              99U, 0U, 0x6dd8bULL, &tail_bc7_raw,
                                              &tail_offset) == 1,
             "Tail-mode BC7 SRGB texture must route through Project 6");

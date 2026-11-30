@@ -50,6 +50,28 @@ std::uint64_t env_u64(const char* name, std::uint64_t fallback) {
     return (end != buf) ? static_cast<std::uint64_t>(val) : fallback;
 }
 
+bool seh_memcpy(void* dst, const void* src, std::size_t size) noexcept;
+
+bool safe_has_readable_nonzero_data(std::uint64_t guest_va) noexcept {
+    if (guest_va == 0ULL) {
+        return false;
+    }
+    // Probe up to 256 bytes at the start of the guest allocation. Unmapped virtual placeholders
+    // (or all-zero unpopulated pages waiting for DirectStorage streaming) stay on XCL's lazy
+    // XCL_TEXTURE_LEVEL_PAGES=1 path at 0 MB until texels actually arrive.
+    std::byte probe[256]{};
+    if (!seh_memcpy(probe, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(guest_va)),
+                    sizeof(probe))) {
+        return false;
+    }
+    for (std::byte b : probe) {
+        if (b != std::byte{0}) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::optional<TextureFormat> map_sampled_dxgi_format(
     std::uint32_t dxgi_format, bool& is_bc7, bool& is_block_compressed) noexcept {
     is_bc7 = false;
@@ -852,6 +874,14 @@ int p6_xcl_try_create_placed_texture(
     }
     const auto max_mips = static_cast<std::uint32_t>(std::bit_width(std::max(width, height)));
     if (mip_levels > max_mips) {
+        return 0;
+    }
+    // Avoid eagerly allocating VRAM for unmapped/unpopulated virtual texture placeholders
+    // (which XCL's XCL_TEXTURE_LEVEL_PAGES=1 keeps at 0 MB until DirectStorage populates them).
+    // Authored unit tests can pass `guest_va` pointing to non-zero bytes or set
+    // `P6_ROUTE_UNPOPULATED_TEXTURES=1`.
+    if (env_u64("P6_ROUTE_UNPOPULATED_TEXTURES", 0ULL) == 0ULL &&
+        !safe_has_readable_nonzero_data(guest_va)) {
         return 0;
     }
 
