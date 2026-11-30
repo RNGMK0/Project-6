@@ -1,5 +1,12 @@
 # Project 6 progress
 
+## Live RAGE integration
+
+Continuation branch `codex/live-rage-integration` carries the repaired
+experimental host onto consolidated main `79a269e`. Follow the
+[live checklist](MISSION_LIVE_INTEGRATION.md) and
+[handoff](HANDOFF_LIVE_INTEGRATION.md) for the current evidence and gates.
+
 ## Consolidated main foundation
 
 - PRs #10, #7 and #9 landed in that order. The verified code baseline is
