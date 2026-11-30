@@ -225,6 +225,26 @@ recorder trace validates as `incomplete` with the single buffer missing
 `buffer_bind` and no frame events, which is what that fixture actually
 observed.
 
+### Verified recorder tip (2026-11-30)
+
+- Branch `codex/one-buffer-recorder`, PR #9 (draft, base
+  `codex/windows-compat-host`).
+- Verified code tip: `ae80d700851d95be411b68dc7f94f91c8103502e`; the handoff
+  edit carrying this paragraph is documentation-only.
+- Commands actually run: `python -m unittest discover -s tools/tests` ->
+  **32 tests OK**; strict x64 MSVC Release `/W4 /WX /EHsc /GR` build; full
+  CTest -> **29/29 passed**; validator on `renderer-trace-warp.jsonl` ->
+  `verdict: INCOMPLETE`, buffer `INCOMPLETE` missing only `buffer_bind`, frame
+  `INCOMPLETE (0 frames)`, exit `1`.
+- CI on the verified tip: [run 46402474949](https://github.com/RNGMK0/Project-6/actions/runs/46402474949)
+  and [run 46402464479](https://github.com/RNGMK0/Project-6/actions/runs/46402464479),
+  both `warp` completed successfully. The live branch tip is
+  `git rev-parse codex/one-buffer-recorder` and its runs are listed at
+  https://github.com/RNGMK0/Project-6/actions?query=branch%3Acodex%2Fone-buffer-recorder.
+- Next action: review/merge after PR #7; a complete live buffer lifecycle needs
+  the authorized cooperative host to map the pinned image and expose a real
+  Project 6 bind (then a draw and present for the frame path).
+
 ## Next integration action
 
 Codex should emit the minimum fields above on the first capture, keep the

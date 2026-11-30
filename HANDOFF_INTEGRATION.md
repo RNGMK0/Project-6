@@ -139,6 +139,31 @@ only buffer missing evidence `buffer_bind` and `no frame events`. This is the
 honest outcome: the fixture observes upload, CPU wait, address resolution,
 readback and fence-gated retirement, but no native bind, draw or present.
 
+### Verified tip (2026-11-30)
+
+- Branch `codex/one-buffer-recorder`, PR #9 (draft, base
+  `codex/windows-compat-host`).
+- Verified code tip: `ae80d700851d95be411b68dc7f94f91c8103502e` (evidence fix
+  plus the bytecode-ignore follow-up).
+- This handoff edit itself is a documentation-only follow-up on that tip; CI
+  also runs on the follow-up branch head.
+- Commands actually run:
+  `python -m unittest discover -s tools/tests` -> **32 tests OK**;
+  `cmake -S . -B build-recorder -A x64 -DCMAKE_CXX_FLAGS="/W4 /WX /EHsc /GR"`,
+  `cmake --build build-recorder --config Release --parallel`, then
+  `ctest --test-dir build-recorder -C Release --output-on-failure` ->
+  **29/29 passed**; validator on the generated WARP trace -> `INCOMPLETE`, with
+  buffer missing only `buffer_bind` and frame `INCOMPLETE (0 frames)`.
+- CI on the verified tip: [run 46402474949](https://github.com/RNGMK0/Project-6/actions/runs/46402474949)
+  and [run 46402464479](https://github.com/RNGMK0/Project-6/actions/runs/46402464479),
+  both `warp` completed successfully.
+- Live branch tip and its CI: `git rev-parse codex/one-buffer-recorder` and
+  https://github.com/RNGMK0/Project-6/actions?query=branch%3Acodex%2Fone-buffer-recorder
+  (stable, always resolves to the current head).
+- Next action: review/merge after PR #7. A complete live buffer lifecycle
+  needs the authorized cooperative host to map the pinned image and expose a
+  real Project 6 bind (then draw/present for the frame path).
+
 ### Exact connection still needed for a game-created buffer
 
 The recorder is not yet fed by `p6_rage_*` callbacks because `PassiveSession`
