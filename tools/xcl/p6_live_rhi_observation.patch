@@ -1,0 +1,227 @@
+diff --git a/crates/xcl/src/hle/d3d12x/device_x.rs b/crates/xcl/src/hle/d3d12x/device_x.rs
+index 398b0716..a4c25e38 100644
+--- a/crates/xcl/src/hle/d3d12x/device_x.rs
++++ b/crates/xcl/src/hle/d3d12x/device_x.rs
+@@ -83,6 +83,7 @@ pub(super) unsafe extern "system" fn create_command_queue_x(this: *mut c_void, d
+     if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
+         super::present::track_queue(*ppv as usize);
+         super::list_x::on_queue_create(*ppv as usize, this as usize, D3D12_COMMAND_LIST_TYPE(d[0] as i32));
++        super::p6_observe::queue(this, *ppv, d[0], hr);
+     }
+     hr
+ }
+@@ -1238,6 +1239,12 @@ fn volume_texel_bytes(x: &[u8; 0x38]) -> Option<u64> {
+ /// memory (placed in its UMA heap); a texture gets a PC texture kept in step with the memory
+ /// (`title_textures`: detiled as the console lays it out, uploaded again after CPU writes).
+ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void, va: u64, desc: *const u8, state: u32, clear: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
++    let hr = create_placed_resource_inner(this, va, desc, state, clear, riid, ppv);
++    super::p6_observe::buffer(super::p6_observe::PathKind::TitleAddress, this, desc, Some(va), ppv, hr);
++    hr
++}
++
++unsafe fn create_placed_resource_inner(this: *mut c_void, va: u64, desc: *const u8, state: u32, clear: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+     static N: AtomicU64 = AtomicU64::new(0);
+     if desc.is_null() || ppv.is_null() || !crate::gpu::shader::readable(desc as usize, 0x38) {
+         return E_INVALIDARG;
+@@ -1352,7 +1359,9 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
+ /// 0xFFFFFFFF = undefined for a buffer) in the initial state's place.
+ pub(super) unsafe extern "system" fn create_placed_resource_layout_x(this: *mut c_void, va: u64, desc: *const u8, layout: u32, clear: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+     real::note_newer_device_method(133);
+-    create_placed_resource_x(this, va, desc, layout_state(layout), clear, riid, ppv)
++    let hr = create_placed_resource_inner(this, va, desc, layout_state(layout), clear, riid, ppv);
++    super::p6_observe::buffer(super::p6_observe::PathKind::TitleLayout, this, desc, Some(va), ppv, hr);
++    hr
+ }
+
+ /// The resource state (D3D12_RESOURCE_STATES) of a D3D12_BARRIER_LAYOUT (undefined: COMMON).
+diff --git a/crates/xcl/src/hle/d3d12x/mod.rs b/crates/xcl/src/hle/d3d12x/mod.rs
+index 943bfec1..8b5f6583 100644
+--- a/crates/xcl/src/hle/d3d12x/mod.rs
++++ b/crates/xcl/src/hle/d3d12x/mod.rs
+@@ -16,6 +16,7 @@ mod build_queue;
+ pub mod bind;
+ mod bvh_want;
+ mod capture;
++pub(crate) mod p6_observe;
+ pub mod console_heap;
+ pub mod console_list;
+ pub mod clamp;
+diff --git a/crates/xcl/src/hle/d3d12x/p6_observe.rs b/crates/xcl/src/hle/d3d12x/p6_observe.rs
+new file mode 100644
+index 00000000..104ee5d4
+--- /dev/null
++++ b/crates/xcl/src/hle/d3d12x/p6_observe.rs
+@@ -0,0 +1,134 @@
++//! Optional, bounded observation of the original title's calls into XCL.
++use std::ffi::c_void;
++use std::fs::File;
++use std::io::{BufWriter, Write};
++use std::path::Path;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::OnceLock;
++use std::time::{Duration, Instant};
++
++use serde::Serialize;
++use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
++use windows_sys::Win32::System::Threading::GetCurrentThreadId;
++
++const PER_PATH: usize = 128;
++
++#[derive(Clone, Copy, Serialize)]
++#[serde(rename_all = "snake_case")]
++pub(super) enum PathKind {
++    TitleAddress,
++    TitleLayout,
++    TitleHeap,
++    Committed,
++    Queue,
++}
++
++#[derive(Serialize)]
++struct Observation {
++    path: PathKind,
++    elapsed_us: u64,
++    thread: u32,
++    caller_rva: Option<usize>,
++    device: usize,
++    object: usize,
++    address: Option<u64>,
++    bytes: Option<u64>,
++    queue_type: Option<u32>,
++    hresult: i32,
++}
++
++struct Bucket {
++    slots: [OnceLock<Observation>; PER_PATH],
++    next: AtomicUsize,
++}
++
++struct Observer {
++    buckets: [Bucket; 5],
++    start: Instant,
++    image_base: usize,
++    image_size: usize,
++}
++
++static OBSERVER: OnceLock<Observer> = OnceLock::new();
++
++pub(crate) fn start(dir: &Path, image_base: usize, image_size: usize) -> std::io::Result<()> {
++    if std::env::var_os("P6_XCL_OBSERVE").as_deref() != Some(std::ffi::OsStr::new("1")) {
++        return Ok(());
++    }
++    let mut out = BufWriter::new(File::create(dir.join("p6-xcl-observation.jsonl"))?);
++    writeln!(out, "{{\"schema\":\"project6.xcl_rhi_observation.v1\",\"capacity_per_path\":{PER_PATH}}}")?;
++    out.flush()?;
++    let observer = OBSERVER.get_or_init(|| Observer {
++        buckets: std::array::from_fn(|_| Bucket {
++            slots: std::array::from_fn(|_| OnceLock::new()),
++            next: AtomicUsize::new(0),
++        }),
++        start: Instant::now(),
++        image_base,
++        image_size,
++    });
++    std::thread::Builder::new().name("p6-rhi-observe".into()).spawn(move || {
++        let mut persisted = [[false; PER_PATH]; 5];
++        loop {
++            let mut dirty = false;
++            for (bucket, seen) in observer.buckets.iter().zip(persisted.iter_mut()) {
++                let reserved = bucket.next.load(Ordering::Relaxed).min(PER_PATH);
++                for (slot, written) in bucket.slots[..reserved].iter().zip(seen.iter_mut()) {
++                    if !*written {
++                        if let Some(event) = slot.get() {
++                            if serde_json::to_writer(&mut out, event).is_err() || writeln!(out).is_err() {
++                                crate::xlog_warn!("Project 6 observation writer failed");
++                                return;
++                            }
++                            *written = true;
++                            dirty = true;
++                        }
++                    }
++                }
++            }
++            if dirty && out.flush().is_err() {
++                crate::xlog_warn!("Project 6 observation flush failed");
++                return;
++            }
++            std::thread::sleep(Duration::from_millis(100));
++        }
++    })?;
++    Ok(())
++}
++
++fn record(observer: &Observer, path: PathKind, device: usize, object: usize, address: Option<u64>,
++          bytes: Option<u64>, queue_type: Option<u32>, hresult: i32) {
++    let bucket = &observer.buckets[path as usize];
++    let Ok(index) = bucket.next.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
++        |value| (value < PER_PATH).then_some(value + 1)) else { return; };
++    let mut frames = [std::ptr::null_mut(); 20];
++    let count = unsafe { RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
++    let caller_rva = frames[..count as usize].iter().find_map(|&frame|
++        (frame as usize).checked_sub(observer.image_base).filter(|&rva| rva < observer.image_size));
++    let _ = bucket.slots[index].set(Observation {
++        path, elapsed_us: observer.start.elapsed().as_micros() as u64,
++        thread: unsafe { GetCurrentThreadId() }, caller_rva, device, object, address, bytes, queue_type, hresult,
++    });
++}
++
++pub(super) unsafe fn buffer(
++    path: PathKind, device: *mut c_void, desc: *const u8, address: Option<u64>,
++    result: *mut *mut c_void, hresult: i32,
++) {
++    let Some(observer) = OBSERVER.get() else { return; };
++    if hresult < 0 || result.is_null() || (*result).is_null() ||
++        desc.is_null() || observer.buckets[path as usize].next.load(Ordering::Relaxed) >= PER_PATH ||
++        !crate::gpu::shader::readable(desc as usize, 0x18) {
++        return;
++    }
++    if desc.cast::<u32>().read_unaligned() == 1 {
++        let bytes = desc.add(0x10).cast::<u64>().read_unaligned();
++        record(observer, path, device as usize, *result as usize, address, Some(bytes), None, hresult);
++    }
++}
++
++pub(super) fn queue(device: *mut c_void, queue: *mut c_void, queue_type: u32, hresult: i32) {
++    if let Some(observer) = OBSERVER.get() {
++        record(observer, PathKind::Queue, device as usize, queue as usize, None, None, Some(queue_type), hresult);
++    }
++}
+diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
+index e70e3d9e..8551646b 100644
+--- a/crates/xcl/src/hle/d3d12x/real.rs
++++ b/crates/xcl/src/hle/d3d12x/real.rs
+@@ -3854,6 +3854,12 @@ unsafe fn create_display_target(this: *mut c_void, props: usize, desc: usize, st
+ }
+
+ unsafe extern "system" fn dev_create_committed_resource_x(this: *mut c_void, props: usize, flags: usize, desc: usize, state: usize, clear: usize, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
++    let hr = dev_create_committed_resource_inner(this, props, flags, desc, state, clear, riid, ppv);
++    super::p6_observe::buffer(super::p6_observe::PathKind::Committed, this, desc as *const u8, None, ppv, hr);
++    hr
++}
++
++unsafe fn dev_create_committed_resource_inner(this: *mut c_void, props: usize, flags: usize, desc: usize, state: usize, clear: usize, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+     static SEEN: AtomicU64 = AtomicU64::new(0);
+     if desc != 0 && std::env::var_os("XCL_D3D12_TRACE").is_some() && SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
+         let w = |o: usize| *((desc + o) as *const u32);
+@@ -4432,6 +4438,7 @@ pub(super) const PC_RESOURCE_STATES: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 |
+ /// bits dropped). Logged with the console's values.
+ pub(super) unsafe extern "system" fn dev_create_placed_resource_x(this: *mut c_void, heap: usize, offset: usize, desc: usize, state: usize, clear: usize, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+     let hr = placed_in_heap_x(this, heap, offset, desc, state, clear, riid, ppv);
++    super::p6_observe::buffer(super::p6_observe::PathKind::TitleHeap, this, desc as *const u8, None, ppv, hr);
+     if hr >= 0 && super::lut3d::created_on() && !ppv.is_null() && desc != 0 && crate::gpu::shader::readable(desc, 0x38) {
+         let x: [u8; 0x38] = (desc as *const [u8; 0x38]).read_unaligned();
+         super::lut3d::created(&format!("CreatePlacedResource (heap {heap:#x} at {offset:#x}: the PC's memory, not kept in step)"), *ppv, Some(&x), None, false, state as u32 & PC_RESOURCE_STATES);
+diff --git a/crates/xcl/src/host.rs b/crates/xcl/src/host.rs
+index 50ef5302..508a735a 100644
+--- a/crates/xcl/src/host.rs
++++ b/crates/xcl/src/host.rs
+@@ -313,6 +313,9 @@ pub fn host_main(boot_path: &Path) -> i32 {
+         }
+     };
+     unsafe { crate::hle::kernelx::adopt_title_hooks(&main) };
++    if let Err(error) = crate::hle::d3d12x::p6_observe::start(&boot.logs_dir(), main.base, main.size) {
++        crate::xlog_warn!("Project 6 observation could not start: {error}");
++    }
+     crate::report::write_final(None);
+     let code = crate::loader::run_main(&main);
+     crate::xlog_info!("game entry point returned code {code}");

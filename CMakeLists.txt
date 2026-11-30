@@ -86,6 +86,8 @@ if(BUILD_TESTING)
 endif()
 
 if(WIN32)
+    enable_language(ASM_MASM)
+
     add_library(project6_native_shader_lowering STATIC src/native_shader_lowering.cpp)
     target_include_directories(project6_native_shader_lowering PUBLIC include)
     target_compile_features(project6_native_shader_lowering PUBLIC cxx_std_20)
@@ -122,6 +124,31 @@ if(WIN32)
     target_include_directories(project6_rage_buffer_routing PUBLIC include)
     target_compile_features(project6_rage_buffer_routing PUBLIC cxx_std_20)
     target_link_libraries(project6_rage_buffer_routing PUBLIC project6_rage_runtime project6_scarlett_abi)
+
+    add_library(project6_cooperative_host_core STATIC src/cooperative_host.cpp)
+    target_include_directories(project6_cooperative_host_core PUBLIC include)
+    target_compile_features(project6_cooperative_host_core PUBLIC cxx_std_20)
+    target_link_libraries(project6_cooperative_host_core PUBLIC project6_rage_buffer_routing)
+
+    add_library(project6_cooperative_host SHARED src/cooperative_hooks.cpp cooperative_hooks.asm)
+    target_include_directories(project6_cooperative_host PUBLIC include)
+    target_compile_features(project6_cooperative_host PUBLIC cxx_std_20)
+    target_compile_definitions(project6_cooperative_host PRIVATE
+        PROJECT6_COOPERATIVE_HOST_EXPORTS WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+    target_link_libraries(project6_cooperative_host PRIVATE project6_cooperative_host_core
+                          project6_rage_buffer_routing d3d12 dxgi)
+
+    add_executable(p6_cooperative_host_test tests/cooperative_host.cpp)
+    target_compile_definitions(p6_cooperative_host_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(p6_cooperative_host_test PRIVATE project6_cooperative_host_core)
+    add_test(NAME rhi.cooperative.one_buffer_native_bind COMMAND p6_cooperative_host_test
+             ${CMAKE_CURRENT_BINARY_DIR}/renderer-trace-cooperative.jsonl)
+    add_test(NAME rhi.cooperative.reject_foreign_device COMMAND p6_cooperative_host_test
+             ${CMAKE_CURRENT_BINARY_DIR}/cooperative-foreign.jsonl --validate --check-foreign)
+    add_test(NAME rhi.cooperative.release_before_bind COMMAND p6_cooperative_host_test
+             ${CMAKE_CURRENT_BINARY_DIR}/cooperative-early-release.jsonl --check-release-before-bind)
+    add_test(NAME rhi.cooperative.bind_pending_copy COMMAND p6_cooperative_host_test
+             ${CMAKE_CURRENT_BINARY_DIR}/cooperative-pending-copy.jsonl --validate --check-non-common)
 
     add_executable(p6_rage_probe tools/rage_probe.cpp)
     target_link_libraries(p6_rage_probe PRIVATE project6_rage_runtime)
@@ -189,6 +216,11 @@ if(WIN32)
                  ${CMAKE_CURRENT_BINARY_DIR}/renderer-trace-warp.jsonl)
         find_package(Python3 QUIET COMPONENTS Interpreter)
         if(Python3_Interpreter_FOUND)
+            set_tests_properties(rhi.cooperative.one_buffer_native_bind PROPERTIES FIXTURES_SETUP cooperative_trace)
+            add_test(NAME rhi.cooperative.validate_output COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/check_cooperative_recorder.py
+                     ${CMAKE_CURRENT_BINARY_DIR}/renderer-trace-cooperative.jsonl)
+            set_tests_properties(rhi.cooperative.validate_output PROPERTIES FIXTURES_REQUIRED cooperative_trace)
             set_tests_properties(rhi.recorder.one_buffer_trace PROPERTIES FIXTURES_SETUP warp_trace)
             add_test(NAME rhi.recorder.validate_output COMMAND ${Python3_EXECUTABLE}
                      ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/check_warp_recorder.py
