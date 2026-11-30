@@ -79,3 +79,18 @@ Historical VIctory logs establish reference behavior. Inspected local
 launchers register a synthetic active-license provider. A fresh title
 session needs an entitlement-preserving offline host. Live resource routing,
 general shader lowering and the first genuine title frame remain open.
+
+## Offline host check after PR #5
+
+The pinned title imports `d3d12_xs.dll`, `xg_xs.dll`, `xmem.dll`,
+`AcpHal.dll`, `xapu.dll`, `chad.dll` and `XCRDAPI.dll`. None was present
+beside the executable or in the two Windows system DLL directories. The
+existing VIctory host remains a diagnostic reference. The missing
+dependency is an authorized offline host for this exact image that resolves
+the Xbox providers while preserving the original entitlement, and exposes
+the cooperative create, bind, retirement and fence callbacks.
+
+The strict Windows build's read-only mapping matched 22 function prefixes
+and nine renderer storage locations. The authored WARP callback fixture
+passed routing, SRV lookup and same-address reuse. The live creation,
+upload, bind and fence-gated release remain unverified pending that host.
