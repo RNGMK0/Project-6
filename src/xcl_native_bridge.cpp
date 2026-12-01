@@ -388,7 +388,7 @@ struct BridgeState {
             stderr,
             "p6_m11[%s] frame=%llu local=%llu/%lluMB(peak=%lluMB) nonlocal=%llu/%lluMB "
             "commit=%lluMB(peak=%lluMB) p6_heap=%lluMB(reclaimed=%lluMB) mip_reclaimed=%lluMB "
-            "tex(live=%llu,tot=%llu,bc1=%llu,bc7=%llu,tail=%llu,full=%llu,rel=%llu,trims=%llu,srv_adj=%llu)\n",
+            "tex(live=%llu,tot=%llu,bc1=%llu,bc7=%llu,tail=%llu,full=%llu,rel=%llu,trims=%llu,srv_adj=%llu,prom=%llu,prom_deny=%llu)\n",
             tag, static_cast<unsigned long long>(frame_counter),
             static_cast<unsigned long long>(mb(ms.local_usage_bytes)),
             static_cast<unsigned long long>(mb(ms.local_budget_bytes)),
@@ -408,7 +408,9 @@ struct BridgeState {
             static_cast<unsigned long long>(tex_stats.full_res_created),
             static_cast<unsigned long long>(tex_stats.released_total),
             static_cast<unsigned long long>(tex_stats.pressure_trims),
-            static_cast<unsigned long long>(tex_stats.srv_adjustments));
+            static_cast<unsigned long long>(tex_stats.srv_adjustments),
+            static_cast<unsigned long long>(tex_stats.promoted_total),
+            static_cast<unsigned long long>(tex_stats.promoted_denied_pressure));
         std::fflush(stderr);
     }
 
@@ -950,9 +952,24 @@ int p6_xcl_try_create_placed_texture(
         const bool use_tail =
             (head_mips > 0U) && (large_streaming_bc || state.always_stream_tail || pressure);
 
+        // When VRAM headroom is plentiful (<55% of budget and <256 MB in P6 heap) and the
+        // texture already holds populated guest bytes, allow 512x512 textures to start at a
+        // 256x256 resident tail (1 mip higher) rather than capping permanently at 128x128.
+        std::uint32_t effective_head_mips = head_mips;
+        const bool dynamic_promo = (env_u64("P6_DYNAMIC_MIP_PROMOTION", 1ULL) != 0ULL);
+        const std::uint64_t promote_water = (effective_budget * 55ULL) / 100ULL;
+        const bool has_headroom = dynamic_promo && !state.always_stream_tail && !pressure &&
+            ms.local_usage_bytes < promote_water &&
+            ms.heap_allocated_bytes < (256ULL << 20U) &&
+            ms.process_private_bytes < state.profile.system_commit_high_water_bytes;
+        if (use_tail && has_headroom && effective_head_mips > 1U &&
+            std::max(width, height) <= 512U && safe_has_readable_nonzero_data(guest_va)) {
+            --effective_head_mips;
+        }
+
         Device::Texture2D tex = use_tail
             ? state.device->create_streaming_texture2d_tail(
-                  width, height, *fmt, head_mips, mip_levels, initial_state)
+                  width, height, *fmt, effective_head_mips, mip_levels, initial_state)
             : state.device->create_texture2d(
                   width, height, *fmt, TextureUsage::Sampled, mip_levels, initial_state);
 
@@ -1104,6 +1121,79 @@ int p6_xcl_on_texture_released(void* d3d12_resource) {
         return 1;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "p6_xcl_on_texture_released caught exception: %s\n", e.what());
+        std::fflush(stderr);
+        return 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+int p6_xcl_try_promote_texture(
+    void* d3d12_resource, std::uint32_t target_mip, const void* mip_bytes,
+    std::uint64_t mip_byte_size, void** out_new_d3d12_resource, std::uint32_t* out_new_mip_offset) {
+    if (!d3d12_resource || !mip_bytes || mip_byte_size == 0U ||
+        !out_new_d3d12_resource || !out_new_mip_offset) {
+        return 0;
+    }
+    try {
+        auto& state = bridge();
+        const std::lock_guard lock(state.mutex);
+        if (!state.device) {
+            return 0;
+        }
+        const auto key = reinterpret_cast<std::uintptr_t>(d3d12_resource);
+        const auto it = state.routed_textures.find(key);
+        if (it == state.routed_textures.end() || !it->second.tail_only ||
+            it->second.texture.high_mips_resident()) {
+            return 0;
+        }
+        auto ms = state.device->memory_stats();
+        state.refresh_memory_peaks_locked(ms);
+        const std::uint64_t effective_budget =
+            (ms.local_budget_bytes > 0ULL)
+                ? std::min(state.profile.vram_budget_bytes, ms.local_budget_bytes)
+                : state.profile.vram_budget_bytes;
+        const std::uint64_t high_water =
+            (effective_budget * state.profile.vram_high_water_percent) / 100ULL;
+        const std::uint64_t est_head_bytes = static_cast<std::uint64_t>(mip_byte_size) * 2ULL;
+        if (ms.local_usage_bytes + est_head_bytes >= high_water ||
+            ms.heap_allocated_bytes + est_head_bytes >= high_water ||
+            ms.process_private_bytes >= state.profile.system_commit_high_water_bytes) {
+            ++state.tex_stats.promoted_denied_pressure;
+            return 0;
+        }
+
+        const project6::rhi::TextureMipUpload upload{
+            target_mip,
+            std::span<const std::byte>(reinterpret_cast<const std::byte*>(mip_bytes), mip_byte_size),
+        };
+        const std::uint64_t copy_fence =
+            state.device->stream_texture_mips(it->second.texture, {&upload, 1U});
+        state.device->wait_copy_fence(copy_fence);
+        state.device->set_texture_pinned(it->second.texture, true);
+
+        ID3D12Resource* new_res = it->second.texture.active_native_resource();
+        if (!new_res) {
+            return 0;
+        }
+        const std::uint32_t new_offset = it->second.texture.active_mip_offset();
+        it->second.mip_offset = new_offset;
+        it->second.tail_only = !it->second.texture.high_mips_resident();
+
+        const auto new_key = reinterpret_cast<std::uintptr_t>(new_res);
+        if (new_key != key) {
+            auto node = state.routed_textures.extract(it);
+            node.key() = new_key;
+            state.routed_textures.insert(std::move(node));
+        }
+        new_res->AddRef();
+        ++state.tex_stats.promoted_total;
+        state.refresh_memory_peaks_locked(state.device->memory_stats());
+        *out_new_d3d12_resource = new_res;
+        *out_new_mip_offset = new_offset;
+        return 1;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "p6_xcl_try_promote_texture caught exception: %s\n", e.what());
         std::fflush(stderr);
         return 0;
     } catch (...) {

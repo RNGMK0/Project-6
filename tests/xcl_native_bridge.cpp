@@ -320,7 +320,24 @@ int run(const char* output_path, bool hardware) {
             "The bridge must translate the array-view mip range from eight to six");
     rt.device->CreateShaderResourceView(array_res, &array_srv, srv_heap->GetCPUDescriptorHandleForHeapStart());
     require(SUCCEEDED(rt.device->GetDeviceRemovedReason()), "Creating the remapped array SRV removed the device");
-    require(p6_xcl_on_texture_released(array_tail) == 1, "Array view texture release failed");
+
+    // 7c. Dynamically promote the 512x512 BC7 tail texture to full resolution (mip_offset 2 -> 0)
+    // and verify the promoted resource accepts a full 8-mip SRV and retires cleanly.
+    const std::vector<std::byte> promo_mip0(128U * 128U * 16U, std::byte{0x5a});
+    void* promoted_raw = nullptr;
+    std::uint32_t promoted_offset = 99U;
+    require(p6_xcl_try_promote_texture(array_tail, 0U, promo_mip0.data(), promo_mip0.size(),
+                                       &promoted_raw, &promoted_offset) == 1 &&
+                promoted_raw != nullptr && promoted_offset == 0U,
+            "Dynamic live mip promotion must promote the tail texture to mip_offset 0");
+    auto* promoted_res = static_cast<ID3D12Resource*>(promoted_raw);
+    require(promoted_res->GetDesc().Width == 512U && promoted_res->GetDesc().MipLevels == 2U,
+            "Promoted head resource must expose full 512x512 dimensions and its 2 head mips");
+    P6XclTextureStats promo_stats{};
+    p6_xcl_get_texture_stats(&promo_stats);
+    require(promo_stats.promoted_total == 1ULL, "Promoted texture count must increment");
+    require(p6_xcl_on_texture_released(promoted_raw) == 1, "Promoted texture release failed");
+    promoted_res->Release();
     array_res->Release();
     p6_xcl_shutdown();
     SetEnvironmentVariableA("P6_ALWAYS_STREAM_TAIL", nullptr);

@@ -92,6 +92,8 @@ struct P6XclTextureStats {
     std::uint64_t process_private_bytes = 0;
     std::uint64_t peak_local_usage_bytes = 0;
     std::uint64_t peak_process_private_bytes = 0;
+    std::uint64_t promoted_total = 0;
+    std::uint64_t promoted_denied_pressure = 0;
 };
 
 // M11: Attempts to allocate a compatible sampled 2D BC1/BC7 texture (DXGI formats 70/71/72/97/98/99)
@@ -127,6 +129,16 @@ PROJECT6_XCL_BRIDGE_API int p6_xcl_map_texture_subresource(
 // Schedules deferred fence-gated reclamation and reclaims empty heap chunks.
 // Returns 1 if `d3d12_resource` was retired by Project 6, 0 otherwise.
 PROJECT6_XCL_BRIDGE_API int p6_xcl_on_texture_released(void* d3d12_resource);
+
+// M11: Dynamically promotes a Project 6-routed streaming mip-tail texture to full resolution
+// when local VRAM and process commit are within budget. Uploads `mip_bytes` for `target_mip`
+// (0-based in the original console mip chain) on the copy queue, swaps the active resource to
+// the promoted head (`mip_offset == 0`), and returns an AddRef'd ID3D12Resource* in
+// `*out_new_d3d12_resource`. Returns 1 if promoted, 0 if refused (e.g. VRAM pressure or not
+// a tail-only routed texture).
+PROJECT6_XCL_BRIDGE_API int p6_xcl_try_promote_texture(
+    void* d3d12_resource, std::uint32_t target_mip, const void* mip_bytes,
+    std::uint64_t mip_byte_size, void** out_new_d3d12_resource, std::uint32_t* out_new_mip_offset);
 
 // M11: Copies current native texture memory management and DXGI/commit stats.
 PROJECT6_XCL_BRIDGE_API void p6_xcl_get_texture_stats(P6XclTextureStats* out_stats);
