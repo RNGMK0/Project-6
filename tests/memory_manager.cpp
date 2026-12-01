@@ -961,6 +961,53 @@ void test_tail_first_texture_promotion(Adapter adapter) {
             "Promoted head and original tail must both produce byte-exact readbacks");
 }
 
+void test_small_placed_bc_tails(Adapter adapter) {
+    Device dev(adapter);
+    const auto standalone_small = dev.create_texture2d(128U, 128U, TextureFormat::Bc7Unorm,
+                                                       TextureUsage::Sampled, 6U);
+    const auto before = dev.memory_stats();
+    auto first = dev.create_streaming_texture2d_tail(512U, 512U, TextureFormat::Bc7Unorm, 2U, 8U);
+    auto second = dev.create_streaming_texture2d_tail(512U, 512U, TextureFormat::Bc7Unorm, 2U, 8U);
+    auto bc1_tail = dev.create_streaming_texture2d_tail(512U, 512U, TextureFormat::Bc1Unorm, 2U, 8U);
+    const auto after = dev.memory_stats();
+    const auto first_bytes = first.total_resident_bytes();
+    const auto second_bytes = second.total_resident_bytes();
+    const auto bc1_bytes = bc1_tail.total_resident_bytes();
+    constexpr std::uint64_t default_placement = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    require(first_bytes == second_bytes &&
+                first_bytes <= default_placement &&
+                standalone_small.total_resident_bytes() == first_bytes &&
+                bc1_bytes <= first_bytes &&
+                after.heap_allocated_bytes == before.heap_allocated_bytes + first_bytes + second_bytes + bc1_bytes,
+            "Small BC tails and standalone small textures must account for their actual placed allocation sizes");
+    const auto alignment = first.active_native_resource()->GetDesc().Alignment;
+    if (first_bytes < default_placement) {
+        require(alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT,
+                "Tight placement must use the resource alignment accepted by D3D12");
+    }
+    const std::vector<std::byte> first_blocks(32U * 32U * 16U, std::byte{0x15});
+    const std::vector<std::byte> second_blocks(32U * 32U * 16U, std::byte{0x47});
+    const std::vector<std::byte> bc1_blocks(32U * 32U * 8U, std::byte{0x2b});
+    dev.upload(first, first_blocks, 2U);
+    dev.upload(second, second_blocks, 2U);
+    dev.upload(bc1_tail, bc1_blocks, 2U);
+    require(dev.readback(first, 2U) == first_blocks &&
+                dev.readback(second, 2U) == second_blocks &&
+                dev.readback(bc1_tail, 2U) == bc1_blocks,
+            "Packed BC tails must each preserve their own blocks");
+    const std::vector<std::byte> head_blocks(128U * 128U * 16U, std::byte{0x6c});
+    const TextureMipUpload high_mip{0U, head_blocks};
+    dev.wait_copy_fence(dev.stream_texture_mips(first, {&high_mip, 1U}));
+    require(first.high_mips_resident() && !second.high_mips_resident() &&
+                dev.readback(first, 0U) == head_blocks &&
+                dev.readback(first, 2U) == first_blocks &&
+                dev.readback(second, 2U) == second_blocks &&
+                dev.readback(bc1_tail, 2U) == bc1_blocks,
+            "Promoting one packed tail must preserve its tail and its neighbors");
+    std::cout << "BC7 mip tail: " << first_bytes << " placed bytes (BC1 tail " << bc1_bytes
+              << ", default " << default_placement << ")\n";
+}
+
 void test_descriptor_pool_paging(Adapter adapter) {
     DeviceOptions opts;
     opts.staging_ring_bytes = 1024ULL * 1024ULL;
@@ -1654,6 +1701,7 @@ int main(int argc, char** argv) {
         test_deferred_eviction_lifetime(adapter);
         test_async_texture_streaming(adapter);
         test_tail_first_texture_promotion(adapter);
+        test_small_placed_bc_tails(adapter);
         test_streaming_preflight(adapter);
         test_descriptor_pool_paging(adapter);
         test_budget_driven_mip_eviction(adapter);

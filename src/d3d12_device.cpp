@@ -1275,10 +1275,25 @@ struct Device::State {
     ComPtr<ID3D12Resource> allocate_managed(
         const D3D12_RESOURCE_DESC& desc, HeapKind kind, D3D12_RESOURCE_STATES initial_state,
         const D3D12_CLEAR_VALUE* clear_value, std::uint32_t mip_levels,
-        SuballocationBlock& out_block, std::uint64_t& out_vram_id, std::uint64_t& out_byte_size) {
-        const auto alloc_info = device->GetResourceAllocationInfo(0, 1, &desc);
+        SuballocationBlock& out_block, std::uint64_t& out_vram_id, std::uint64_t& out_byte_size,
+        bool prefer_small_alignment = false) {
+        auto placed_desc = desc;
+        const auto standard = device->GetResourceAllocationInfo(0, 1, &desc);
+        auto alloc_info = standard;
+        if (prefer_small_alignment && device_options.enable_heap_suballocation) {
+            auto small_desc = desc;
+            small_desc.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+            const auto small_info = device->GetResourceAllocationInfo(0, 1, &small_desc);
+            if (small_info.Alignment == small_desc.Alignment && small_info.SizeInBytes != 0ULL &&
+                small_info.SizeInBytes < alloc_info.SizeInBytes) {
+                placed_desc = small_desc;
+                alloc_info = small_info;
+            }
+        }
         out_byte_size = alloc_info.SizeInBytes;
-        const std::uint64_t alignment = std::max<std::uint64_t>(alloc_info.Alignment, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+        const std::uint64_t alignment = placed_desc.Alignment != desc.Alignment
+            ? alloc_info.Alignment
+            : std::max<std::uint64_t>(alloc_info.Alignment, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
         const std::lock_guard vlock(vram_mutex);
         out_vram_id = next_vram_id++;
         reclaim_deferred_blocks_locked();
@@ -1314,7 +1329,7 @@ struct Device::State {
                 out_block = *block;
                 ComPtr<ID3D12Resource> resource;
                 const auto placed = device->CreatePlacedResource(
-                    backing_heaps[block->heap_index].heap.Get(), block->offset, &desc,
+                    backing_heaps[block->heap_index].heap.Get(), block->offset, &placed_desc,
                     initial_state, clear_value, IID_PPV_ARGS(resource.GetAddressOf()));
                 if (FAILED(placed)) {
                     // Partial allocation: return the range before reporting the failure, so a failed
@@ -1337,11 +1352,12 @@ struct Device::State {
         }
 
         out_block = {};
+        out_byte_size = standard.SizeInBytes;
         auto resource = allocate(desc, D3D12_HEAP_TYPE_DEFAULT, initial_state, clear_value);
         ++direct_committed_allocations;
         standalone_pageables[out_vram_id] = resource;
         residency.register_resource(ResidencyEntry{
-            out_vram_id, std::numeric_limits<std::uint32_t>::max(), kind, alloc_info.SizeInBytes,
+            out_vram_id, std::numeric_limits<std::uint32_t>::max(), kind, out_byte_size,
             frame_index.load(), mip_levels, 0U, (kind == HeapKind::RtDsTextures), true});
         return resource;
     }
@@ -3321,9 +3337,11 @@ Device::Texture2D Device::create_texture2d_impl(
     D3D12_RESOURCE_DESC head_desc = desc;
     head_desc.MipLevels = static_cast<UINT16>(head_mips);
     if (allocate_head) {
+        const bool small_head = (usage == TextureUsage::Sampled) &&
+            head_desc.Width <= 256U && head_desc.Height <= 256U;
         resource->texture = state_->allocate_managed(
             head_desc, kind, init_state, clear_ptr, head_mips,
-            resource->block, resource->vram_id, resource->head_bytes);
+            resource->block, resource->vram_id, resource->head_bytes, small_head);
         if (resource->block.is_valid() && usage != TextureUsage::Sampled) {
             state_->initialize_placed_texture(resource->texture, usage == TextureUsage::DepthStencil);
         }
@@ -3334,9 +3352,13 @@ Device::Texture2D Device::create_texture2d_impl(
         tail_desc.Height = std::max(1u, height >> head_mips);
         tail_desc.MipLevels = static_cast<UINT16>(mip_levels - head_mips);
         std::uint64_t tail_bytes = 0;
+        // Let the driver decide whether this small sampled mip chain qualifies for 4 KiB
+        // placement alignment instead of consuming a full 64 KiB block per texture.
+        const bool small_tail = (usage == TextureUsage::Sampled) &&
+            tail_desc.Width <= 256U && tail_desc.Height <= 256U;
         resource->tail = state_->allocate_managed(
             tail_desc, kind, init_state, nullptr, mip_levels - head_mips,
-            resource->tail_block, resource->tail_vram_id, tail_bytes);
+            resource->tail_block, resource->tail_vram_id, tail_bytes, small_tail);
         resource->tail_bytes = tail_bytes;
         // The tail is the reason the texture stays sampleable while the high mips are gone, so it is
         // never a trim candidate.
