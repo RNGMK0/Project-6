@@ -21,6 +21,9 @@
 - Three targeted XCL Rust tests passed. The strict x64 MSVC Release build passed 41/41 CTests and 36/36 Python tests. The leased RTX fixture created a one-slice D3D12 SRV after the remap from eight to six mips. Its authored trace validated `COMPLETE`. Repeat the offline transition in a visible XCL run with `-D3D12Debug` and watch for message 31 and device removal. Gameplay verification is still open.
 
 
+- The patched XCL Release build succeeded. Its SHA-256 is `C5E2460C300BF49B795368980664DAC7D14C782A3E22C9A1E42D3BEBD45D2FF1`. The visible debug retry is running under the GPU lease in `D:/Project 6/build-antigravity-m11-resume/live-array-srv-1796111258074`. The trace validates one game-created buffer lifecycle and one correlated frame (SHA-256 `eb2eba6dc7af5023ae8f654f1721c50d0c05f52f17584a95794f3de61d50a7e2`). The offline-loading transition that previously failed is still unverified on this build.
+
+
 Branch: `antigravity/live-native-integration`
 Worktree: `D:\Project 6\rhi-antigravity-integration`
 Build directory: `D:\Project 6\build-antigravity-integration`
