@@ -1,5 +1,12 @@
 # Project 6 progress
 
+## Antigravity live integration
+
+- `300852f` was reproduced with an exact x64 Release bridge DLL. The trace validator found one complete game-originated native buffer lifecycle and one correlated XCL-presented frame. The session exited during offline loading with `DXGI_ERROR_INVALID_CALL` after 24,000 confirmed presents. The next live run uses D3D12 validation.
+- The branch includes verified fixes for launch dispatch, allocation of initially absent high mips, and fence-gated native texture retirement. The Project 6 fixture can restore a high mip without modifying the initialized tail.
+- M11 remains open for correct offline world rendering, measured end-to-end memory reduction, and dynamic mip promotion for live XCL-bound textures. M10 and M8 remain gated on M11 stability. See the [Antigravity handoff](HANDOFF_ANTIGRAVITY_INTEGRATION.md).
+
+
 ## Live RAGE integration
 
 Continuation branch `codex/live-rage-integration` carries the repaired

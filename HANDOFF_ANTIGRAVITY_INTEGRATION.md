@@ -1,5 +1,19 @@
 # HANDOFF_ANTIGRAVITY_INTEGRATION.md
 
+## December 1 continuation
+
+- The preserved local Antigravity inputs are in `D:/Project 6/antigravity-300852f-interrupted.patch` and `D:/Project 6/antigravity-xcl-working.patch`. Continue in `D:/Project 6/rhi-antigravity-m11-resume`; the original worktrees retain their edits.
+- The older Windows dump from the 33,600-frame run contains exception `0xC0000409` with fast-fail parameter `0x7` (fatal application exit). It does not resolve the call stack that triggered the abort. The later saved session reached about 14,414 frames and exited with `0x887A0001` (`DXGI_ERROR_INVALID_CALL`); DRED provided neither a page fault nor breadcrumbs. That session lacks a bridge hash.
+- The exact `300852f` bridge was rebuilt with strict x64 MSVC Release flags and rerun with the GPU lease and the original warm cache. The initial launcher dispatch failed before XCL startup because paths with spaces were passed unquoted. The repaired launcher produced a visible `XCLGameWindow`, and the live trace validator reported `COMPLETE` for one buffer and one correlated frame. Local run: `D:/Project 6/build-antigravity-300852f-check/live-exact-retry-1796074043233`. Trace SHA-256: `fd7d81865c7211466ffc39b2602469e483a791240a7bd19af66beebc08a0bf5d`.
+- The exact run stopped during offline loading with `0x887A0001` after 24,000 confirmed presents. The last D3D12 activity included recorded frame 24,206. At removal, the process reported 13,803 MB committed and 5,451 MB local GPU usage against a 3,367 MB DXGI budget. DRED reported neither breadcrumbs nor a page fault. Texture and heap creation returned `DXGI_ERROR_DEVICE_REMOVED` after the device had already faulted. No new WER dump or `0xC0000409` appeared for this run.
+- The pinned title SHA-256 is `E95020B2FA4A721DB3DF59FDECF75621730AC559D8835252F6C3B658D5A08993`. The exact bridge SHA-256 is `902F2E21540E5E66768D8940F4BFF2CECEE4F811F678A3F89B019F3D25A261AC`. The XCL executable SHA-256 is `846B87286F6B658686CA63AD5624C071A3D5F48DF49F9919C6228BD2DF8D8191`.
+- `9dffb83` reuses quoted paths for both launch routes, reports early dispatch failures, and records executable hashes. An attempted second launch while the game held the GPU lease returned 75 without starting XCL. Pass `-D3D12Debug` for an instrumented retry.
+- `ff9e9a4` preserves the requested D3D12 creation state and allocates only the low mips for tail-first textures. The authored memory fixture uploads into the tail, promotes mip 0 on COPY, and reads both back byte-exactly. The bridge fixture executes a non-COMMON mip transition on DIRECT and waits for the fence.
+- `b8fc2d7` retains the texture COM objects with their deferred heap allocations and avoids a destructor abort if device removal made the pending fences unverifiable. The removal test uses an isolated WARP device.
+- The strict x64 MSVC Release build passed with `/W4 /WX /EHsc /GR`, all 41 CTests passed, and all 36 Python tests passed. The RTX memory manager (`--validate`), native device adoption, external command recording, and XCL bridge fixtures passed under the lease. The external-command fixture skipped its foreign-command-list case because the runtime reused its WARP device. The generated hardware trace validated `COMPLETE` with origin `authored_fixture`.
+- The instrumented retest uses the same XCL binary and the `b8fc2d7` bridge (SHA-256 `890D8B18F16A0D71AF77E945842DAC84A1197C51602C0B01E8C8D9785EA4D606`). Local run: `D:/Project 6/build-antigravity-m11-resume/live-debug-1796108760667`. The launcher verified an interactive window and XCL confirmed the D3D12 debug layer was enabled. Inspect the first `D3D12 debug layer (error, id …)` message and its surrounding context before attributing the device removal.
+
+
 Branch: `antigravity/live-native-integration`
 Worktree: `D:\Project 6\rhi-antigravity-integration`
 Build directory: `D:\Project 6\build-antigravity-integration`
