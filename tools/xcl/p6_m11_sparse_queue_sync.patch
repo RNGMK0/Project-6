@@ -1,106 +1,8 @@
 ﻿diff --git a/crates/xcl/src/hle/d3d12x/sparse.rs b/crates/xcl/src/hle/d3d12x/sparse.rs
-index cae13913..4f25665d 100644
+index cae13913..ea205434 100644
 --- a/crates/xcl/src/hle/d3d12x/sparse.rs
 +++ b/crates/xcl/src/hle/d3d12x/sparse.rs
-@@ -2508,6 +2508,12 @@ struct State {
-     /// raw keys are removed only by exact-generation queue retirement (`forget_queue`) before that
-     /// queue's address can be reused
-     queue_fences: FxHashMap<usize, (ID3D12Fence, u64)>,
-+    /// dedicated per-title-queue fences signaled immediately after `ExecuteCommandLists` inside
-+    /// `queue_submit::with` so `self.queue` can GPU-wait on in-flight title work without racing
-+    /// `queue_fences` used by `quarantine_tiles_for`
-+    title_exec_fences: FxHashMap<usize, (ID3D12Fence, u64)>,
-+    /// last `title_exec_fences` value that `self.queue` has already GPU-waited on
-+    sparse_waited_title: FxHashMap<usize, u64>,
-     /// reused tiles / decommitted partial pages to clear: (address, bytes)
-     to_zero: BTreeSet<(usize, usize)>,
-     /// ring-buffered upload staging heap (`STAGING` bytes, persistently mapped)
-@@ -3101,17 +3107,23 @@ fn initial_quarantine_marks<F: Clone>(own: (F, u64), retiring: &[(F, u64)], bloc
- /// Remove raw queue-address state before a retired queue's final owner is released. Retired tile
- /// batches own fence clones independently; the cached fence drops after unlocking.
- pub(super) fn forget_queue(id: super::present::QueueId) {
--    let (gone, rb_submit) = {
-+    let (gone, gone_exec, rb_submit) = {
-         let mut state = STATE.lock().unwrap();
-         let _held = holding(Holder::Other);
-         match state.as_mut() {
-             Some(state) => {
-                 state.waited.remove(&id.raw());
--                (remove_queue_fence(&mut state.queue_fences, id.raw()), Some(Arc::clone(&state.rb_submit)))
-+                state.sparse_waited_title.remove(&id.raw());
-+                (
-+                    remove_queue_fence(&mut state.queue_fences, id.raw()),
-+                    remove_queue_fence(&mut state.title_exec_fences, id.raw()),
-+                    Some(Arc::clone(&state.rb_submit)),
-+                )
-             }
--            None => (None, None),
-+            None => (None, None, None),
-         }
-     };
-+    drop(gone_exec);
-     // (the copy-back fences of the queue: `RbSubmit` never nests with `STATE`; a copy back still
-     // in flight keeps its own clones of them)
-     let rb_gone = rb_submit.and_then(|sub| sub.lock().unwrap().rb_queue_fences.remove(&id.raw()));
-@@ -3321,6 +3333,8 @@ unsafe fn new_state(dev: &ID3D12Device, windows: Vec<(usize, ID3D12Resource)>) -
-         buffers: FxHashMap::default(),
-         quarantined: VecDeque::new(),
-         queue_fences: FxHashMap::default(),
-+        title_exec_fences: FxHashMap::default(),
-+        sparse_waited_title: FxHashMap::default(),
-         to_zero: BTreeSet::new(),
-         staging: None,
-         ring_write: 0,
-@@ -3921,6 +3935,18 @@ impl State {
-         self.signal();
-     }
- 
-+    #[inline]
-+    unsafe fn wait_for_title_queue(&mut self, q: usize) {
-+        if let Some((fence, val)) = self.title_exec_fences.get(&q) {
-+            let val = *val;
-+            if val > 0 && self.sparse_waited_title.get(&q).copied().unwrap_or(0) < val {
-+                if super::real::native_queue_wait(&self.queue, fence, val).is_ok() {
-+                    self.sparse_waited_title.insert(q, val);
-+                }
-+            }
-+        }
-+    }
-+
-     #[inline]
-     unsafe fn signal(&mut self) {
-         self.value += 1;
-@@ -7731,6 +7757,9 @@ impl State {
-         s.mirror_writes(dirty, page);
-         let t_views = stamp();
-         // the title's work sees what was committed mapped …
-+        if !s.pending.is_empty() {
-+            s.wait_for_title_queue(q);
-+        }
-         s.flush_pending();
-         PENDING.store(false, Ordering::Release);
-         let t_map = stamp();
-@@ -7738,6 +7767,9 @@ impl State {
-         // queue and the title queues `present` knows; pools whose last tiles cooled since go with
-         // no tile freed now too: those a flush frees wait for the GPU in `quarantined`, then still
-         // cool there: `retire_due` sees them)
-+        if !s.parked.is_empty() {
-+            s.wait_for_title_queue(q);
-+        }
-         let flushed = s.flush_parked_with(Some(queue));
-         s.drain_quarantined_with(|fence| observed_completion(observed, fence, |known, current| known.as_raw() == current.as_raw()));
-         if flushed || retire_due(&s.cooling, !s.retired.is_empty() || s.free.has_empty_heap(), s.retire_tried, std::time::Instant::now()) {
-@@ -7914,6 +7946,9 @@ impl State {
-             }
-         }
-         // Submit tile clears before CPU writes so overlapping CopyBufferRegion destinations have no WAW hazard.
-+        if !zero_runs.is_empty() || !dirty_runs.is_empty() {
-+            s.wait_for_title_queue(q);
-+        }
-         let mut outcome = PreparationOutcome::Ready;
-         let mut upload_wait = None;
-         if !zero_runs.is_empty() {
-@@ -8201,6 +8236,75 @@ unsafe fn before_execute_locked(
+@@ -8201,6 +8201,40 @@ unsafe fn before_execute_locked(
      }
  }
  
@@ -138,85 +40,14 @@ index cae13913..4f25665d 100644
 +    }
 +}
 +
-+/// Immediately after a title queue submits command lists (inside `queue_submit::with`):
-+/// signal this queue's per-queue fence so `xcl sparse queue` can GPU-wait on in-flight
-+/// title work before starting write/tile-mapping operations on the sparse windows.
-+pub(super) unsafe fn note_title_execute(queue: *mut c_void) {
-+    let Some(q_ref) = ID3D12CommandQueue::from_raw_borrowed(&queue) else {
-+        return;
-+    };
-+    let q = queue as usize;
-+    let signal = {
-+        let mut g = lock_state();
-+        let _held = holding(Holder::Other);
-+        let Some(s) = g.as_mut() else {
-+            return;
-+        };
-+        if q == s.queue.as_raw() as usize {
-+            return;
-+        }
-+        let mut qdev: Option<ID3D12Device> = None;
-+        if q_ref.GetDevice(&mut qdev).is_err() || qdev.as_ref().is_none_or(|d| d.as_raw() != s.dev.as_raw()) {
-+            return;
-+        }
-+        let entry = match s.title_exec_fences.entry(q) {
-+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-+            std::collections::hash_map::Entry::Vacant(entry) => match s.dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) {
-+                Ok(fence) => entry.insert((fence, 0)),
-+                Err(_) => return,
-+            },
-+        };
-+        let next = entry.1 + 1;
-+        entry.1 = next;
-+        (entry.0.clone(), next)
-+    };
-+    let _ = super::real::native_queue_signal(q_ref, &signal.0, signal.1);
-+}
-+
  /// A buffer the title places at `va` in a sparse window (`bytes` long, `desc` the PC
  /// description): a reserved resource over the window's tiles there, starting at the 64 KiB
  /// below `va` (returned: its distance from there).
-@@ -8729,6 +8833,8 @@ mod tests {
-                 pending: Vec::new(),
-                 quarantined: VecDeque::new(),
-                 queue_fences: FxHashMap::default(),
-+                title_exec_fences: FxHashMap::default(),
-+                sparse_waited_title: FxHashMap::default(),
-                 buffers: FxHashMap::default(),
-                 to_zero: BTreeSet::new(),
-                 staging: None,
-@@ -10229,6 +10335,8 @@ mod tests {
-                 pinned: FxHashMap::default(),
-                 quarantined: VecDeque::new(),
-                 queue_fences: FxHashMap::default(),
-+                title_exec_fences: FxHashMap::default(),
-+                sparse_waited_title: FxHashMap::default(),
-                 buffers: FxHashMap::default(),
-                 to_zero: BTreeSet::new(),
-                 staging: None,
-@@ -10647,6 +10755,8 @@ mod tests {
-                 pending: Vec::new(),
-                 quarantined: VecDeque::new(),
-                 queue_fences: FxHashMap::default(),
-+                title_exec_fences: FxHashMap::default(),
-+                sparse_waited_title: FxHashMap::default(),
-                 buffers: FxHashMap::default(),
-                 to_zero: BTreeSet::new(),
-                 staging: None,
-@@ -10780,6 +10890,8 @@ mod tests {
-                 pending: Vec::new(),
-                 quarantined: VecDeque::new(),
-                 queue_fences: FxHashMap::default(),
-+                title_exec_fences: FxHashMap::default(),
-+                sparse_waited_title: FxHashMap::default(),
-                 buffers: FxHashMap::default(),
-                 to_zero: BTreeSet::new(),
-                 staging: None,
 diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
 index 00000000..00000000 100644
 --- a/crates/xcl/src/hle/d3d12x/real.rs
 +++ b/crates/xcl/src/hle/d3d12x/real.rs
-@@ -12067,10 +12067,12 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
+@@ -12067,9 +12067,10 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
                  || {
                      let started = std::time::Instant::now();
                      super::p6_bridge::on_before_execute(this, lists);
@@ -225,7 +56,5 @@ index 00000000..00000000 100644
                          let _in_driver = super::watch::in_driver(super::watch::Call::Execute);
                          f(this, lists.len() as u32, lists.as_ptr());
                      }
-+                    super::sparse::note_title_execute(this);
                      super::p6_bridge::on_after_execute(this, lists);
                      let took = started.elapsed();
-                     super::submit_cost::driver(took);
