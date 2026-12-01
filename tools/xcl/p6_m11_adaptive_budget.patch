@@ -1,0 +1,768 @@
+diff --git a/crates/xcl/src/hle/d3d12x/gpu_budget.rs b/crates/xcl/src/hle/d3d12x/gpu_budget.rs
+new file mode 100644
+index 00000000..13b403a2
+--- /dev/null
++++ b/crates/xcl/src/hle/d3d12x/gpu_budget.rs
+@@ -0,0 +1,306 @@
++//! Adaptive GPU memory budget manager for D3D12.X.
++//!
++//! Replaces brittle manual `XCL_VRAM_LOCAL_CAP_MB` / `XCL_SPARSE_LOCAL_CAP_MB` tuning with
++//! live DXGI `QueryVideoMemoryInfo` feedback (`L1` local + `L0` non-local):
++//! - Reserves explicit `L1` headroom for command buffers, driver internal allocations, and new PSOs.
++//! - Prioritizes actively used render targets (`RenderTarget`) in fast `L1` while spilling
++//!   lower-priority `SampledTexture` and `SparseTile` pools to GPU-only `L0` earlier.
++//! - Exposes a shared `PressureLevel` (`Normal`, `Elevated`, `Critical`) so speculative pipeline
++//!   creation throttles and cold allocations reclaim before memory pressure becomes critical.
++//! - Logs residency / heap allocation failures with live `L1`/`L0` budget context.
++
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::Mutex;
++use std::time::{Duration, Instant};
++
++use super::memory_report::Segment;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum AllocationClass {
++    /// Actively used GPU render targets, depth/stencil, and UAVs (highest L1 priority).
++    RenderTarget,
++    /// Sampled textures backed by tiled page pools (yields L1 before render targets).
++    SampledTexture,
++    /// Sparse virtual buffer tiles (yields L1 earliest so hot RTs keep fast VRAM).
++    SparseTile,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum PressureLevel {
++    Normal,
++    Elevated,
++    Critical,
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub struct BudgetState {
++    pub local: Option<Segment>,
++    pub non_local: Option<Segment>,
++}
++
++const MIB: u64 = 1 << 20;
++const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
++const MAX_SAMPLE_AGE: Duration = Duration::from_secs(1);
++
++static CACHE: Mutex<Option<(Instant, BudgetState)>> = Mutex::new(None);
++static LOGGED_ADAPTIVE_RT: AtomicBool = AtomicBool::new(false);
++static LOGGED_ADAPTIVE_SAMPLED: AtomicBool = AtomicBool::new(false);
++static LOGGED_ADAPTIVE_SPARSE: AtomicBool = AtomicBool::new(false);
++static LOGGED_THROTTLE: AtomicBool = AtomicBool::new(false);
++static RESIDENCY_FAILURES: AtomicU64 = AtomicU64::new(0);
++
++/// Whether adaptive GPU budget management is enabled (default: on; set `XCL_ADAPTIVE_BUDGET=0` to disable).
++pub fn enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var("XCL_ADAPTIVE_BUDGET")
++            .ok()
++            .map_or(true, |v| !matches!(v.trim(), "0" | "false" | "off" | "no"))
++    })
++}
++
++/// Sample DXGI off the rendering and allocation paths. The primary device is retained
++/// for the process lifetime by real::init; the worker never needs a renderer lock.
++pub(super) fn start_sampler() {
++    if !enabled() {
++        return;
++    }
++    if let Err(e) = std::thread::Builder::new().name("xcl-gpu-budget".into()).spawn(|| {
++        let Some(adapter) = super::memory_report::budget_adapter(super::real::device_raw()) else {
++            return;
++        };
++        loop {
++            let (local, non_local) = super::memory_report::adapter_segments(&adapter);
++            if let Ok(mut cache) = CACHE.lock() {
++                *cache = Some((Instant::now(), BudgetState { local, non_local }));
++            }
++            std::thread::sleep(SAMPLE_INTERVAL);
++        }
++    }) {
++        crate::xlog_warn!("D3D12.X: could not start adaptive budget sampler: {e}");
++    }
++}
++
++/// Latest budget estimate. There are no driver calls while reading or updating this cache.
++pub fn snapshot() -> BudgetState {
++    CACHE.lock().ok().and_then(|cache| *cache)
++        .filter(|(at, _)| at.elapsed() <= MAX_SAMPLE_AGE)
++        .map_or_else(BudgetState::default, |(_, state)| state)
++}
++
++/// Account for new heaps between DXGI samples so bursts do not all see the same headroom.
++/// Releases are reflected by DXGI after the relevant resources actually retire.
++pub fn note_heap_created(non_local: bool, bytes: u64) {
++    if let Ok(mut cache) = CACHE.lock() {
++        if let Some((_, state)) = cache.as_mut() {
++            let segment = if non_local { &mut state.non_local } else { &mut state.local };
++            if let Some(segment) = segment {
++                segment.usage = segment.usage.saturating_add(bytes);
++            }
++        }
++    }
++}
++
++/// Reserved `L1` headroom for command buffers, driver internal allocations, and new PSOs.
++/// Scales with adapter budget (18% clamped to `[384 MiB, 768 MiB]`, or `XCL_L1_HEADROOM_MB`).
++pub fn reserved_l1_headroom(local_budget: u64) -> u64 {
++    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
++    if let Some(mb) = *OVERRIDE.get_or_init(|| {
++        std::env::var("XCL_L1_HEADROOM_MB")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++    }) {
++        return mb.saturating_mul(MIB).min(local_budget / 2);
++    }
++    let pct = local_budget.saturating_mul(18) / 100;
++    pct.clamp(384 * MIB, 768 * MIB).min(local_budget / 2)
++}
++
++/// Reserved `L0` headroom (15% clamped to `[768 MiB, 1536 MiB]`).
++pub fn reserved_l0_headroom(non_local_budget: u64) -> u64 {
++    let pct = non_local_budget.saturating_mul(15) / 100;
++    pct.clamp(768 * MIB, 1536 * MIB).min(non_local_budget / 2)
++}
++
++/// Pure decision function: should a new pool heap of `request_bytes` for `class` be placed in
++/// GPU-only non-local `L0` instead of local `L1`?
++pub fn prefer_l0_for_state(state: BudgetState, class: AllocationClass, request_bytes: u64) -> bool {
++    let (Some(local), Some(non_local)) = (state.local, state.non_local) else {
++        return false;
++    };
++    if local.budget == 0 || non_local.budget == 0 {
++        // Single-segment / integrated GPU or unknown budget: stay on DEFAULT.
++        return false;
++    }
++
++    let l0_projected = non_local.usage.saturating_add(request_bytes);
++    let l1_projected = local.usage.saturating_add(request_bytes);
++    if l0_projected > non_local.budget {
++        return false;
++    }
++    if l0_projected > non_local.budget - reserved_l0_headroom(non_local.budget) {
++        return l1_projected > local.budget;
++    }
++
++    let base_headroom = reserved_l1_headroom(local.budget);
++    // Priority tiers: RenderTargets keep L1 all the way up to `budget - base_headroom`.
++    // SampledTextures and SparseTiles yield L1 earlier so active RTs and driver/PSO headroom stay fast.
++    let extra_reserve = match class {
++        AllocationClass::RenderTarget => 0,
++        AllocationClass::SampledTexture => (384 * MIB).min(local.budget / 6),
++        AllocationClass::SparseTile => (512 * MIB).min(local.budget / 5),
++    };
++    let soft_l1_limit = local.budget.saturating_sub(base_headroom.saturating_add(extra_reserve));
++    l1_projected > soft_l1_limit
++}
++
++/// Live adaptive decision for whether a new pool heap should overflow to GPU-only `L0`.
++pub fn prefer_l0(class: AllocationClass, request_bytes: u64) -> bool {
++    if !enabled() {
++        return false;
++    }
++    let state = snapshot();
++    let spill = prefer_l0_for_state(state, class, request_bytes);
++    if spill {
++        let flag = match class {
++            AllocationClass::RenderTarget => &LOGGED_ADAPTIVE_RT,
++            AllocationClass::SampledTexture => &LOGGED_ADAPTIVE_SAMPLED,
++            AllocationClass::SparseTile => &LOGGED_ADAPTIVE_SPARSE,
++        };
++        if !flag.swap(true, Ordering::Relaxed) {
++            let (l1_u, l1_b) = state.local.map_or((0, 0), |s| (s.usage >> 20, s.budget >> 20));
++            let (l0_u, l0_b) = state.non_local.map_or((0, 0), |s| (s.usage >> 20, s.budget >> 20));
++            let hr = state.local.map_or(0, |s| reserved_l1_headroom(s.budget) >> 20);
++            crate::xlog_info!(
++                "D3D12.X: adaptive budget spilling {:?} pool to GPU-only L0 (L1 {l1_u}/{l1_b} MB, reserved headroom {hr} MB; L0 {l0_u}/{l0_b} MB)",
++                class
++            );
++        }
++    }
++    spill
++}
++
++/// Pure pressure classification from `BudgetState`.
++pub fn pressure_level_for_state(state: BudgetState) -> PressureLevel {
++    let l1_bps = state.local.and_then(|s| {
++        (s.budget > 0).then(|| (u128::from(s.usage) * 10_000 / u128::from(s.budget)).min(10_000) as u64)
++    }).unwrap_or(0);
++    let l0_bps = state.non_local.and_then(|s| {
++        (s.budget > 0).then(|| (u128::from(s.usage) * 10_000 / u128::from(s.budget)).min(10_000) as u64)
++    }).unwrap_or(0);
++
++    if l1_bps >= 8_400 || l0_bps >= 8_600 {
++        PressureLevel::Critical
++    } else if l1_bps >= 7_200 || l0_bps >= 7_800 {
++        PressureLevel::Elevated
++    } else {
++        PressureLevel::Normal
++    }
++}
++
++/// Live pressure level used for speculative pipeline throttling and cold-allocation reclamation.
++pub fn pressure_level() -> PressureLevel {
++    if !enabled() {
++        return PressureLevel::Normal;
++    }
++    pressure_level_for_state(snapshot())
++}
++
++/// Returns `true` when speculative/optional pipeline compilation (e.g., whole-PSO rebuilds or
++/// build-ahead) should be throttled before memory pressure becomes critical.
++pub fn throttle_speculative_pso() -> bool {
++    let level = pressure_level();
++    let throttle = level != PressureLevel::Normal;
++    if throttle && !LOGGED_THROTTLE.swap(true, Ordering::Relaxed) {
++        let state = snapshot();
++        let (l1_u, l1_b) = state.local.map_or((0, 0), |s| (s.usage >> 20, s.budget >> 20));
++        let (l0_u, l0_b) = state.non_local.map_or((0, 0), |s| (s.usage >> 20, s.budget >> 20));
++        crate::xlog_info!(
++            "D3D12.X: adaptive budget throttling speculative PSO creation ({level:?}; L1 {l1_u}/{l1_b} MB, L0 {l0_u}/{l0_b} MB)"
++        );
++    }
++    throttle
++}
++
++/// Record and log a D3D12 residency / heap / PSO allocation failure with live budget telemetry.
++pub fn log_residency_failure(op: &str, hresult: u32, bytes: u64) {
++    let n = RESIDENCY_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
++    let state = snapshot();
++    let (l1_u, l1_b) = state.local.map_or((0, 0), |s| (s.usage >> 20, s.budget >> 20));
++    let (l0_u, l0_b) = state.non_local.map_or((0, 0), |s| (s.usage >> 20, s.budget >> 20));
++    crate::xlog_warn!(
++        "D3D12.X: residency/alloc failure #{n}: {op} ({bytes} B) failed with {hresult:#010x} (L1 {l1_u}/{l1_b} MB, L0 {l0_u}/{l0_b} MB)"
++    );
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn rtx3050_state(l1_mb: u64, l0_mb: u64) -> BudgetState {
++        BudgetState {
++            local: Some(Segment { usage: l1_mb * MIB, budget: 3367 * MIB }),
++            non_local: Some(Segment { usage: l0_mb * MIB, budget: 7384 * MIB }),
++        }
++    }
++
++    #[test]
++    fn reserves_headroom_and_prioritizes_render_targets_in_l1() {
++        // 3367 MB budget -> 18% = 606 MB headroom -> RT soft limit ~2761 MB,
++        // Sampled soft limit ~2377 MB, Sparse soft limit ~2249 MB.
++        let s = rtx3050_state(2450, 3500);
++        assert!(
++            !prefer_l0_for_state(s, AllocationClass::RenderTarget, 4 * MIB),
++            "active render targets keep fast L1 while headroom remains"
++        );
++        assert!(
++            prefer_l0_for_state(s, AllocationClass::SampledTexture, 4 * MIB),
++            "sampled textures yield L1 before render targets"
++        );
++        assert!(
++            prefer_l0_for_state(s, AllocationClass::SparseTile, 1 * MIB),
++            "sparse tiles yield L1 before render targets"
++        );
++
++        // Once L1 enters the reserved headroom zone (~2761 MB), even new RT pools spill to L0
++        // so command buffers, driver allocations, and new PSOs never starve.
++        let tight = rtx3050_state(2800, 4200);
++        assert!(prefer_l0_for_state(tight, AllocationClass::RenderTarget, 4 * MIB));
++    }
++
++    #[test]
++    fn pressure_levels_throttle_before_critical() {
++        assert_eq!(pressure_level_for_state(rtx3050_state(2000, 3000)), PressureLevel::Normal);
++        assert_eq!(pressure_level_for_state(rtx3050_state(2500, 3000)), PressureLevel::Elevated);
++        assert_eq!(pressure_level_for_state(rtx3050_state(2900, 3000)), PressureLevel::Critical);
++        assert_eq!(pressure_level_for_state(rtx3050_state(2000, 6000)), PressureLevel::Elevated);
++        assert_eq!(pressure_level_for_state(rtx3050_state(2000, 6500)), PressureLevel::Critical);
++    }
++
++    #[test]
++    fn non_local_reserve_and_hard_budget_bound_spills() {
++        let class = AllocationClass::SampledTexture;
++        assert!(prefer_l0_for_state(rtx3050_state(2600, 6000), class, 32 * MIB));
++        assert!(!prefer_l0_for_state(rtx3050_state(2600, 6400), class, 32 * MIB));
++        assert!(prefer_l0_for_state(rtx3050_state(3370, 6400), class, 32 * MIB));
++        assert!(!prefer_l0_for_state(rtx3050_state(3370, 7380), class, 32 * MIB));
++    }
++
++    #[test]
++    fn saturated_usage_is_critical() {
++        let state = BudgetState {
++            local: Some(Segment { usage: u64::MAX, budget: 1 }),
++            non_local: None,
++        };
++        assert_eq!(pressure_level_for_state(state), PressureLevel::Critical);
++    }
++
++    #[test]
++    fn integrated_gpu_stays_on_default() {
++        let igpu = BudgetState {
++            local: Some(Segment { usage: 3000 * MIB, budget: 3367 * MIB }),
++            non_local: Some(Segment { usage: 0, budget: 0 }),
++        };
++        assert!(!prefer_l0_for_state(igpu, AllocationClass::SparseTile, 4 * MIB));
++    }
++}
+diff --git a/crates/xcl/src/hle/d3d12x/memory_report.rs b/crates/xcl/src/hle/d3d12x/memory_report.rs
+index ffc53bf6..5a90dd92 100644
+--- a/crates/xcl/src/hle/d3d12x/memory_report.rs
++++ b/crates/xcl/src/hle/d3d12x/memory_report.rs
+@@ -84,14 +84,18 @@ fn process_commit() -> Option<u64> {
+     }
+ }
+ 
+-fn video_memory(raw: *mut std::ffi::c_void) -> (Option<Segment>, Option<Segment>) {
++pub(super) fn budget_adapter(raw: *mut std::ffi::c_void) -> Option<windows::Win32::Graphics::Dxgi::IDXGIAdapter3> {
+     use windows::core::Interface;
+     use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+     use windows::Win32::Graphics::Dxgi::*;
+-    let Some(dev) = (unsafe { ID3D12Device::from_raw_borrowed(&raw) }) else { return (None, None) };
++    let dev = unsafe { ID3D12Device::from_raw_borrowed(&raw) }?;
++    let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory4>() }.ok()?;
++    unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter3>(dev.GetAdapterLuid()) }.ok()
++}
++
++pub(super) fn adapter_segments(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter3) -> (Option<Segment>, Option<Segment>) {
++    use windows::Win32::Graphics::Dxgi::*;
+     unsafe {
+-        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() else { return (None, None) };
+-        let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter3>(dev.GetAdapterLuid()) else { return (None, None) };
+         let query = |group| {
+             let mut i = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+             adapter.QueryVideoMemoryInfo(0, group, &mut i).ok()
+@@ -106,6 +110,10 @@ pub fn local_segment() -> Option<Segment> {
+     video_memory(super::real::device_raw()).0
+ }
+ 
++fn video_memory(raw: *mut std::ffi::c_void) -> (Option<Segment>, Option<Segment>) {
++    budget_adapter(raw).as_ref().map_or((None, None), adapter_segments)
++}
++
+ /// The commit Windows charges for the process's D3D12 heaps: both DXGI segments less the coherent
+ /// UMA windows that DXGI already counts alongside `"UMA window"` on `Kind::Commit`; 0 when either
+ /// DXGI segment is unknown.
+diff --git a/crates/xcl/src/hle/d3d12x/mod.rs b/crates/xcl/src/hle/d3d12x/mod.rs
+index 3be7b580..0540ce80 100644
+--- a/crates/xcl/src/hle/d3d12x/mod.rs
++++ b/crates/xcl/src/hle/d3d12x/mod.rs
+@@ -21,6 +21,7 @@ pub mod console_list;
+ pub mod clamp;
+ mod depth_uav;
+ mod gpu_awake;
++pub mod gpu_budget;
+ pub mod device_x;
+ pub mod dxgi_device;
+ mod cpu_writes;
+diff --git a/crates/xcl/src/hle/d3d12x/pso_async.rs b/crates/xcl/src/hle/d3d12x/pso_async.rs
+index 99f1d58b..d6851cd3 100644
+--- a/crates/xcl/src/hle/d3d12x/pso_async.rs
++++ b/crates/xcl/src/hle/d3d12x/pso_async.rs
+@@ -1780,6 +1780,26 @@ impl PressureObserver {
+             }).0
+     }
+ 
++    fn evict_exact_batch_on<const N: usize, const E: usize, const R: usize>(
++        &mut self,
++        candidates: &CandidateQueue<Build, N>,
++        turn: u64,
++        frame: u64,
++        sample: Option<PressureSample>,
++        coordinator: &RestorationCoordinator<E, R>,
++    ) -> (PressureObservation, Vec<DetachedExactEviction>) {
++        let limits = self.limits;
++        self.observe_on_with_attempt_batch(candidates, turn, frame, sample, || {}, PressurePolicyMode::Active, None,
++            |selected| match detach_exact_eviction_on(
++                selected, frame, limits, coordinator, || {}, || {},
++            ) {
++                ExactDetachAttempt::Aborted(result, candidate) => {
++                    PressureAttempt::Aborted(result, candidate)
++                }
++                ExactDetachAttempt::Detached(detached) => PressureAttempt::Detached(detached),
++            })
++    }
++
+     fn evict_exact_on<const N: usize, const E: usize, const R: usize>(
+         &mut self,
+         candidates: &CandidateQueue<Build, N>,
+@@ -1835,13 +1855,31 @@ impl PressureObserver {
+         sample: Option<PressureSample>,
+         after_drain: impl FnOnce(),
+         policy: PressurePolicyMode,
+-        mut attempt: impl FnMut(SelectedEvictionCandidate) -> PressureAttempt,
++        attempt: impl FnMut(SelectedEvictionCandidate) -> PressureAttempt,
+     ) -> (PressureObservation, Option<DetachedExactEviction>) {
++        let (obs, mut batch) = self.observe_on_with_attempt_batch(
++            candidates, turn, frame, sample, after_drain, policy, Some(1), attempt,
++        );
++        (obs, batch.pop())
++    }
++
++    fn observe_on_with_attempt_batch<const N: usize>(
++        &mut self,
++        candidates: &CandidateQueue<Build, N>,
++        turn: u64,
++        frame: u64,
++        sample: Option<PressureSample>,
++        after_drain: impl FnOnce(),
++        policy: PressurePolicyMode,
++        max_detached: Option<usize>,
++        mut attempt: impl FnMut(SelectedEvictionCandidate) -> PressureAttempt,
++    ) -> (PressureObservation, Vec<DetachedExactEviction>) {
+         let decision = self.admission.decide(turn, sample);
++        let eviction_limit = max_detached.map_or(decision.max_evictions, |max| max.min(decision.max_evictions));
+         let mut observation = PressureObservation {
+             policy, mode: self.admission.mode, ..Default::default()
+         };
+-        let mut detached = None;
++        let mut detached: Vec<DetachedExactEviction> = Vec::new();
+         if self.admission.accepted_policy_turn == Some(turn) && self.work_budget_turn != Some(turn) {
+             self.work_budget_turn = Some(turn);
+             self.scans_issued = 0;
+@@ -1892,7 +1930,7 @@ impl PressureObserver {
+         observation.deferred = deferred.len() + nonactionable.len();
+         let mut actionable = Vec::with_capacity(selected.len() + deferred.len());
+         for selected in selected {
+-            if policy == PressurePolicyMode::Active && detached.is_some() {
++            if policy == PressurePolicyMode::Active && detached.len() >= eviction_limit {
+                 actionable.push(selected.candidate);
+                 continue;
+             }
+@@ -1908,7 +1946,7 @@ impl PressureObserver {
+                     observation.evicted += 1;
+                     self.attempts_issued += 1;
+                     self.admission.note_evictions(turn, 1);
+-                    detached = Some(owner);
++                    detached.push(owner);
+                 }
+             }
+         }
+@@ -1966,15 +2004,17 @@ fn pressure_observer() -> Option<&'static Mutex<PressureObserver>> {
+         debug_assert!(rebuild_recipes_enabled());
+         let config = PressureAdmissionConfig {
+             enabled: true,
++            low_basis_points: 6_800,
++            high_basis_points: 8_000,
+             max_sample_age_turns: 0,
+-            max_evictions_per_turn: 1,
++            max_evictions_per_turn: 16,
+             ..Default::default()
+         };
+         let limits = EvictionSelectionLimits {
+-            max_scan: 32,
+-            max_select: 8,
+-            min_unused_frames: 600,
+-            min_resident_frames: 60,
++            max_scan: 128,
++            max_select: 32,
++            min_unused_frames: 8,
++            min_resident_frames: 4,
+         };
+         match policy {
+             PressurePolicyMode::Shadow => crate::xlog_info!(
+@@ -2001,14 +2041,14 @@ pub(crate) fn observe_pressure_turn(
+             PressurePolicyMode::Shadow => (observer.observe_exact_on(
+                 eviction_candidates(), turn, super::present::presents(), sample,
+                 pipeline_restoration_coordinator(),
+-            ), None),
+-            PressurePolicyMode::Active => observer.evict_exact_on(
++            ), Vec::new()),
++            PressurePolicyMode::Active => observer.evict_exact_batch_on(
+                 eviction_candidates(), turn, super::present::presents(), sample,
+                 pipeline_restoration_coordinator(),
+             ),
+         }
+     };
+-    if let Some(detached) = detached { detached.retire_pressure(pressure_counters()) }
++    for detached in detached { detached.retire_pressure(pressure_counters()) }
+     Some(pressure_observation_line(observation, pipeline_pressure_stats()))
+ }
+ 
+@@ -4943,7 +4983,7 @@ const AHEAD_FREE: u64 = 8 << 30;
+ 
+ fn ahead_room() -> bool {
+     ahead_room_for(
+-        ahead_cap() > 0,
++        ahead_cap() > 0 && !super::gpu_budget::throttle_speculative_pso(),
+         || super::real::big_compile_commit_free(AHEAD_FREE),
+         || queue().has_ranked_preloads_queued(),
+     )
+diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
+index 5640dfec..a4b5f6ce 100644
+--- a/crates/xcl/src/hle/d3d12x/real.rs
++++ b/crates/xcl/src/hle/d3d12x/real.rs
+@@ -1027,6 +1027,7 @@ pub(super) fn init_with_remap(allow_driver_remap: bool) -> Result<String, String
+         let raw = device.into_raw(); // one reference kept for the process lifetime
+         adopt(raw, Kind::Device);
+         DEVICE.store(raw as usize, Ordering::Release);
++        super::gpu_budget::start_sampler();
+         // a thread looks for the removal too: a title whose threads all wait (for pipelines
+         // being built, for a fence) submits and presents nothing, and the report of the faulting
+         // address would never be written. It also times the calls into the driver; a thread of
+diff --git a/crates/xcl/src/hle/d3d12x/real/dispatch_chain.rs b/crates/xcl/src/hle/d3d12x/real/dispatch_chain.rs
+index 6f617216..5fafb174 100644
+--- a/crates/xcl/src/hle/d3d12x/real/dispatch_chain.rs
++++ b/crates/xcl/src/hle/d3d12x/real/dispatch_chain.rs
+@@ -337,12 +337,29 @@ pub(in crate::hle::d3d12x) enum Whole {
+ /// as those of any late compute pipeline. Built in the call, a retail title's render thread stood
+ /// in the driver's compiler for it (1.1 MB of DXIL) and every other thread that dispatched it
+ /// stood behind its build: no frame for over two minutes after its first world frame.
++/// `XCL_SPLIT_WHOLE=0`: skip compiling duplicate giant unsplit whole-form PSOs for split
++/// compute programs (their direct dispatches run via the already-built split chains; indirect
++/// dispatches stay `Whole::Late`), avoiding multi-GB VRAM/L0 surges on 4 GB GPUs.
++fn split_whole_enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("XCL_SPLIT_WHOLE").map_or(true, |v| v.trim() != "0");
++        if !on {
++            crate::xlog_info!("D3D12.X: XCL_SPLIT_WHOLE=0 – skipping duplicate whole-form builds for split compute programs");
++        }
++        on
++    })
++}
++
+ pub(in crate::hle::d3d12x) unsafe fn whole_ready(pso: usize) -> Result<Whole, String> {
+     let chain = CHAINS.lock().unwrap().get(&pso).cloned();
+     let Some(chain) = chain else { return Ok(Whole::Plain) };
+     if chain.whole.ready().is_some() {
+         return chain.whole(false).map(Whole::Ready);
+     }
++    if !split_whole_enabled() {
++        return Ok(Whole::Late);
++    }
+     if !super::super::pso_async::cs_goes_on() || !queue_whole(&chain) {
+         return chain.whole(true).map(Whole::Ready);
+     }
+diff --git a/crates/xcl/src/hle/d3d12x/sparse.rs b/crates/xcl/src/hle/d3d12x/sparse.rs
+index 1116c99e..c3a0cb31 100644
+--- a/crates/xcl/src/hle/d3d12x/sparse.rs
++++ b/crates/xcl/src/hle/d3d12x/sparse.rs
+@@ -3548,8 +3548,21 @@ impl State {
+             let h = self.add_pool(heap);
+             return Some(((h, 0), true));
+         }
+-        let desc = D3D12_HEAP_DESC {
+-            SizeInBytes: pool_tiles() as u64 * TILE as u64,
++        let local_cap_bytes = {
++            static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++            *CAP.get_or_init(|| {
++                std::env::var("XCL_SPARSE_LOCAL_CAP_MB")
++                    .ok()
++                    .and_then(|v| v.trim().parse::<u64>().ok())
++                    .map_or(u64::MAX, |mb| mb.saturating_mul(1 << 20))
++            })
++        };
++        let pool_bytes = pool_tiles() as u64 * TILE as u64;
++        let active_bytes = self.pools.iter().filter(|p| p.is_some()).count() as u64 * pool_bytes;
++        let prefer_l0 = active_bytes >= local_cap_bytes
++            || super::gpu_budget::prefer_l0(super::gpu_budget::AllocationClass::SparseTile, pool_bytes);
++        let default_desc = D3D12_HEAP_DESC {
++            SizeInBytes: pool_bytes,
+             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+             Alignment: 0,
+             Flags: D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES,
+@@ -3558,11 +3571,39 @@ impl State {
+         // CPU signal that asks meanwhile gives up after 2 ms)
+         self.flush_pending();
+         let mut heap: Option<ID3D12Heap> = None;
+-        if let Err(e) = super::title_textures::own_work(|| self.dev.CreateHeap(&desc, &mut heap)) {
+-            crate::xlog_warn!("sparse windows: no video memory for more tiles ({e})");
+-            return None;
++        let mut created = false;
++        if prefer_l0 {
++            let l0_desc = D3D12_HEAP_DESC {
++                Properties: D3D12_HEAP_PROPERTIES {
++                    Type: D3D12_HEAP_TYPE_CUSTOM,
++                    CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
++                    MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
++                    CreationNodeMask: 1,
++                    VisibleNodeMask: 1,
++                },
++                ..default_desc
++            };
++            if super::title_textures::own_work(|| self.dev.CreateHeap(&l0_desc, &mut heap)).is_ok() && heap.is_some() {
++                static LOGGED_L0: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++                if !LOGGED_L0.swap(true, Ordering::Relaxed) {
++                    crate::xlog_info!(
++                        "D3D12.X: sparse pools overflowing to GPU-only non-local L0 memory"
++                    );
++                }
++                created = true;
++            } else {
++                heap = None;
++            }
++        }
++        if !created {
++            if let Err(e) = super::title_textures::own_work(|| self.dev.CreateHeap(&default_desc, &mut heap)) {
++                super::gpu_budget::log_residency_failure("sparse::CreateHeap(DEFAULT)", e.code().0 as u32, pool_bytes);
++                crate::xlog_warn!("sparse windows: no video memory for more tiles ({e})");
++                return None;
++            }
+         }
+         let heap = heap?;
++        super::gpu_budget::note_heap_created(created, pool_bytes);
+         let _ = heap.SetName(windows::core::w!("xcl sparse tile pool"));
+         let h = self.add_pool(heap);
+         Some(((h, 0), false))
+diff --git a/crates/xcl/src/hle/d3d12x/submit_cost.rs b/crates/xcl/src/hle/d3d12x/submit_cost.rs
+index f0da57f1..01b73a30 100644
+--- a/crates/xcl/src/hle/d3d12x/submit_cost.rs
++++ b/crates/xcl/src/hle/d3d12x/submit_cost.rs
+@@ -83,11 +83,29 @@ pub(super) fn lock_wait(d: Duration) {
+ 
+ pub(super) fn refresh(d: Duration) {
+     add(REFRESH, d);
++    if d >= Duration::from_millis(500) {
++        let s = super::gpu_budget::snapshot();
++        let (l1_u, l1_b) = s.local.map_or((0, 0), |v| (v.usage >> 20, v.budget >> 20));
++        let (l0_u, l0_b) = s.non_local.map_or((0, 0), |v| (v.usage >> 20, v.budget >> 20));
++        crate::xlog_warn!(
++            "D3D12.X: slow pre-submit refresh: {} ms (L1 {l1_u}/{l1_b} MB, L0 {l0_u}/{l0_b} MB)",
++            d.as_millis()
++        );
++    }
+ }
+ 
+ /// the PC ExecuteCommandLists of a chunk of the title's lists, and everything XCL does after it
+ pub(super) fn driver(d: Duration) {
+     add(DRIVER, d);
++    if d >= Duration::from_millis(500) {
++        let s = super::gpu_budget::snapshot();
++        let (l1_u, l1_b) = s.local.map_or((0, 0), |v| (v.usage >> 20, v.budget >> 20));
++        let (l0_u, l0_b) = s.non_local.map_or((0, 0), |v| (v.usage >> 20, v.budget >> 20));
++        crate::xlog_warn!(
++            "D3D12.X: slow driver ExecuteCommandLists: {} ms (L1 {l1_u}/{l1_b} MB, L0 {l0_u}/{l0_b} MB)",
++            d.as_millis()
++        );
++    }
+ }
+ 
+ pub(super) fn after(d: Duration) {
+diff --git a/crates/xcl/src/hle/d3d12x/texture_upload.rs b/crates/xcl/src/hle/d3d12x/texture_upload.rs
+index a3299a26..97cc314e 100644
+--- a/crates/xcl/src/hle/d3d12x/texture_upload.rs
++++ b/crates/xcl/src/hle/d3d12x/texture_upload.rs
+@@ -737,7 +737,8 @@ unsafe fn record(list: &ID3D12GraphicsCommandList, items: &[Item], pieces: &[Pie
+         let mut subs: Vec<u32> = of_item.iter().map(|p| p.sub).collect();
+         subs.sort_unstable();
+         subs.dedup();
+-        let n = it.tex.texels().map_or(0, |s| if s.depth > 0 { s.chain.levels.len() } else { s.chain.levels.len() * s.array as usize });
++        let rd = it.res.GetDesc();
++        let n = (rd.MipLevels as usize).max(1) * (rd.DepthOrArraySize as usize).max(1);
+         if it.states.len() == 1 && subs.len() == n {
+             subs = vec![D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES];
+         }
+diff --git a/crates/xcl/src/hle/d3d12x/vram.rs b/crates/xcl/src/hle/d3d12x/vram.rs
+index 4a36ad40..7b0789c0 100644
+--- a/crates/xcl/src/hle/d3d12x/vram.rs
++++ b/crates/xcl/src/hle/d3d12x/vram.rs
+@@ -1004,7 +1004,7 @@ fn pool_pages() -> u32 {
+         let mb = std::env::var("XCL_VRAM_POOL_MB")
+             .ok()
+             .and_then(|v| v.trim().parse::<u32>().ok())
+-            .filter(|&mb| mb >= 8 && mb <= 64)
++            .filter(|&mb| (4..=64).contains(&mb))
+             .unwrap_or(64);
+         let pages = mb * 16; // 16 * 64 KiB = 1 MiB
+         if mb != 64 {
+@@ -1597,20 +1597,68 @@ impl TilePool {
+     }
+ }
+ 
+-/// Allocate one 64 MiB default heap for `Pages`.
+-unsafe fn alloc_pool_heap(dev: &ID3D12Device) -> Option<ID3D12Heap> {
+-    let desc = D3D12_HEAP_DESC {
+-        SizeInBytes: pool_pages() as u64 * PAGE as u64,
++/// Allocate one pool heap for `Pages`: prioritizes active render targets (`!evictable`) in fast
++/// local `L1` VRAM using adaptive DXGI headroom (`gpu_budget`), while spilling sampled textures
++/// (`evictable`) or overflow pools to GPU-only non-local `L0` before `L1` headroom is exhausted.
++unsafe fn alloc_pool_heap(dev: &ID3D12Device, live_pools: usize, evictable: bool) -> Option<ID3D12Heap> {
++    let local_cap_bytes = {
++        static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++        *CAP.get_or_init(|| {
++            std::env::var("XCL_VRAM_LOCAL_CAP_MB")
++                .ok()
++                .and_then(|v| v.trim().parse::<u64>().ok())
++                .map_or(u64::MAX, |mb| mb.saturating_mul(1 << 20))
++        })
++    };
++    let pool_bytes = pool_pages() as u64 * PAGE as u64;
++    let active_bytes = live_pools as u64 * pool_bytes;
++    let class = if evictable {
++        super::gpu_budget::AllocationClass::SampledTexture
++    } else {
++        super::gpu_budget::AllocationClass::RenderTarget
++    };
++    let prefer_l0 = active_bytes >= local_cap_bytes
++        || super::gpu_budget::prefer_l0(class, pool_bytes);
++    let default_desc = D3D12_HEAP_DESC {
++        SizeInBytes: pool_bytes,
+         Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+         Alignment: 0,
+         // every kind of texture (resource heap tier 2: the only flags for both)
+         Flags: D3D12_HEAP_FLAG_NONE,
+     };
+     let mut heap: Option<ID3D12Heap> = None;
+-    if let Err(e) = super::title_textures::own_work(|| dev.CreateHeap(&desc, &mut heap)) {
++    if prefer_l0 {
++        let l0_desc = D3D12_HEAP_DESC {
++            Properties: D3D12_HEAP_PROPERTIES {
++                Type: D3D12_HEAP_TYPE_CUSTOM,
++                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
++                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
++                CreationNodeMask: 1,
++                VisibleNodeMask: 1,
++            },
++            ..default_desc
++        };
++        if super::title_textures::own_work(|| dev.CreateHeap(&l0_desc, &mut heap)).is_ok() && heap.is_some() {
++            super::gpu_budget::note_heap_created(true, pool_bytes);
++            static LOGGED_L0: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++            if !LOGGED_L0.swap(true, std::sync::atomic::Ordering::Relaxed) {
++                crate::xlog_info!(
++                    "D3D12.X: target page pools overflowing to GPU-only non-local L0 memory (class={class:?}, active={} MB)",
++                    active_bytes >> 20
++                );
++            }
++            return heap;
++        }
++        heap = None;
++    }
++    if let Err(e) = super::title_textures::own_work(|| dev.CreateHeap(&default_desc, &mut heap)) {
++        super::gpu_budget::log_residency_failure("vram::CreateHeap(DEFAULT)", e.code().0 as u32, pool_bytes);
+         crate::xlog_warn!("D3D12.X: no video memory for more pages of title textures ({e})");
+         return None;
+     }
++    if heap.is_some() {
++        super::gpu_budget::note_heap_created(false, pool_bytes);
++    }
+     heap
+ }
+ 
+@@ -2136,7 +2184,7 @@ impl Pages {
+         let pools = &mut self.pools;
+         let pool = &mut self.pool;
+         let fresh = pool.take_batch(missing, preferred, evictable, now, pool_pages(), || {
+-            let heap = alloc_pool_heap(dev)?;
++            let heap = alloc_pool_heap(dev, pools.len(), evictable)?;
+             Some(pools.push_heap(heap))
+         })?;
+         let mut fresh_iter = fresh.into_iter();
+@@ -2949,6 +2997,11 @@ pub fn page_owners() -> String {
+             let k = if t.levels.is_none() { 0 } else { 1 };
+             kinds[k].0 += 1;
+             kinds[k].1 += t.used.len() + t.used_extra.len();
++            if let Some(levels) = t.levels.as_ref() {
++                for (u, ue) in &levels.group_tiles {
++                    kinds[k].1 += u.len() + ue.len();
++                }
++            }
+         }
+     }
+     let mb = |n: usize| n * PAGE >> 20;

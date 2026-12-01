@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Launches Project 6 (XCL + project6_xcl_bridge.dll + pinned offline title) inside the
     logged-on user's interactive Windows session and WinSta0\Default desktop.
@@ -25,6 +25,9 @@ param(
     [string]$RunId = "",
     [int]$VerifyTimeoutSeconds = 45,
     [switch]$D3D12Debug,
+    [switch]$AdaptiveGpuBudget,
+    [ValidatePattern('^[1-9][0-9]*(,[0-9]+(\.[0-9]+)?)?$')]
+    [string]$GpuTimes,
     [switch]$InnerRun,
     [switch]$HoldLockAndExec
 )
@@ -237,6 +240,7 @@ if ($HoldLockAndExec) {
     if (-not $env:P6_TAIL_MAX_DIM) { $env:P6_TAIL_MAX_DIM = '128' }
     if (-not $env:P6_ROUTE_UNPOPULATED_TEXTURES) { $env:P6_ROUTE_UNPOPULATED_TEXTURES = '1' }
     if ($D3D12Debug) { $env:XCL_D3D12_DEBUG = '1' }
+    if ($GpuTimes) { $env:XCL_GPU_TIMES = $GpuTimes }
     $env:XCL_DRED = '1'
     $env:XCL_ACTIVITY = '1'
     $env:XCL_TEXTURE_LEVEL_PAGES = '1'
@@ -244,13 +248,19 @@ if ($HoldLockAndExec) {
     $env:XCL_SPARSE_LAZY = '1'
     $env:XCL_VRAM_KEEP_SPARE_POOLS = '0'
     $env:XCL_VRAM_POOL_MB = '4'
-    $env:XCL_VRAM_LOCAL_CAP_MB = '448'
     $env:XCL_SPARSE_POOL_TILES = '16'
-    $env:XCL_SPARSE_LOCAL_CAP_MB = '128'
+    if ($AdaptiveGpuBudget) {
+        $env:XCL_ADAPTIVE_BUDGET = '1'
+        Remove-Item Env:XCL_VRAM_LOCAL_CAP_MB, Env:XCL_SPARSE_LOCAL_CAP_MB -ErrorAction SilentlyContinue
+    } else {
+        $env:XCL_ADAPTIVE_BUDGET = '0'
+        $env:XCL_VRAM_LOCAL_CAP_MB = '448'
+        $env:XCL_SPARSE_LOCAL_CAP_MB = '128'
+    }
     $env:XCL_COHERENT_MB = '1344'
     $env:XCL_SPLIT_SCRATCH_MB = '64'
     $env:XCL_SPLIT_SCRATCH_TOTAL_MB = '96'
-    $env:XCL_SPLIT_WHOLE = '0'
+    $env:XCL_SPLIT_WHOLE = if ($AdaptiveGpuBudget) { '1' } else { '0' }
     $env:XCL_TWO_PASS_MB = '192'
     $env:XCL_DXC_THREADS = '2'
     $env:XCL_ALLOC_SWAP = '0'
@@ -264,6 +274,8 @@ if ($HoldLockAndExec) {
         xcl_sha256         = (Get-FileHash -LiteralPath $Xcl -Algorithm SHA256).Hash
         bridge_sha256      = (Get-FileHash -LiteralPath $BridgeDll -Algorithm SHA256).Hash
         title_sha256       = $PinnedSha256
+        adaptive_gpu_budget = [bool]$AdaptiveGpuBudget
+        gpu_times           = $GpuTimes
         d3d12_debug        = (Test-Path Env:XCL_D3D12_DEBUG)
         run_id             = $RunId
     } | ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $EvidenceDir 'executables.json')
@@ -403,12 +415,15 @@ if ($InnerRun) {
         '-Title', $Title,
         '-BridgeDll', $BridgeDll,
         '-WarmCacheDir', $WarmCacheDir,
+        '-GamesaveDir', $GamesaveDir,
         '-EvidenceDir', $EvidenceDir,
         '-GpuLockScript', $GpuLockScript,
         '-RunId', $RunId,
         '-VerifyTimeoutSeconds', "$VerifyTimeoutSeconds"
     )
     if ($D3D12Debug) { $argsList += '-D3D12Debug' }
+    if ($AdaptiveGpuBudget) { $argsList += '-AdaptiveGpuBudget' }
+    if ($GpuTimes) { $argsList += @('-GpuTimes', $GpuTimes) }
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $GpuLockScript powershell.exe @argsList
     exit $LASTEXITCODE
 }
@@ -436,12 +451,15 @@ $argString = @(
     '-Title', ('"' + $Title + '"'),
     '-BridgeDll', ('"' + $BridgeDll + '"'),
     '-WarmCacheDir', ('"' + $WarmCacheDir + '"'),
+    '-GamesaveDir', ('"' + $GamesaveDir + '"'),
     '-EvidenceDir', ('"' + $EvidenceDir + '"'),
     '-GpuLockScript', ('"' + $GpuLockScript + '"'),
     '-RunId', ('"' + $RunId + '"'),
     '-VerifyTimeoutSeconds', "$VerifyTimeoutSeconds"
 ) -join ' '
 if ($D3D12Debug) { $argString += ' -D3D12Debug' }
+if ($AdaptiveGpuBudget) { $argString += ' -AdaptiveGpuBudget' }
+if ($GpuTimes) { $argString += (' -GpuTimes ' + $GpuTimes) }
 
 $dispatchProcess = $null
 if (-not $needsInteractiveDispatch) {
