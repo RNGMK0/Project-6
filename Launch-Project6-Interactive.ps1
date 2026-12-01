@@ -19,6 +19,7 @@ param(
     [string]$Title = "D:\XBOX DUMP PROJECT 6\XBOX DUMP PROJECT 6\game_scarlett_master.exe",
     [string]$BridgeDll = "D:\Project 6\build-antigravity-integration\Release\project6_xcl_bridge.dll",
     [string]$WarmCacheDir = "D:\Project 6\build-xcl-live-observation\observed-1796053787754\xcl-data\RockstarGamesInc.28872443D20A7\cache",
+    [string]$GamesaveDir = "D:\Project 6\warm-world-gamesave",
     [string]$EvidenceDir = "",
     [string]$GpuLockScript = "",
     [string]$RunId = "",
@@ -209,6 +210,9 @@ if ($HoldLockAndExec) {
     [void][IO.Directory]::CreateDirectory($dataDir)
     if ($WarmCacheDir -and (Test-Path -LiteralPath $WarmCacheDir) -and -not (Test-Path -LiteralPath (Join-Path $dataDir 'cache'))) {
         Copy-Item -Recurse -Force -LiteralPath $WarmCacheDir -Destination (Join-Path $dataDir 'cache')
+    }
+    if ($GamesaveDir -and (Test-Path -LiteralPath $GamesaveDir) -and -not (Test-Path -LiteralPath (Join-Path $dataDir 'gamesave'))) {
+        Copy-Item -Recurse -Force -LiteralPath $GamesaveDir -Destination (Join-Path $dataDir 'gamesave')
     }
 
     $tempTrace = Join-Path $env:TEMP "$RunId.jsonl"
