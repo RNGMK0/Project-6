@@ -212,3 +212,20 @@ index cae13913..4f25665d 100644
                  buffers: FxHashMap::default(),
                  to_zero: BTreeSet::new(),
                  staging: None,
+diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
+index 00000000..00000000 100644
+--- a/crates/xcl/src/hle/d3d12x/real.rs
++++ b/crates/xcl/src/hle/d3d12x/real.rs
+@@ -12067,10 +12067,12 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
+                 || {
+                     let started = std::time::Instant::now();
+                     super::p6_bridge::on_before_execute(this, lists);
++                    super::sparse::sync_queue_before_execute(this);
+                     {
+                         let _in_driver = super::watch::in_driver(super::watch::Call::Execute);
+                         f(this, lists.len() as u32, lists.as_ptr());
+                     }
++                    super::sparse::note_title_execute(this);
+                     super::p6_bridge::on_after_execute(this, lists);
+                     let took = started.elapsed();
+                     super::submit_cost::driver(took);
