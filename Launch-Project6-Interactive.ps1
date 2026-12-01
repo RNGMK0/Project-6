@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Launches Project 6 (XCL + project6_xcl_bridge.dll + pinned offline title) inside the
     logged-on user's interactive Windows session and WinSta0\Default desktop.
@@ -238,8 +238,11 @@ if ($HoldLockAndExec) {
     $env:XCL_SMALL_TEXTURES = '1'
     $env:XCL_SPARSE_LAZY = '1'
     $env:XCL_VRAM_KEEP_SPARE_POOLS = '0'
-    $env:XCL_VRAM_POOL_MB = '16'
+    $env:XCL_VRAM_POOL_MB = '4'
+    $env:XCL_SPARSE_POOL_TILES = '16'
+    $env:XCL_DXC_THREADS = '2'
     $env:XCL_PSO_PRELOAD = '0'
+    $env:XCL_PSO_AHEAD = '0'
     $env:XCL_PSO_REBUILD_RECIPES = '1'
     $env:XCL_PSO_PRESSURE_EVICT = '1'
     Remove-Item Env:XCL_RUN_SECONDS, Env:XCL_P6_COOPERATIVE_HOST, Env:XCL_CAPTURE_FRAME, Env:P6_XCL_OBSERVE -ErrorAction SilentlyContinue
