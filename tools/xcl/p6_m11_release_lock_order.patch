@@ -1,0 +1,186 @@
+diff --git a/crates/xcl/src/hle/d3d12x/real.rs b/crates/xcl/src/hle/d3d12x/real.rs
+--- a/crates/xcl/src/hle/d3d12x/real.rs
++++ b/crates/xcl/src/hle/d3d12x/real.rs
+@@ -2488,16 +2488,24 @@
+     // (Two releases of the last two references at once can both see more than 1 here; the one
+     // whose Release ends the object cleans up after it, as before.)
+     add(this);
+     let last = f(this) == 1;
+-    let held = last && super::late_release::enabled();
++    let mut held = last && super::late_release::enabled();
+     let mut pinned = false;
+     let mut n = if last { 0 } else { f(this) };
+-    if n == 1 && !super::title_textures::is_own_work() && super::p6_bridge::on_texture_released(this) {
++    // A routed texture still has the bridge's strong reference when the title drops its last
++    // reference. Retain both the resource and the bridge's placement until XCL's queues retire.
++    let bridge_texture = n == 1 && !super::title_textures::is_own_work()
++        && super::p6_bridge::claim_texture_for_release(this);
++    if bridge_texture {
++        add(this);
++        held = true;
+         n = 0;
+     }
+     if n == 0 {
+-        super::p6_bridge::profile_release(this);
++        if !bridge_texture {
++            super::p6_bridge::profile_release(this);
++        }
+         // Remove lease candidates while Release is still serialized, then leave the lifetime
+         // gate before the independent sparse/page/arena cleanup locks below. Do not wait for the
+         // global descriptor-write gate here: an unrelated hook may hold it while a driver call
+         // makes a temporary Release that waits for this lifetime gate. Any lease already returned
+@@ -2559,9 +2567,11 @@
+             }
+         }
+     }
+     drop(tracked_srv_lifetime.take());
+-    if held {
++    if bridge_texture {
++        super::late_release::hold_project6_texture(this as usize);
++    } else if held {
+         super::late_release::hold(this as usize, pinned);
+     } else if last {
+         // (`XCL_LATE_RELEASE=0`: it goes now)
+         f(this);
+diff --git a/crates/xcl/src/hle/d3d12x/p6_bridge.rs b/crates/xcl/src/hle/d3d12x/p6_bridge.rs
+--- a/crates/xcl/src/hle/d3d12x/p6_bridge.rs
++++ b/crates/xcl/src/hle/d3d12x/p6_bridge.rs
+@@ -1,8 +1,9 @@
+ //! Optional source-level bridge connecting XCL's real PC D3D12 device, queues, and engine
+ //! command lists to Project 6's native Windows D3D12 RHI (`project6_xcl_bridge.dll`).
+ //! Activated only when `P6_XCL_NATIVE_BRIDGE` points to the compiled DLL.
+
++use std::collections::HashSet;
+ use std::ffi::{c_char, c_int, c_void, CString};
+ use std::path::Path;
+ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+ use std::sync::{Mutex, OnceLock};
+@@ -321,8 +322,20 @@
+         crate::xlog_info!("Project 6 bridge completed first live native buffer + draw + present lifecycle!");
+     }
+ }
+
++// Release can run while D3D12 holds a driver lock. Membership checks cannot call
++// the bridge, wait on its rendering mutex, or invoke D3D12 under this registry lock.
++static ROUTED_TEXTURES: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
++
++fn remember_routed_texture(res: *mut c_void) {
++    ROUTED_TEXTURES.get_or_init(Mutex::default).lock().unwrap().insert(res as usize);
++}
++
++pub(super) fn claim_texture_for_release(res: *mut c_void) -> bool {
++    ROUTED_TEXTURES.get().is_some_and(|textures| textures.lock().unwrap().remove(&(res as usize)))
++}
++
+ pub(super) unsafe fn try_create_placed_texture(
+     device: *mut c_void, va: u64, pc: &D3D12_RESOURCE_DESC, state: u32, ppv: *mut *mut c_void,
+ ) -> Option<(crate::util::HRESULT, u32)> {
+     let api = BRIDGE.get()?;
+@@ -361,8 +374,9 @@
+         )
+     });
+     if ok != 0 && !raw_res.is_null() {
+         super::real::adopt(raw_res, super::real::Kind::Resource);
++        remember_routed_texture(raw_res);
+         *ppv = raw_res;
+         Some((0, mip_offset))
+     } else {
+         None
+@@ -418,8 +432,20 @@
+         D3D12_SRV_DIMENSION_TEXTURECUBE,
+     };
+
+     #[test]
++    fn routed_release_claims_only_known_placements_once() {
++        let routed = 0x570a11usize as *mut c_void;
++        let unrelated = 0x570a12usize as *mut c_void;
++        remember_routed_texture(routed);
++        assert!(!claim_texture_for_release(unrelated));
++        assert!(claim_texture_for_release(routed));
++        assert!(!claim_texture_for_release(routed));
++        remember_routed_texture(routed);
++        assert!(claim_texture_for_release(routed), "a reused address can own a new placement");
++    }
++
++    #[test]
+     fn srv_mip_range_remaps_single_slice_array_to_six_mip_tail() {
+         let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+diff --git a/crates/xcl/src/hle/d3d12x/late_release.rs b/crates/xcl/src/hle/d3d12x/late_release.rs
+--- a/crates/xcl/src/hle/d3d12x/late_release.rs
++++ b/crates/xcl/src/hle/d3d12x/late_release.rs
+@@ -26,8 +26,10 @@
+ #[derive(Clone, Copy, PartialEq, Debug)]
+ enum Dead {
+     /// an adopted resource's last reference (its original Release ends it)
+     Resource(usize),
++    /// An XCL reference to a texture with a Project 6 placement.
++    Project6Texture(usize),
+     /// a pipeline state XCL owns (`hold_pipeline`)
+     Pipeline(usize),
+     /// a heap XCL owns (`hold_heap`)
+     Heap(usize),
+@@ -258,8 +260,14 @@
+         });
+     });
+ }
+
++/// Keep the bridge's placement and XCL's extra reference until the known queues pass the batch.
++pub(super) fn hold_project6_texture(res: usize) {
++    HELD.lock().unwrap().get_or_insert_with(Held::default).open.push(Dead::Project6Texture(res));
++    start_thread();
++}
++
+ /// A pipeline state XCL owns (raw pointer, 0 = none) is let go: the compute pass of a two-pass
+ /// pipeline, the real pipeline behind a title's stand-in. Lists in flight may bind it (the title
+ /// released its own pipeline, not XCL's, and D3D12 asks that a pipeline outlives the work that
+ /// runs it), so it is released as a resource's last reference is: once every queue is past a
+@@ -326,10 +334,11 @@
+         None => return,
+     };
+     // (outside the lock: a release may end other objects, whose releases come back here)
+     for dead in gone {
+-        let res = match dead {
+-            Dead::Resource(res) => res,
++        let (res, project6_texture) = match dead {
++            Dead::Resource(res) => (res, false),
++            Dead::Project6Texture(res) => (res, true),
+             Dead::Pipeline(p) => {
+                 super::pso_async::release(p);
+                 continue;
+             }
+@@ -356,8 +365,11 @@
+         super::small_tex::gone(res);
+         if super::vram::recycle_ready(res) {
+             continue;
+         }
++        if project6_texture {
++            super::p6_bridge::on_texture_released(res as *mut c_void);
++        }
+         let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(super::real::orig_fn(res as *mut c_void, 2));
+         f(res as *mut c_void);
+     }
+     super::vram::drain_recycled();
+@@ -395,8 +407,9 @@
+             let raw = res.unwrap().into_raw() as usize;
+
+             let mut held = Held::default();
+             held.open.push(Dead::Resource(raw));
++            held.open.push(Dead::Project6Texture(raw));
+             let queues = [queue.clone()];
+             assert!(held.drain(&queues, false).is_empty(), "the queue has not passed the batch's fence value");
+             std::thread::sleep(Duration::from_millis(100));
+             assert!(held.drain(&queues, false).is_empty(), "still in flight: still held");
+@@ -408,9 +421,10 @@
+             while gone.is_empty() && start.elapsed() < Duration::from_secs(10) {
+                 std::thread::sleep(Duration::from_millis(5));
+                 gone = held.drain(&queues, false);
+             }
+-            assert_eq!(gone, vec![Dead::Resource(raw)], "released once the queue is past the batch");
++            assert_eq!(gone, vec![Dead::Resource(raw), Dead::Project6Texture(raw)],
++                       "both retirement kinds remain gated by the queue");
+             assert!(held.is_empty());
+             drop(ID3D12Resource::from_raw(raw as *mut c_void));
+         }
+     }

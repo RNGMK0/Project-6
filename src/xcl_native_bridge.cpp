@@ -294,24 +294,30 @@ struct BridgeState {
     bool always_stream_tail = false;
     std::unordered_map<std::uintptr_t, RoutedTexture> routed_textures;
     P6XclTextureStats tex_stats{};
+    // D3D12 may call back into profiling while a different thread holds the bridge mutex
+    // inside the driver. This mutex protects metadata only and is never held across D3D12 calls.
+    std::mutex profile_mutex;
     std::unordered_map<std::uintptr_t, LiveAllocRecord> profile_live;
     std::unordered_map<AllocBucketKey, AllocBucketStats, AllocBucketKeyHash> profile_buckets;
 
     void log_profiler_top_locked(const char* tag) {
-        if (profile_buckets.empty()) {
-            return;
-        }
         std::vector<std::pair<AllocBucketKey, AllocBucketStats>> rows;
-        rows.reserve(profile_buckets.size());
         std::uint64_t cat_live_bytes[7]{};
         std::uint64_t cat_live_count[7]{};
-        for (const auto& [k, v] : profile_buckets) {
-            if (k.category < 7U) {
-                cat_live_bytes[k.category] += v.live_bytes;
-                cat_live_count[k.category] += v.live_count;
+        {
+            const std::lock_guard lock(profile_mutex);
+            if (profile_buckets.empty()) {
+                return;
             }
-            if (v.live_bytes >= (4ULL << 20U) || v.peak_bytes >= (16ULL << 20U)) {
-                rows.emplace_back(k, v);
+            rows.reserve(profile_buckets.size());
+            for (const auto& [k, v] : profile_buckets) {
+                if (k.category < 7U) {
+                    cat_live_bytes[k.category] += v.live_bytes;
+                    cat_live_count[k.category] += v.live_count;
+                }
+                if (v.live_bytes >= (4ULL << 20U) || v.peak_bytes >= (16ULL << 20U)) {
+                    rows.emplace_back(k, v);
+                }
             }
         }
         std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
@@ -1142,7 +1148,7 @@ void p6_xcl_profile_allocation(
     }
     try {
         auto& state = bridge();
-        const std::lock_guard lock(state.mutex);
+        const std::lock_guard lock(state.profile_mutex);
         const auto ptr = reinterpret_cast<std::uintptr_t>(resource);
         if (const auto prev = state.profile_live.find(ptr); prev != state.profile_live.end()) {
             auto& ps = state.profile_buckets[prev->second.key];
@@ -1169,7 +1175,7 @@ void p6_xcl_profile_release(void* resource) {
     }
     try {
         auto& state = bridge();
-        const std::lock_guard lock(state.mutex);
+        const std::lock_guard lock(state.profile_mutex);
         const auto ptr = reinterpret_cast<std::uintptr_t>(resource);
         const auto it = state.profile_live.find(ptr);
         if (it == state.profile_live.end()) {
