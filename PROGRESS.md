@@ -2,7 +2,7 @@
 
 ## Antigravity live integration
 
-- Adaptive GPU budget recovery is checkpointed at `61eb854`. The previous save run showed sustained black-screen periods, continued shader work and local GPU memory above budget. The adaptive launch profile samples DXGI budgets and keeps existing fence-based reclamation. World correctness and sustained 30 FPS remain open. See the [recovery notes](HANDOFF_ANTIGRAVITY_INTEGRATION.md#december-1-adaptive-budget-recovery).
+- Adaptive GPU budget recovery is checkpointed at `61eb854`. The previous save run showed sustained black-screen periods, continued shader work and local GPU memory above budget. The leased adaptive run confirmed DXGI-driven pool placement and a complete live startup frame trace. The Player1 screen is blocked by the Windows firewall prompt. World correctness and sustained 30 FPS remain open. See the [recovery notes](HANDOFF_ANTIGRAVITY_INTEGRATION.md#december-1-adaptive-budget-recovery).
 - `300852f` was reproduced with an exact x64 Release bridge DLL. The trace validator found one complete game-originated native buffer lifecycle and one correlated XCL-presented frame. The session exited during offline loading with `DXGI_ERROR_INVALID_CALL` after 24,000 confirmed presents. The next live run uses D3D12 validation.
 - The branch includes verified fixes for launch dispatch, allocation of initially absent high mips, and fence-gated native texture retirement. The Project 6 fixture can restore a high mip without modifying the initialized tail.
 - M11 remains open for correct offline world rendering, measured end-to-end memory reduction, and dynamic mip promotion for live XCL-bound textures. M10 and M8 remain gated on M11 stability. See the [Antigravity handoff](HANDOFF_ANTIGRAVITY_INTEGRATION.md).
