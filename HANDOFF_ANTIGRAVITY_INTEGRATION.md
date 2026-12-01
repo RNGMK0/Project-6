@@ -14,6 +14,9 @@
 - The instrumented retest uses the same XCL binary and the `b8fc2d7` bridge (SHA-256 `890D8B18F16A0D71AF77E945842DAC84A1197C51602C0B01E8C8D9785EA4D606`). Local run: `D:/Project 6/build-antigravity-m11-resume/live-debug-1796108760667`. The launcher verified an interactive window and XCL confirmed the D3D12 debug layer was enabled. The first validation error is `1047`: XCL's sparse queue submitted writes to memory window 0 while a title queue still referenced it. The same error appeared for `UpdateTileMappings` on window 2 and for title submissions while sparse work remained in flight. The instrumented session still presented frames. Correlate these errors with the removal and inspect both directions of the queue dependency in XCL's `sparse.rs`, starting at `before_execute_locked` and the sparse queue's mapping and upload paths. The earlier device removal's causality is still open.
 
 
+- The debug run exited with `0x887A0001` after 51,600 confirmed presents. Its log records D3D12 message 31 for `CreateShaderResourceView` at line 30043. The 2D array view requested eight mips starting at zero from a six-mip resource. The immediately following line is message 232 for device removal. Earlier errors 1047 (cross-queue sparse access) and 1422 (uninitialized render targets) remain separate findings.
+
+
 Branch: `antigravity/live-native-integration`
 Worktree: `D:\Project 6\rhi-antigravity-integration`
 Build directory: `D:\Project 6\build-antigravity-integration`
