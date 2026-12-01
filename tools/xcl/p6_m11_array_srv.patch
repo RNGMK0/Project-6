@@ -1,0 +1,125 @@
+diff --git a/crates/xcl/src/hle/d3d12x/p6_bridge.rs b/crates/xcl/src/hle/d3d12x/p6_bridge.rs
+--- a/crates/xcl/src/hle/d3d12x/p6_bridge.rs
++++ b/crates/xcl/src/hle/d3d12x/p6_bridge.rs
+@@ -9,7 +9,7 @@
+
+ use windows::Win32::Graphics::Direct3D12::{
+     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_SHADER_RESOURCE_VIEW_DESC,
+-    D3D12_SRV_DIMENSION_TEXTURE2D,
++    D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+ };
+ use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+ use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+@@ -374,20 +374,100 @@
+ ) -> bool {
+     let Some(api) = BRIDGE.get() else { return false; };
+     let Some(f) = api.on_texture_srv_create else { return false; };
+-    if !api.adopted.load(Ordering::Acquire)
+-        || res.is_null()
+-        || desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D
+-    {
++    if !api.adopted.load(Ordering::Acquire) || res.is_null() {
+         return false;
+     }
+-    let mut most = desc.Anonymous.Texture2D.MostDetailedMip;
+-    let mut mips = desc.Anonymous.Texture2D.MipLevels;
+-    let matched = super::title_textures::own_work(|| f(res, &mut most, &mut mips));
+-    if matched != 0 {
+-        desc.Anonymous.Texture2D.MostDetailedMip = most;
+-        desc.Anonymous.Texture2D.MipLevels = mips;
++    adjust_srv_mip_range(desc, |most, mips| {
++        super::title_textures::own_work(|| f(res, most, mips) != 0)
++    })
++}
++
++/// Translate only mip fields. A one-slice texture can be bound through a 2D array view.
++fn adjust_srv_mip_range(
++    desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC,
++    remap: impl FnOnce(&mut u32, &mut u32) -> bool,
++) -> bool {
++    // The view dimension selects the active member of the SRV descriptor union.
++    unsafe {
++        let (most, mips) = match desc.ViewDimension {
++            D3D12_SRV_DIMENSION_TEXTURE2D => {
++                let v = &mut desc.Anonymous.Texture2D;
++                (&mut v.MostDetailedMip, &mut v.MipLevels)
++            }
++            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
++                let v = &mut desc.Anonymous.Texture2DArray;
++                (&mut v.MostDetailedMip, &mut v.MipLevels)
++            }
++            _ => return false,
++        };
++        let (mut native_most, mut native_mips) = (*most, *mips);
++        if !remap(&mut native_most, &mut native_mips) {
++            return false;
++        }
++        *most = native_most;
++        *mips = native_mips;
+         true
+-    } else {
+-        false
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use windows::Win32::Graphics::Direct3D12::{
++        D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_TEX2D_ARRAY_SRV, D3D12_TEX2D_SRV,
++        D3D12_SRV_DIMENSION_TEXTURECUBE,
++    };
++
++    #[test]
++    fn srv_mip_range_remaps_single_slice_array_to_six_mip_tail() {
++        let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
++            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
++            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
++                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
++                    MostDetailedMip: 0,
++                    MipLevels: 8,
++                    FirstArraySlice: 0,
++                    ArraySize: 1,
++                    PlaneSlice: 0,
++                    ResourceMinLODClamp: 1.25,
++                },
++            },
++            ..Default::default()
++        };
++        assert!(adjust_srv_mip_range(&mut desc, |most, mips| {
++            assert_eq!((*most, *mips), (0, 8));
++            *mips = 6;
++            true
++        }));
++        let range = unsafe { desc.Anonymous.Texture2DArray };
++        assert_eq!((range.MostDetailedMip, range.MipLevels), (0, 6));
++        assert_eq!((range.FirstArraySlice, range.ArraySize, range.PlaneSlice), (0, 1, 0));
++        assert_eq!(range.ResourceMinLODClamp, 1.25);
++    }
++
++    #[test]
++    fn srv_mip_range_preserves_unrouted_descriptors() {
++        let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
++            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
++            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
++                Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 1, MipLevels: 8, ..Default::default() },
++            },
++            ..Default::default()
++        };
++        assert!(!adjust_srv_mip_range(&mut desc, |most, mips| {
++            (*most, *mips) = (0, 6);
++            false
++        }));
++        let range = unsafe { desc.Anonymous.Texture2D };
++        assert_eq!((range.MostDetailedMip, range.MipLevels), (1, 8));
++        assert!(adjust_srv_mip_range(&mut desc, |most, mips| {
++            (*most, *mips) = (0, 6);
++            true
++        }));
++        let range = unsafe { desc.Anonymous.Texture2D };
++        assert_eq!((range.MostDetailedMip, range.MipLevels), (0, 6));
++
++        desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
++        assert!(!adjust_srv_mip_range(&mut desc, |_, _| panic!("unsupported view must not be remapped")));
+     }
+ }

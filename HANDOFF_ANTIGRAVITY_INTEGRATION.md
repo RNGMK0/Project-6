@@ -17,6 +17,10 @@
 - The debug run exited with `0x887A0001` after 51,600 confirmed presents. Its log records D3D12 message 31 for `CreateShaderResourceView` at line 30043. The 2D array view requested eight mips starting at zero from a six-mip resource. The immediately following line is message 232 for device removal. Earlier errors 1047 (cross-queue sparse access) and 1422 (uninitialized render targets) remain separate findings.
 
 
+- The XCL adapter previously remapped only `TEXTURE2D` descriptors. `tools/xcl/p6_m11_array_srv.patch` also remaps `TEXTURE2DARRAY` descriptors, preserving slice, plane and LOD clamp. Apply it after `tools/xcl/p6_live_native_bridge.patch` on XCL `d52ff48c`; the base patch is stored as UTF-16 and must be written as UTF-8 before `git apply`. The fence-retirement draft is independent and was excluded from this rebuild.
+- Three targeted XCL Rust tests passed. The strict x64 MSVC Release build passed 41/41 CTests and 36/36 Python tests. The leased RTX fixture created a one-slice D3D12 SRV after the remap from eight to six mips. Its authored trace validated `COMPLETE`. Repeat the offline transition in a visible XCL run with `-D3D12Debug` and watch for message 31 and device removal. Gameplay verification is still open.
+
+
 Branch: `antigravity/live-native-integration`
 Worktree: `D:\Project 6\rhi-antigravity-integration`
 Build directory: `D:\Project 6\build-antigravity-integration`

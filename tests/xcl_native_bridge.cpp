@@ -298,6 +298,30 @@ int run(const char* output_path, bool hardware) {
             "Tail-mode stats must record creation without an eviction or reclaimed bytes");
     require(p6_xcl_on_texture_released(tail_bc7_raw) == 1, "Tail texture release failed");
     tail_res->Release();
+    // A 512x512 texture with eight original mips exposes a six-mip native tail.
+    void* array_tail = nullptr;
+    std::uint32_t array_tail_offset = 0U;
+    require(p6_xcl_try_create_placed_texture(rt.device.Get(), populated_va, 512U, 512U, 8U,
+                                             99U, 0U, 0x6dd8bULL, &array_tail,
+                                             &array_tail_offset) == 1 && array_tail != nullptr,
+            "The array-view fixture must create a native texture tail");
+    auto* array_res = static_cast<ID3D12Resource*>(array_tail);
+    require(array_tail_offset == 2U && array_res->GetDesc().MipLevels == 6U,
+            "The native resource must have six mip levels");
+    D3D12_SHADER_RESOURCE_VIEW_DESC array_srv{};
+    array_srv.Format = DXGI_FORMAT_BC7_UNORM_SRGB;
+    array_srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+    array_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    array_srv.Texture2DArray.ArraySize = 1U;
+    array_srv.Texture2DArray.MipLevels = 8U;
+    require(p6_xcl_on_texture_srv_create(array_tail, &array_srv.Texture2DArray.MostDetailedMip,
+                                         &array_srv.Texture2DArray.MipLevels) == 1 &&
+                array_srv.Texture2DArray.MostDetailedMip == 0U && array_srv.Texture2DArray.MipLevels == 6U,
+            "The bridge must translate the array-view mip range from eight to six");
+    rt.device->CreateShaderResourceView(array_res, &array_srv, srv_heap->GetCPUDescriptorHandleForHeapStart());
+    require(SUCCEEDED(rt.device->GetDeviceRemovedReason()), "Creating the remapped array SRV removed the device");
+    require(p6_xcl_on_texture_released(array_tail) == 1, "Array view texture release failed");
+    array_res->Release();
     p6_xcl_shutdown();
     SetEnvironmentVariableA("P6_ALWAYS_STREAM_TAIL", nullptr);
 
