@@ -24,6 +24,10 @@
 - The patched XCL Release build succeeded. Its SHA-256 is `C5E2460C300BF49B795368980664DAC7D14C782A3E22C9A1E42D3BEBD45D2FF1`. The visible debug retry is running under the GPU lease in `D:/Project 6/build-antigravity-m11-resume/live-array-srv-1796111258074`. The trace validates one game-created buffer lifecycle and one correlated frame (SHA-256 `eb2eba6dc7af5023ae8f654f1721c50d0c05f52f17584a95794f3de61d50a7e2`). The offline-loading transition that previously failed is still unverified on this build.
 
 
+- The patched debug run later stalled after its last confirmed milestone of 16,800 presents. The window still responded to Windows and displayed 0 FPS. Draws and submits stopped as the next storage requests drained. No message 31 or device removal appeared before the capture. XCL reported 6,325 MB local GPU use against a 3,367 MB budget at the stall, then a 3,331 MB budget. The overage accompanies the stall and does not establish its cause.
+- Local diagnostics in that run directory are `xcl-stall-18524.dmp` (normal thread minidump, SHA-256 `2DEAE0F5A3EED32F0DB973BC120776210E180D4093A23374199A0FA037E64DD3`), `stall-windows-wait-chains.json` and `stall-stack-candidates.txt`. Windows reported no cycle across 148 queried thread chains. The stack scan found candidate XCL frames in resource release and storage write notification, but these are raw stack candidates rather than an unwind. The run remains open for unwinding and a second sample. Compare the same build without the debug layer after the current game closes and releases the GPU lease.
+
+
 Branch: `antigravity/live-native-integration`
 Worktree: `D:\Project 6\rhi-antigravity-integration`
 Build directory: `D:\Project 6\build-antigravity-integration`
