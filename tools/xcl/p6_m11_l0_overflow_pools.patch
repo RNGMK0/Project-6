@@ -1,8 +1,85 @@
 diff --git a/crates/xcl/src/hle/d3d12x/pso_async.rs b/crates/xcl/src/hle/d3d12x/pso_async.rs
-index 99f1d58b..e13bb8f1 100644
+index 99f1d58b..b5034fee 100644
 --- a/crates/xcl/src/hle/d3d12x/pso_async.rs
 +++ b/crates/xcl/src/hle/d3d12x/pso_async.rs
-@@ -1967,14 +1967,14 @@ fn pressure_observer() -> Option<&'static Mutex<PressureObserver>> {
+@@ -1780,6 +1780,26 @@ impl PressureObserver {
+             }).0
+     }
+ 
++    fn evict_exact_batch_on<const N: usize, const E: usize, const R: usize>(
++        &mut self,
++        candidates: &CandidateQueue<Build, N>,
++        turn: u64,
++        frame: u64,
++        sample: Option<PressureSample>,
++        coordinator: &RestorationCoordinator<E, R>,
++    ) -> (PressureObservation, Vec<DetachedExactEviction>) {
++        let limits = self.limits;
++        self.observe_on_with_attempt_batch(candidates, turn, frame, sample, || {}, PressurePolicyMode::Active,
++            |selected| match detach_exact_eviction_on(
++                selected, frame, limits, coordinator, || {}, || {},
++            ) {
++                ExactDetachAttempt::Aborted(result, candidate) => {
++                    PressureAttempt::Aborted(result, candidate)
++                }
++                ExactDetachAttempt::Detached(detached) => PressureAttempt::Detached(detached),
++            })
++    }
++
+     fn evict_exact_on<const N: usize, const E: usize, const R: usize>(
+         &mut self,
+         candidates: &CandidateQueue<Build, N>,
+@@ -1835,13 +1855,29 @@ impl PressureObserver {
+         sample: Option<PressureSample>,
+         after_drain: impl FnOnce(),
+         policy: PressurePolicyMode,
+-        mut attempt: impl FnMut(SelectedEvictionCandidate) -> PressureAttempt,
++        attempt: impl FnMut(SelectedEvictionCandidate) -> PressureAttempt,
+     ) -> (PressureObservation, Option<DetachedExactEviction>) {
++        let (obs, mut batch) = self.observe_on_with_attempt_batch(
++            candidates, turn, frame, sample, after_drain, policy, attempt,
++        );
++        (obs, batch.pop())
++    }
++
++    fn observe_on_with_attempt_batch<const N: usize>(
++        &mut self,
++        candidates: &CandidateQueue<Build, N>,
++        turn: u64,
++        frame: u64,
++        sample: Option<PressureSample>,
++        after_drain: impl FnOnce(),
++        policy: PressurePolicyMode,
++        mut attempt: impl FnMut(SelectedEvictionCandidate) -> PressureAttempt,
++    ) -> (PressureObservation, Vec<DetachedExactEviction>) {
+         let decision = self.admission.decide(turn, sample);
+         let mut observation = PressureObservation {
+             policy, mode: self.admission.mode, ..Default::default()
+         };
+-        let mut detached = None;
++        let mut detached: Vec<DetachedExactEviction> = Vec::new();
+         if self.admission.accepted_policy_turn == Some(turn) && self.work_budget_turn != Some(turn) {
+             self.work_budget_turn = Some(turn);
+             self.scans_issued = 0;
+@@ -1892,7 +1928,7 @@ impl PressureObserver {
+         observation.deferred = deferred.len() + nonactionable.len();
+         let mut actionable = Vec::with_capacity(selected.len() + deferred.len());
+         for selected in selected {
+-            if policy == PressurePolicyMode::Active && detached.is_some() {
++            if policy == PressurePolicyMode::Active && detached.len() >= decision.max_evictions {
+                 actionable.push(selected.candidate);
+                 continue;
+             }
+@@ -1908,7 +1944,7 @@ impl PressureObserver {
+                     observation.evicted += 1;
+                     self.attempts_issued += 1;
+                     self.admission.note_evictions(turn, 1);
+-                    detached = Some(owner);
++                    detached.push(owner);
+                 }
+             }
+         }
+@@ -1967,14 +2003,14 @@ fn pressure_observer() -> Option<&'static Mutex<PressureObserver>> {
          let config = PressureAdmissionConfig {
              enabled: true,
              max_sample_age_turns: 0,
@@ -22,6 +99,58 @@ index 99f1d58b..e13bb8f1 100644
          };
          match policy {
              PressurePolicyMode::Shadow => crate::xlog_info!(
+@@ -2001,14 +2037,14 @@ pub(crate) fn observe_pressure_turn(
+             PressurePolicyMode::Shadow => (observer.observe_exact_on(
+                 eviction_candidates(), turn, super::present::presents(), sample,
+                 pipeline_restoration_coordinator(),
+-            ), None),
+-            PressurePolicyMode::Active => observer.evict_exact_on(
++            ), Vec::new()),
++            PressurePolicyMode::Active => observer.evict_exact_batch_on(
+                 eviction_candidates(), turn, super::present::presents(), sample,
+                 pipeline_restoration_coordinator(),
+             ),
+         }
+     };
+-    if let Some(detached) = detached { detached.retire_pressure(pressure_counters()) }
++    for detached in detached { detached.retire_pressure(pressure_counters()) }
+     Some(pressure_observation_line(observation, pipeline_pressure_stats()))
+ }
+ 
+diff --git a/crates/xcl/src/hle/d3d12x/real/dispatch_chain.rs b/crates/xcl/src/hle/d3d12x/real/dispatch_chain.rs
+index 6f617216..5fafb174 100644
+--- a/crates/xcl/src/hle/d3d12x/real/dispatch_chain.rs
++++ b/crates/xcl/src/hle/d3d12x/real/dispatch_chain.rs
+@@ -337,12 +337,29 @@ pub(in crate::hle::d3d12x) enum Whole {
+ /// as those of any late compute pipeline. Built in the call, a retail title's render thread stood
+ /// in the driver's compiler for it (1.1 MB of DXIL) and every other thread that dispatched it
+ /// stood behind its build: no frame for over two minutes after its first world frame.
++/// `XCL_SPLIT_WHOLE=0`: skip compiling duplicate giant unsplit whole-form PSOs for split
++/// compute programs (their direct dispatches run via the already-built split chains; indirect
++/// dispatches stay `Whole::Late`), avoiding multi-GB VRAM/L0 surges on 4 GB GPUs.
++fn split_whole_enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("XCL_SPLIT_WHOLE").map_or(true, |v| v.trim() != "0");
++        if !on {
++            crate::xlog_info!("D3D12.X: XCL_SPLIT_WHOLE=0 – skipping duplicate whole-form builds for split compute programs");
++        }
++        on
++    })
++}
++
+ pub(in crate::hle::d3d12x) unsafe fn whole_ready(pso: usize) -> Result<Whole, String> {
+     let chain = CHAINS.lock().unwrap().get(&pso).cloned();
+     let Some(chain) = chain else { return Ok(Whole::Plain) };
+     if chain.whole.ready().is_some() {
+         return chain.whole(false).map(Whole::Ready);
+     }
++    if !split_whole_enabled() {
++        return Ok(Whole::Late);
++    }
+     if !super::super::pso_async::cs_goes_on() || !queue_whole(&chain) {
+         return chain.whole(true).map(Whole::Ready);
+     }
 diff --git a/crates/xcl/src/hle/d3d12x/vram.rs b/crates/xcl/src/hle/d3d12x/vram.rs
 index 52810996..b92b18ee 100644
 --- a/crates/xcl/src/hle/d3d12x/vram.rs

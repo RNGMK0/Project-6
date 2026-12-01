@@ -246,6 +246,7 @@ if ($HoldLockAndExec) {
     $env:XCL_COHERENT_MB = '1344'
     $env:XCL_SPLIT_SCRATCH_MB = '64'
     $env:XCL_SPLIT_SCRATCH_TOTAL_MB = '96'
+    $env:XCL_SPLIT_WHOLE = '0'
     $env:XCL_TWO_PASS_MB = '192'
     $env:XCL_DXC_THREADS = '2'
     $env:XCL_ALLOC_SWAP = '0'
