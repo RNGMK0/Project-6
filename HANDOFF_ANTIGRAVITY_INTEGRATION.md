@@ -35,6 +35,11 @@
 - The raw debugger output and three fence samples are in the stalled run directory (`stall-unwound-threads.txt`, `stall-live-unwound-second.txt`, `stall-live-counters.txt`, `stall-fence-mirror-samples.txt`). Keep these and the dump local. A fresh strict x64 Release build and all 41 CTests passed. The targeted Rust registry test passed. RTX and live comparison are separate validation gates.
 
 
+- Two additional read-only samples decoded the queue registry and synchronization graph in the stalled binary. It owned one DIRECT, one COPY, and four COMPUTE queues. The only tracked title-fence producer was DIRECT and the sole retained submission had value and sequence `0x852e` (34,094). Its game-visible completion mirror matched in both samples, its wait vector was empty, and the COPY and COMPUTE queues had no entries in that title-fence sequence map. The map does not cover all internal queue submissions. Details are in local `stall-title-queue-graph.json`.
+- The stalled process closed normally with exit 0 after collection. Under the shared lease, the RTX memory manager with validation, device adoption, external command recording, native bridge, and XCL fence-retirement regression passed. The external-command fixture again skipped the foreign-WARP corner case because the runtime reused a WARP device. The 36 Python tests passed.
+- The fixed XCL and bridge were launched visibly with the same memory profile and D3D12 debug layer. The environment requests sync snapshots at 120, 420, 660, 840, and 1020 seconds. Local run: `D:/Project 6/build-antigravity-stall-fix/live-lock-fix-1796116347780`. XCL SHA-256 `0F0759392E6910D76BD02A2E59CF01E10CE1F51C6DD52DB9F31421EF1DD28ED7`; bridge SHA-256 `64E69DB8BFE771D3E11F1EA58966B8743283925CF122B10F98FA3DF17B9C014D`. The live trace validates one title buffer lifecycle and one correlated frame (SHA-256 `3c863f37578253506785e340262572d45b137d3947b258f2d7d63d031f62b747`). Reaching startup alone does not validate the formerly stalled loading phase.
+
+
 Branch: `antigravity/live-native-integration`
 Worktree: `D:\Project 6\rhi-antigravity-integration`
 Build directory: `D:\Project 6\build-antigravity-integration`
