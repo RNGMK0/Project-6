@@ -1,0 +1,214 @@
+﻿diff --git a/crates/xcl/src/hle/d3d12x/pso_async.rs b/crates/xcl/src/hle/d3d12x/pso_async.rs
+index 99f1d58b..655a9238 100644
+--- a/crates/xcl/src/hle/d3d12x/pso_async.rs
++++ b/crates/xcl/src/hle/d3d12x/pso_async.rs
+@@ -1973,8 +1973,8 @@ fn pressure_observer() -> Option<&'static Mutex<PressureObserver>> {
+         let limits = EvictionSelectionLimits {
+             max_scan: 32,
+             max_select: 8,
+-            min_unused_frames: 600,
+-            min_resident_frames: 60,
++            min_unused_frames: 60,
++            min_resident_frames: 15,
+         };
+         match policy {
+             PressurePolicyMode::Shadow => crate::xlog_info!(
+diff --git a/crates/xcl/src/hle/d3d12x/sparse.rs b/crates/xcl/src/hle/d3d12x/sparse.rs
+index cae13913..50e3a313 100644
+--- a/crates/xcl/src/hle/d3d12x/sparse.rs
++++ b/crates/xcl/src/hle/d3d12x/sparse.rs
+@@ -37,6 +37,22 @@ const TILE: usize = 0x1_0000;
+ /// heaps: with heaps of 64 MiB a retail title's world load unmapped 1.5 GB of its 4.6 GB of
+ /// tiles and 3 of 78 heaps went back (0.2 GB); with heaps of 4 MiB 1.25 GB went back.
+ const POOL_TILES: u32 = 64;
++/// Active tiles per sparse pool heap (default 64 = 4 MiB; override via `XCL_SPARSE_POOL_TILES`,
++/// e.g. 16 = 1 MiB for 4x finer sparse pool retirement on 4 GB GPUs).
++fn pool_tiles() -> u32 {
++    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *V.get_or_init(|| {
++        let tiles = std::env::var("XCL_SPARSE_POOL_TILES")
++            .ok()
++            .and_then(|v| v.trim().parse::<u32>().ok())
++            .filter(|&t| (4..=1024).contains(&t))
++            .unwrap_or(POOL_TILES);
++        if tiles != POOL_TILES {
++            crate::xlog_info!("D3D12.X: XCL_SPARSE_POOL_TILES={tiles} ({} KiB per sparse pool heap)", tiles * 64);
++        }
++        tiles
++    })
++}
+ /// tiles decommitted while no title work was submitted that stay mapped (`State::parked`) before
+ /// they are unmapped together: 256 MB of video memory
+ const PARKED_MAX: usize = 4096;
+@@ -403,17 +419,19 @@ impl FreePools {
+     }
+ 
+     fn has_empty_heap(&self) -> bool {
+-        self.by_heap.iter().any(|tiles| tiles.len() >= POOL_TILES as usize)
++        let pt = pool_tiles() as usize;
++        self.by_heap.iter().any(|tiles| tiles.len() >= pt)
+     }
+ 
+     fn add_heap(&mut self, h: u32) {
++        let pt = pool_tiles();
+         let idx = h as usize;
+         if idx >= self.by_heap.len() {
+             self.by_heap.resize_with(idx + 1, Vec::new);
+         }
+         debug_assert!(self.by_heap[idx].is_empty());
+-        self.by_heap[idx] = (1..POOL_TILES).rev().collect();
+-        self.total += (POOL_TILES - 1) as usize;
++        self.by_heap[idx] = (1..pt).rev().collect();
++        self.total += (pt - 1) as usize;
+     }
+ 
+     fn push(&mut self, (h, t): (u32, u32)) {
+@@ -449,13 +467,14 @@ impl FreePools {
+         if self.total == 0 {
+             return None;
+         }
++        let pt = pool_tiles() as usize;
+         let h = self
+             .by_heap
+             .iter()
+             .enumerate()
+-            .filter(|(_, tiles)| !tiles.is_empty() && tiles.len() < POOL_TILES as usize)
++            .filter(|(_, tiles)| !tiles.is_empty() && tiles.len() < pt)
+             .min_by_key(|(_, tiles)| tiles.len())
+-            .or_else(|| self.by_heap.iter().enumerate().find(|(_, tiles)| tiles.len() >= POOL_TILES as usize))
++            .or_else(|| self.by_heap.iter().enumerate().find(|(_, tiles)| tiles.len() >= pt))
+             .map(|(h, _)| h)?;
+         let t = self.by_heap[h].pop()?;
+         self.total -= 1;
+@@ -506,7 +525,8 @@ fn free_heaps(free: &FreePools, cooling: &VecDeque<((u32, u32), std::time::Insta
+             *c += 1;
+         }
+     }
+-    (0..pools).filter(|&h| count[h] == POOL_TILES).collect()
++    let pt = pool_tiles();
++    (0..pools).filter(|&h| count[h] == pt).collect()
+ }
+ 
+ /// Whether a submit that freed no tile tries `State::retire_free_pools` at `now`: when a tile
+@@ -3126,7 +3146,7 @@ pub fn pool_bytes() -> (usize, usize) {
+     let g = lock_state();
+     let _held = holding(Holder::Other);
+     let Some(s) = g.as_ref() else { return (0, 0) };
+-    let pools = s.pools.iter().filter(|p| p.is_some()).count() * POOL_TILES as usize * TILE;
++    let pools = s.pools.iter().filter(|p| p.is_some()).count() * pool_tiles() as usize * TILE;
+     let quarantined: usize = s.quarantined.iter().map(|b| b.tiles.len()).sum();
+     (pools, pools.saturating_sub((s.free.len() + s.cooling.len() + quarantined) * TILE))
+ }
+@@ -3158,7 +3178,7 @@ fn memory_byte_counts(
+     if device != owner {
+         return (0, 0, 0, 0);
+     }
+-    let pool_bytes = (POOL_TILES as usize).saturating_mul(TILE);
++    let pool_bytes = (pool_tiles() as usize).saturating_mul(TILE);
+     let pools = active_pools.saturating_mul(pool_bytes);
+     let occupied = pools.saturating_sub(free_tiles.saturating_mul(TILE));
+     let retired = retired_pools.saturating_mul(pool_bytes);
+@@ -3528,8 +3548,20 @@ impl State {
+             let h = self.add_pool(heap);
+             return Some(((h, 0), true));
+         }
+-        let desc = D3D12_HEAP_DESC {
+-            SizeInBytes: POOL_TILES as u64 * TILE as u64,
++        let local_cap_bytes = {
++            static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++            *CAP.get_or_init(|| {
++                std::env::var("XCL_SPARSE_LOCAL_CAP_MB")
++                    .ok()
++                    .and_then(|v| v.trim().parse::<u64>().ok())
++                    .map_or(u64::MAX, |mb| mb << 20)
++            })
++        };
++        let pool_bytes = pool_tiles() as u64 * TILE as u64;
++        let active_bytes = self.pools.iter().filter(|p| p.is_some()).count() as u64 * pool_bytes;
++        let prefer_l0 = active_bytes >= local_cap_bytes;
++        let default_desc = D3D12_HEAP_DESC {
++            SizeInBytes: pool_bytes,
+             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+             Alignment: 0,
+             Flags: D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES,
+@@ -3538,9 +3570,36 @@ impl State {
+         // CPU signal that asks meanwhile gives up after 2 ms)
+         self.flush_pending();
+         let mut heap: Option<ID3D12Heap> = None;
+-        if let Err(e) = super::title_textures::own_work(|| self.dev.CreateHeap(&desc, &mut heap)) {
+-            crate::xlog_warn!("sparse windows: no video memory for more tiles ({e})");
+-            return None;
++        let mut created = false;
++        if prefer_l0 {
++            let l0_desc = D3D12_HEAP_DESC {
++                Properties: D3D12_HEAP_PROPERTIES {
++                    Type: D3D12_HEAP_TYPE_CUSTOM,
++                    CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
++                    MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
++                    CreationNodeMask: 1,
++                    VisibleNodeMask: 1,
++                },
++                ..default_desc
++            };
++            if super::title_textures::own_work(|| self.dev.CreateHeap(&l0_desc, &mut heap)).is_ok() && heap.is_some() {
++                static LOGGED_L0: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++                if !LOGGED_L0.swap(true, Ordering::Relaxed) {
++                    crate::xlog_info!(
++                        "D3D12.X: sparse pools overflowing to GPU-only non-local L0 memory past {} MB local cap",
++                        local_cap_bytes >> 20
++                    );
++                }
++                created = true;
++            } else {
++                heap = None;
++            }
++        }
++        if !created {
++            if let Err(e) = super::title_textures::own_work(|| self.dev.CreateHeap(&default_desc, &mut heap)) {
++                crate::xlog_warn!("sparse windows: no video memory for more tiles ({e})");
++                return None;
++            }
+         }
+         let heap = heap?;
+         let _ = heap.SetName(windows::core::w!("xcl sparse tile pool"));
+@@ -8201,6 +8260,40 @@ unsafe fn before_execute_locked(
+     }
+ }
+ 
++/// Immediately before a title queue submits command lists (inside `queue_submit::with`):
++/// if another thread queued sparse uploads or `UpdateTileMappings` after `before_execute`
++/// returned, GPU-wait on the latest sparse fence value so title GPU work never overlaps
++/// in-flight sparse tile-mapping or upload operations (D3D12 debug error 1047).
++pub(super) unsafe fn sync_queue_before_execute(queue: *mut c_void) {
++    let Some(q_ref) = ID3D12CommandQueue::from_raw_borrowed(&queue) else {
++        return;
++    };
++    let q = queue as usize;
++    let wait = {
++        let mut g = lock_state();
++        let _held = holding(Holder::Other);
++        let Some(s) = g.as_mut() else {
++            return;
++        };
++        if q == s.queue.as_raw() as usize {
++            return;
++        }
++        let value = s.value;
++        let previous = s.waited.get(&q).copied();
++        reserve_queue_wait(&mut s.waited, q, value).then(|| (s.fence.clone(), value, previous))
++    };
++    if let Some((fence, value, previous)) = wait {
++        if super::real::native_queue_wait(q_ref, &fence, value).is_err() {
++            let mut g = lock_state();
++            if let Some(s) = g.as_mut().filter(|s| s.fence.as_raw() == fence.as_raw() && s.waited.get(&q) == Some(&value)) {
++                rollback_queue_wait(&mut s.waited, q, value, previous);
++            }
++            return;
++        }
++        super::list_x::note_internal_wait(q, "sparse sync before execute", &fence, value);
++    }
++}
++
+ /// A buffer the title places at `va` in a sparse window (`bytes` long, `desc` the PC
+ /// description): a reserved resource over the window's tiles there, starting at the 64 KiB
+ /// below `va` (returned: its distance from there).
