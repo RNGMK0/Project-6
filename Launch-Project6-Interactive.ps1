@@ -243,6 +243,7 @@ if ($HoldLockAndExec) {
     $env:XCL_SPARSE_POOL_TILES = '16'
     $env:XCL_SPARSE_LOCAL_CAP_MB = '768'
     $env:XCL_DXC_THREADS = '2'
+    $env:XCL_ALLOC_SWAP = '0'
     $env:XCL_PSO_PRELOAD = '0'
     $env:XCL_PSO_AHEAD = '0'
     $env:XCL_PSO_REBUILD_RECIPES = '1'
