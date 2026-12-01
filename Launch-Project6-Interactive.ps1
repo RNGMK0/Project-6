@@ -231,6 +231,7 @@ if ($HoldLockAndExec) {
     if (-not $env:P6_VRAM_HIGH_WATER_PCT) { $env:P6_VRAM_HIGH_WATER_PCT = '80' }
     if (-not $env:P6_COMMIT_WATERMARK_MB) { $env:P6_COMMIT_WATERMARK_MB = '12288' }
     if (-not $env:P6_TAIL_MAX_DIM) { $env:P6_TAIL_MAX_DIM = '128' }
+    if (-not $env:P6_ROUTE_UNPOPULATED_TEXTURES) { $env:P6_ROUTE_UNPOPULATED_TEXTURES = '1' }
     if ($D3D12Debug) { $env:XCL_D3D12_DEBUG = '1' }
     $env:XCL_DRED = '1'
     $env:XCL_ACTIVITY = '1'
@@ -239,13 +240,13 @@ if ($HoldLockAndExec) {
     $env:XCL_SPARSE_LAZY = '1'
     $env:XCL_VRAM_KEEP_SPARE_POOLS = '0'
     $env:XCL_VRAM_POOL_MB = '4'
-    $env:XCL_VRAM_LOCAL_CAP_MB = '1280'
+    $env:XCL_VRAM_LOCAL_CAP_MB = '256'
     $env:XCL_SPARSE_POOL_TILES = '16'
-    $env:XCL_SPARSE_LOCAL_CAP_MB = '768'
+    $env:XCL_SPARSE_LOCAL_CAP_MB = '128'
     $env:XCL_COHERENT_MB = '1344'
     $env:XCL_SPLIT_SCRATCH_MB = '64'
     $env:XCL_SPLIT_SCRATCH_TOTAL_MB = '96'
-    $env:XCL_TWO_PASS_MB = '128'
+    $env:XCL_TWO_PASS_MB = '192'
     $env:XCL_DXC_THREADS = '2'
     $env:XCL_ALLOC_SWAP = '0'
     $env:XCL_PSO_PRELOAD = '0'
