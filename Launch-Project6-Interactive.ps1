@@ -251,6 +251,8 @@ if ($HoldLockAndExec) {
     $env:XCL_SPARSE_POOL_TILES = '16'
     if ($AdaptiveGpuBudget) {
         $env:XCL_ADAPTIVE_BUDGET = '1'
+        if (-not $env:XCL_CONSOLE_W) { $env:XCL_CONSOLE_W = '1280' }
+        if (-not $env:XCL_CONSOLE_H) { $env:XCL_CONSOLE_H = '720' }
         Remove-Item Env:XCL_VRAM_LOCAL_CAP_MB, Env:XCL_SPARSE_LOCAL_CAP_MB -ErrorAction SilentlyContinue
     } else {
         $env:XCL_ADAPTIVE_BUDGET = '0'

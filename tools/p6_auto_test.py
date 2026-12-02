@@ -467,9 +467,12 @@ def main() -> int:
             if op.get("ok") and shot_path.exists():
                 frame_m, prev_rgb = vv.analyze_file(shot_path, prev_rgb=prev_rgb, prev_dhash=prev_dhash)
                 prev_dhash = frame_m.dhash_hex
-                if send_vk == 0x0D and frame_m.frame_diff_l1 is not None and frame_m.frame_diff_l1 < 0.35:
+                if send_vk == 0x0D and (
+                    (frame_m.frame_diff_l1 is not None and frame_m.frame_diff_l1 < 2.0)
+                    or (frame_m.dhash_hamming is not None and frame_m.dhash_hamming <= 2)
+                ):
                     consecutive_same_menu += 1
-                elif frame_m.frame_diff_l1 is not None and frame_m.frame_diff_l1 >= 1.0:
+                elif frame_m.frame_diff_l1 is not None and frame_m.frame_diff_l1 >= 3.0:
                     consecutive_same_menu = 0
                 verdict = vv.classify_frame(
                     frame_m,
