@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Launches Project 6 (XCL + project6_xcl_bridge.dll + pinned offline title) inside the
     logged-on user's interactive Windows session and WinSta0\Default desktop.
@@ -260,8 +260,8 @@ if ($HoldLockAndExec) {
     $env:XCL_COHERENT_MB = '1344'
     $env:XCL_SPLIT_SCRATCH_MB = '64'
     $env:XCL_SPLIT_SCRATCH_TOTAL_MB = '96'
-    $env:XCL_SPLIT_WHOLE = if ($AdaptiveGpuBudget) { '1' } else { '0' }
-    $env:XCL_TWO_PASS_MB = '192'
+    $env:XCL_SPLIT_WHOLE = '0'
+    $env:XCL_TWO_PASS_MB = '256'
     $env:XCL_DXC_THREADS = '2'
     $env:XCL_ALLOC_SWAP = '0'
     $env:XCL_PSO_PRELOAD = '0'

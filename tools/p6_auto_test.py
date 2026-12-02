@@ -440,7 +440,7 @@ def main() -> int:
                 and log_t["draws_per_frame"] >= 5.0
                 and log_t["draws_per_frame"] < 200.0
                 and (now - last_enter_ts) >= 20.0
-                and menu_enters_sent < 4
+                and menu_enters_sent < 8
             ):
                 send_vk = 0x0D  # VK_RETURN (A button)
                 menu_enters_sent += 1
