@@ -335,8 +335,15 @@ def main() -> int:
     ap.add_argument("--stall-timeout", type=int, default=180)
     ap.add_argument("--blank-world-timeout", type=int, default=150)
     ap.add_argument("--max-world-observe", type=int, default=90)
+    ap.add_argument("--d3d12-debug", action="store_true", help="Enable D3D12 validation layer (-D3D12Debug)")
+    ap.add_argument("--env", action="append", default=[], help="Extra KEY=VAL env overrides for A/B testing")
     ap.add_argument("--stop-on-finish", action="store_true")
     args = ap.parse_args()
+
+    for kv in args.env:
+        if "=" in kv:
+            k, v = kv.split("=", 1)
+            os.environ[k.strip()] = v.strip()
 
     run_dir = args.evidence_root / args.run_id
     shots_dir = run_dir / "screenshots"
@@ -371,6 +378,8 @@ def main() -> int:
         "-GpuTimes",
         args.gpu_times,
     ]
+    if args.d3d12_debug:
+        launch_cmd.append("-D3D12Debug")
     print(f"[LAUNCH] Starting {args.run_id} ...", flush=True)
     proc = subprocess.run(launch_cmd, capture_output=True, text=True, timeout=90)
     if proc.returncode != 0:
@@ -395,6 +404,8 @@ def main() -> int:
     step_idx = 0
     menu_enters_sent = 0
     last_enter_ts = 0.0
+    last_menu_diff_l1: Optional[float] = None
+    consecutive_same_menu = 0
     world_entered_ts: Optional[float] = None
     world_visible_ts: Optional[float] = None
     world_blank_since: Optional[float] = None
@@ -431,18 +442,22 @@ def main() -> int:
                 break
 
             shot_path = shots_dir / f"step_{step_idx:03d}.png"
-            # Decide whether to send Enter on Title/Menu (only when on menu & not already loading)
+            # Decide whether to send Enter (or Down on frozen menus like Legal Notices -> Next)
             send_vk: Optional[int] = None
             hold_ms = 250
             if (
                 world_entered_ts is None
                 and log_t["ds_requests"] == 0
-                and log_t["draws_per_frame"] >= 5.0
+                and log_t["draws_per_frame"] >= 3.0
                 and log_t["draws_per_frame"] < 200.0
-                and (now - last_enter_ts) >= 20.0
-                and menu_enters_sent < 8
+                and (now - last_enter_ts) >= 16.0
+                and menu_enters_sent < 24
             ):
-                send_vk = 0x0D  # VK_RETURN (A button)
+                if consecutive_same_menu >= 1:
+                    send_vk = 0x28  # VK_DOWN (move highlight down toward Next / Confirm)
+                    consecutive_same_menu = 0
+                else:
+                    send_vk = 0x0D  # VK_RETURN (A button)
                 menu_enters_sent += 1
                 last_enter_ts = now
 
@@ -452,6 +467,10 @@ def main() -> int:
             if op.get("ok") and shot_path.exists():
                 frame_m, prev_rgb = vv.analyze_file(shot_path, prev_rgb=prev_rgb, prev_dhash=prev_dhash)
                 prev_dhash = frame_m.dhash_hex
+                if send_vk == 0x0D and frame_m.frame_diff_l1 is not None and frame_m.frame_diff_l1 < 0.35:
+                    consecutive_same_menu += 1
+                elif frame_m.frame_diff_l1 is not None and frame_m.frame_diff_l1 >= 1.0:
+                    consecutive_same_menu = 0
                 verdict = vv.classify_frame(
                     frame_m,
                     draws_per_frame=log_t["draws_per_frame"],
