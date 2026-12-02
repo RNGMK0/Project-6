@@ -26,6 +26,8 @@ param(
     [int]$VerifyTimeoutSeconds = 45,
     [switch]$D3D12Debug,
     [switch]$AdaptiveGpuBudget,
+    [switch]$FlushSubmits,
+    [string]$ThreadDumpAt = "",
     [ValidatePattern('^[1-9][0-9]*(,[0-9]+(\.[0-9]+)?)?$')]
     [string]$GpuTimes,
     [switch]$InnerRun,
@@ -240,6 +242,8 @@ if ($HoldLockAndExec) {
     if (-not $env:P6_TAIL_MAX_DIM) { $env:P6_TAIL_MAX_DIM = '128' }
     if (-not $env:P6_ROUTE_UNPOPULATED_TEXTURES) { $env:P6_ROUTE_UNPOPULATED_TEXTURES = '1' }
     if ($D3D12Debug) { $env:XCL_D3D12_DEBUG = '1' }
+    if ($FlushSubmits) { $env:XCL_FLUSH_SUBMITS = '1' }
+    if ($ThreadDumpAt) { $env:XCL_THREAD_DUMP_AT = $ThreadDumpAt }
     if ($GpuTimes) { $env:XCL_GPU_TIMES = $GpuTimes }
     $env:XCL_DRED = '1'
     $env:XCL_ACTIVITY = '1'
@@ -251,6 +255,7 @@ if ($HoldLockAndExec) {
     $env:XCL_SPARSE_POOL_TILES = '16'
     if ($AdaptiveGpuBudget) {
         $env:XCL_ADAPTIVE_BUDGET = '1'
+        $env:P6_VRAM_BUDGET_MB = '640'
         if (-not $env:XCL_CONSOLE_W) { $env:XCL_CONSOLE_W = '1280' }
         if (-not $env:XCL_CONSOLE_H) { $env:XCL_CONSOLE_H = '720' }
         Remove-Item Env:XCL_VRAM_LOCAL_CAP_MB, Env:XCL_SPARSE_LOCAL_CAP_MB -ErrorAction SilentlyContinue
@@ -277,6 +282,7 @@ if ($HoldLockAndExec) {
         bridge_sha256      = (Get-FileHash -LiteralPath $BridgeDll -Algorithm SHA256).Hash
         title_sha256       = $PinnedSha256
         adaptive_gpu_budget = [bool]$AdaptiveGpuBudget
+        flush_submits      = [bool]$FlushSubmits
         gpu_times           = $GpuTimes
         d3d12_debug        = (Test-Path Env:XCL_D3D12_DEBUG)
         run_id             = $RunId
@@ -425,6 +431,8 @@ if ($InnerRun) {
     )
     if ($D3D12Debug) { $argsList += '-D3D12Debug' }
     if ($AdaptiveGpuBudget) { $argsList += '-AdaptiveGpuBudget' }
+    if ($FlushSubmits) { $argsList += '-FlushSubmits' }
+    if ($ThreadDumpAt) { $argsList += @('-ThreadDumpAt', $ThreadDumpAt) }
     if ($GpuTimes) { $argsList += @('-GpuTimes', $GpuTimes) }
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $GpuLockScript powershell.exe @argsList
     exit $LASTEXITCODE
@@ -461,6 +469,8 @@ $argString = @(
 ) -join ' '
 if ($D3D12Debug) { $argString += ' -D3D12Debug' }
 if ($AdaptiveGpuBudget) { $argString += ' -AdaptiveGpuBudget' }
+if ($FlushSubmits) { $argString += ' -FlushSubmits' }
+if ($ThreadDumpAt) { $argString += (' -ThreadDumpAt "' + $ThreadDumpAt + '"') }
 if ($GpuTimes) { $argString += (' -GpuTimes ' + $GpuTimes) }
 
 $dispatchProcess = $null

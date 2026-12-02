@@ -336,6 +336,13 @@ def main() -> int:
     ap.add_argument("--blank-world-timeout", type=int, default=150)
     ap.add_argument("--max-world-observe", type=int, default=90)
     ap.add_argument("--d3d12-debug", action="store_true", help="Enable D3D12 validation layer (-D3D12Debug)")
+    ap.add_argument("--flush-submits", action="store_true", help="Drain GPU after each command list (-FlushSubmits)")
+    ap.add_argument("--thread-dump-at", default="", help="Comma-separated seconds for XCL_THREAD_DUMP_AT")
+    ap.add_argument(
+        "--authorize-legal-terms",
+        action="store_true",
+        help="Explicit user authorization to accept new in-game legal agreement checkboxes",
+    )
     ap.add_argument("--env", action="append", default=[], help="Extra KEY=VAL env overrides for A/B testing")
     ap.add_argument("--stop-on-finish", action="store_true")
     args = ap.parse_args()
@@ -380,6 +387,10 @@ def main() -> int:
     ]
     if args.d3d12_debug:
         launch_cmd.append("-D3D12Debug")
+    if args.flush_submits:
+        launch_cmd.append("-FlushSubmits")
+    if args.thread_dump_at:
+        launch_cmd.extend(["-ThreadDumpAt", args.thread_dump_at])
     print(f"[LAUNCH] Starting {args.run_id} ...", flush=True)
     proc = subprocess.run(launch_cmd, capture_output=True, text=True, timeout=90)
     if proc.returncode != 0:
@@ -451,11 +462,26 @@ def main() -> int:
                 and log_t["draws_per_frame"] >= 3.0
                 and log_t["draws_per_frame"] < 200.0
                 and (now - last_enter_ts) >= 16.0
-                and menu_enters_sent < 24
+                and menu_enters_sent < 40
             ):
                 if consecutive_same_menu >= 1:
-                    send_vk = 0x28  # VK_DOWN (move highlight down toward Next / Confirm)
-                    consecutive_same_menu = 0
+                    if 31.0 <= log_t["draws_per_frame"] <= 35.0 and log_t["psos_completed"] == 18:
+                        if args.authorize_legal_terms:
+                            # Only accept legal checkboxes when explicitly authorized via --authorize-legal-terms.
+                            for seq_vk in (0x26, 0x26, 0x0D, 0x28, 0x0D, 0x28):
+                                interactive_window_op(run_dir, hwnd_int, shot_path, send_vk=seq_vk, hold_ms=160, dismiss_firewall=False)
+                                time.sleep(0.35)
+                            send_vk = 0x0D
+                        else:
+                            print(
+                                f"[{elapsed}s] Legal agreement screen detected; refusing to accept without --authorize-legal-terms",
+                                flush=True,
+                            )
+                            send_vk = None
+                        consecutive_same_menu = 0
+                    else:
+                        send_vk = 0x28  # VK_DOWN (move highlight down toward Next / Confirm)
+                        consecutive_same_menu = 0
                 else:
                     send_vk = 0x0D  # VK_RETURN (A button)
                 menu_enters_sent += 1

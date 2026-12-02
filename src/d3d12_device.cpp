@@ -1080,6 +1080,41 @@ struct Device::State {
         }
     }
 
+    bool should_spill_sampled_to_l0(std::uint64_t request_bytes) const {
+        if (!dxgi_adapter) {
+            return false;
+        }
+        static thread_local std::chrono::steady_clock::time_point last_sample{};
+        static thread_local DXGI_QUERY_VIDEO_MEMORY_INFO cached_local{};
+        static thread_local DXGI_QUERY_VIDEO_MEMORY_INFO cached_non_local{};
+        static thread_local bool have_sample = false;
+        const auto now = std::chrono::steady_clock::now();
+        if (!have_sample || (now - last_sample) >= std::chrono::milliseconds(50)) {
+            ComPtr<IDXGIAdapter3> adapter3;
+            if (FAILED(dxgi_adapter.As(&adapter3))) {
+                return false;
+            }
+            if (FAILED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &cached_local)) ||
+                FAILED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &cached_non_local))) {
+                return false;
+            }
+            last_sample = now;
+            have_sample = true;
+        }
+        if (cached_local.Budget == 0ULL || cached_non_local.Budget == 0ULL) {
+            return false;
+        }
+        constexpr std::uint64_t kMiB = 1024ULL * 1024ULL;
+        const std::uint64_t l1_headroom = (cached_local.Budget <= 4608ULL * kMiB)
+                                              ? (cached_local.Budget * 45ULL / 100ULL)
+                                              : (cached_local.Budget * 22ULL / 100ULL);
+        const std::uint64_t l0_headroom = cached_non_local.Budget * 10ULL / 100ULL;
+        const std::uint64_t l1_soft = cached_local.Budget > l1_headroom ? (cached_local.Budget - l1_headroom) : 0ULL;
+        const std::uint64_t l0_soft = cached_non_local.Budget > l0_headroom ? (cached_non_local.Budget - l0_headroom) : 0ULL;
+        return (cached_local.CurrentUsage + request_bytes > l1_soft) &&
+               (cached_non_local.CurrentUsage + request_bytes <= l0_soft);
+    }
+
     ComPtr<ID3D12Resource> allocate(
         const D3D12_RESOURCE_DESC& desc, D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state,
         const D3D12_CLEAR_VALUE* clear_value = nullptr) const {
@@ -1320,7 +1355,16 @@ struct Device::State {
                 hd.Alignment = placement_alignment;
                 hd.Flags = heap_flags_for(kind, heap_tier);
                 ComPtr<ID3D12Heap> heap;
-                check(device->CreateHeap(&hd, IID_PPV_ARGS(heap.GetAddressOf())), "CreateHeap for VRAM suballocation");
+                if (kind == HeapKind::NonRtDsTextures && should_spill_sampled_to_l0(chunk_size)) {
+                    D3D12_HEAP_DESC l0_hd = hd;
+                    l0_hd.Properties.Type = D3D12_HEAP_TYPE_CUSTOM;
+                    l0_hd.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
+                    l0_hd.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+                    (void)device->CreateHeap(&l0_hd, IID_PPV_ARGS(heap.GetAddressOf()));
+                }
+                if (!heap) {
+                    check(device->CreateHeap(&hd, IID_PPV_ARGS(heap.GetAddressOf())), "CreateHeap for VRAM suballocation");
+                }
                 (void)suballocator.add_chunk(kind, chunk_size);
                 backing_heaps.push_back(BackingHeap{std::move(heap), kind, chunk_size, true});
                 block = suballocator.try_allocate(kind, alloc_info.SizeInBytes, alignment);
@@ -1353,7 +1397,21 @@ struct Device::State {
 
         out_block = {};
         out_byte_size = standard.SizeInBytes;
-        auto resource = allocate(desc, D3D12_HEAP_TYPE_DEFAULT, initial_state, clear_value);
+        ComPtr<ID3D12Resource> resource;
+        if (kind == HeapKind::NonRtDsTextures && should_spill_sampled_to_l0(out_byte_size)) {
+            D3D12_HEAP_PROPERTIES l0_heap{};
+            l0_heap.Type = D3D12_HEAP_TYPE_CUSTOM;
+            l0_heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
+            l0_heap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+            l0_heap.CreationNodeMask = 1;
+            l0_heap.VisibleNodeMask = 1;
+            (void)device->CreateCommittedResource(
+                &l0_heap, D3D12_HEAP_FLAG_NONE, &desc, initial_state, clear_value,
+                IID_PPV_ARGS(resource.GetAddressOf()));
+        }
+        if (!resource) {
+            resource = allocate(desc, D3D12_HEAP_TYPE_DEFAULT, initial_state, clear_value);
+        }
         ++direct_committed_allocations;
         standalone_pageables[out_vram_id] = resource;
         residency.register_resource(ResidencyEntry{

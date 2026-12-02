@@ -289,7 +289,17 @@ def classify_frame(
     luma_span = metrics.p95_luma - metrics.p05_luma
     is_blank_black = metrics.p95_luma < 6.0 and metrics.spatial_edge_energy < 1.0
     is_blank_uniform = metrics.spatial_edge_energy < 0.8 and luma_span < 4.0
-    is_blank = is_blank_black or is_blank_uniform
+    is_white_ghost = metrics.pct_near_white >= 75.0 and metrics.color_spread_mean < 10.0
+    is_blank = is_blank_black or is_blank_uniform or is_white_ghost
+
+    if is_white_ghost:
+        return FrameVerdict(
+            state="NOT_RESPONDING_WHITE",
+            reason=f"Window is mostly white/ghosted (pct_near_white={metrics.pct_near_white}%, color_spread={metrics.color_spread_mean})",
+            is_blank=True,
+            is_frozen=False,
+            is_visible_world=False,
+        )
 
     is_frozen = (
         metrics.frame_diff_l1 is not None

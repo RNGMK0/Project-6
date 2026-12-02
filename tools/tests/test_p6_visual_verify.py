@@ -91,6 +91,19 @@ class VisualVerifyTests(unittest.TestCase):
         self.assertIsNotNone(m2.frame_diff_l1)
         self.assertGreater(m2.frame_diff_l1, 2.0)
 
+    def test_not_responding_white_ghost_rejected(self) -> None:
+        rgb = bytearray([255] * (64 * 36 * 3))
+        # Simulate a dark taskbar strip at top (like Windows ghost window)
+        for y in range(2):
+            for x in range(64):
+                off = 3 * (y * 64 + x)
+                rgb[off : off + 3] = bytes((20, 20, 20))
+        m = vv.analyze_rgb(64, 36, rgb, "ghost.png")
+        v = vv.classify_frame(m, draws_per_frame=400.0, dispatches_per_frame=1200.0, psos_completed=1200)
+        self.assertEqual(v.state, "NOT_RESPONDING_WHITE")
+        self.assertTrue(v.is_blank)
+        self.assertFalse(v.is_visible_world)
+
 
 if __name__ == "__main__":
     unittest.main()
